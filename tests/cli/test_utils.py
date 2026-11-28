@@ -548,6 +548,42 @@ def test_embedded_readiness_requires_the_listener(message, should_be_ready) -> N
     assert ready.is_set() is should_be_ready
 
 
+def test_supervisor_reaps_children_if_startup_observer_raises(monkeypatch, tmp_path):
+    pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
+    backend = _FakeProcess(pid=1001, polls_to_exit=None)
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda *_a, **_k: backend)
+
+    def observe(starting):
+        if starting:
+            raise OSError("status file unavailable")
+
+    with pytest.raises(OSError, match="status file unavailable"):
+        utils.run_services(
+            [utils.ServiceConfig(name="backend", command=["backend"])],
+            {"backend": 8071},
+            on_starting=observe,
+            required_service="backend",
+        )
+
+    assert backend.terminated
+    assert not pidfile.exists()
+
+
+def test_listener_watchdog_counts_only_time_outside_sqlite_migration(monkeypatch):
+    now = 4.0
+    monkeypatch.setattr(utils.time, "monotonic", lambda: now)
+    startup = utils._ListenerStartup(deadline=10.0)
+
+    startup.observe(utils.SQLITE_MIGRATION_STARTED)
+    now = 100.0
+    assert not startup.timed_out()
+    startup.observe(utils.SQLITE_MIGRATION_FINISHED)
+    now = 105.0
+    assert not startup.timed_out()
+    now = 106.0
+    assert startup.timed_out()
+
+
 @pytest.mark.parametrize("phase", ["bound", "before_bind", "retry", "inference"])
 def test_stopping_required_child_reaps_owned_services(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str

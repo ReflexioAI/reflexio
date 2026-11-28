@@ -1,5 +1,6 @@
 """Run the real startup preparation before strict discovery and process launch."""
 
+import asyncio
 import json
 import os
 import socket
@@ -188,8 +189,8 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(monkeypatch):
         _embedded, "_prepare_local_backend", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(
-        _embedded.uvicorn,
-        "Server",
+        _embedded,
+        "_EmbeddedServer",
         lambda _config: SimpleNamespace(started=False, run=lambda: None),
     )
 
@@ -197,6 +198,39 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(monkeypatch):
         _embedded.main()
 
     assert exc.value.code == 1
+
+
+def test_embedded_child_only_reports_migrations_during_startup(
+    monkeypatch, tmp_path, capsys
+):
+    from reflexio.server import _embedded
+    from reflexio.server.services.storage.sqlite_storage import migrations
+    from reflexio.startup_signals import (
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        sqlite_migration_observer,
+    )
+
+    storage = SimpleNamespace(db_path=str(tmp_path / "test.sqlite"))
+    monkeypatch.setattr(migrations, "_run_pending_migrations", lambda _storage: None)
+
+    async def fake_startup(_server, sockets=None):
+        async def lifespan():
+            migrations.run_pending_migrations(storage)
+
+        await asyncio.create_task(lifespan())
+        _server.started = True
+        await asyncio.create_task(lifespan())
+
+    monkeypatch.setattr(_embedded.uvicorn.Server, "startup", fake_startup)
+    server = _embedded._EmbeddedServer(_embedded.uvicorn.Config("unused"))
+    asyncio.run(server.startup())
+
+    assert capsys.readouterr().out.splitlines() == [
+        SQLITE_MIGRATION_STARTED,
+        SQLITE_MIGRATION_FINISHED,
+    ]
+    assert sqlite_migration_observer.get() is None
 
 
 @pytest.mark.parametrize("database_present", [True, False])

@@ -22,6 +22,10 @@ from typing import Literal, Protocol
 
 from reflexio.cli.log_format import format_service_line
 from reflexio.native_compute import native_compute_env
+from reflexio.startup_signals import (
+    SQLITE_MIGRATION_FINISHED,
+    SQLITE_MIGRATION_STARTED,
+)
 
 
 @dataclasses.dataclass
@@ -33,6 +37,7 @@ class ServiceConfig:
     cwd: str | None = None
     env: dict[str, str] | None = None
     ready_marker: str | None = None
+    watch_listener_startup: bool = False
 
 
 def get_env_port(name: str, default: int) -> int:
@@ -336,12 +341,34 @@ class _PollableProcess(Protocol):
     def poll(self) -> int | None: ...
 
 
+@dataclasses.dataclass
+class _ListenerStartup:
+    deadline: float
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    migration_started: float | None = None
+
+    def observe(self, line: str) -> None:
+        with self.lock:
+            if line == SQLITE_MIGRATION_STARTED and self.migration_started is None:
+                self.migration_started = time.monotonic()
+            elif (
+                line == SQLITE_MIGRATION_FINISHED and self.migration_started is not None
+            ):
+                self.deadline += time.monotonic() - self.migration_started
+                self.migration_started = None
+
+    def timed_out(self) -> bool:
+        with self.lock:
+            return self.migration_started is None and time.monotonic() >= self.deadline
+
+
 def _stream_output(
     proc: subprocess.Popen[bytes],
     service_name: str,
     lock: threading.Lock,
     ready_event: threading.Event,
     ready_marker: str | None = None,
+    listener_startup: _ListenerStartup | None = None,
 ) -> None:
     """Read subprocess stdout line by line, prefix, and write to stdout.
 
@@ -360,6 +387,8 @@ def _stream_output(
         line = raw_line.decode("utf-8", errors="replace").rstrip()
         if not line:
             continue
+        if listener_startup is not None:
+            listener_startup.observe(line)
         formatted = format_service_line(service_name, line)
         with lock:
             sys.stdout.write(formatted + "\n")
@@ -410,6 +439,7 @@ class _ServiceSupervisor:
     required_service_exit: Literal["stopped", "failed"] | None = None
     required_service_unready_failures: int = 0
     required_service_starting: bool = False
+    listener_startup: _ListenerStartup | None = None
 
     def report_starting(self, starting: bool) -> None:
         if self.required_service_starting == starting:
@@ -452,9 +482,23 @@ class _ServiceSupervisor:
             self.processes[svc.name] = proc
             ready_event = threading.Event()
             self.ready_events[svc.name] = ready_event
+            startup = (
+                _ListenerStartup(time.monotonic() + _SERVICE_READY_TIMEOUT_SECS)
+                if svc.watch_listener_startup
+                else None
+            )
+            if svc.name == self.required_service:
+                self.listener_startup = startup
             thread = threading.Thread(
                 target=_stream_output,
-                args=(proc, svc.name, self.output_lock, ready_event, svc.ready_marker),
+                args=(
+                    proc,
+                    svc.name,
+                    self.output_lock,
+                    ready_event,
+                    svc.ready_marker,
+                    startup,
+                ),
                 daemon=True,
             )
             thread.start()
@@ -475,7 +519,17 @@ class _ServiceSupervisor:
         event = self.ready_events.get(self.required_service)
         if event is not None and event.is_set():
             self.required_service_unready_failures = 0
+            self.listener_startup = None
             self.report_starting(False)
+        elif (
+            event is not None
+            and self.listener_startup is not None
+            and self.listener_startup.timed_out()
+        ):
+            self.write_output(
+                format_service_line(self.required_service, "listener startup timed out")
+            )
+            self.record_terminal_exit(self.required_service)
 
     def stop_started_services(self) -> None:
         for proc in self.processes.values():
@@ -499,13 +553,6 @@ class _ServiceSupervisor:
         if not self.shutting_down:
             self.shutting_down = True
             raise KeyboardInterrupt
-
-    def shutdown(self, _signum: int | None = None, _frame: object = None) -> None:
-        self.shutting_down = True
-        self.write_output("\nShutting down services...")
-        self.stop_started_services()
-        self.clear_process_records()
-        sys.exit(0)
 
     def clear_process_records(self) -> None:
         remove_pidfile(self.pidfile)
@@ -630,60 +677,55 @@ def run_services(
     handlers = {
         signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)
     }
+    owns_records = False
     try:
         for signum in handlers:
             signal.signal(signum, supervisor.request_shutdown)
+        if required_stop is not None and required_stop.exists():
+            remove_pidfile(required_stop)
+            return
         ensure_requested_ports_available(ports)
+        owns_records = True
         for path in set(supervisor.stop_request_paths.values()).difference(
             (required_stop,)
         ):
             remove_pidfile(path)
-        if required_stop is not None and required_stop.exists():
-            supervisor.clear_process_records()
-            return
 
         service_names = {svc.name for svc in services}
         gate_local_embedding = {"embedding", "backend"}.issubset(service_names)
 
-        try:
-            if gate_local_embedding:
-                embedding = next(svc for svc in services if svc.name == "embedding")
-                supervisor.start_service(embedding)
-                supervisor.write_output(
-                    f"Waiting up to {_LOCAL_INFERENCE_READY_TIMEOUT_SECS:g}s for "
-                    "local inference readiness; first launch "
-                    "may download and initialize embedding and reranker models."
+        if gate_local_embedding:
+            embedding = next(svc for svc in services if svc.name == "embedding")
+            supervisor.start_service(embedding)
+            supervisor.write_output(
+                f"Waiting up to {_LOCAL_INFERENCE_READY_TIMEOUT_SECS:g}s for "
+                "local inference readiness; first launch "
+                "may download and initialize embedding and reranker models."
+            )
+            if not _wait_for_all_ready(
+                {"embedding": supervisor.ready_events["embedding"]},
+                {"embedding": supervisor.processes["embedding"]},
+                timeout=_LOCAL_INFERENCE_READY_TIMEOUT_SECS,
+                stop_request=required_stop,
+            ):
+                if required_stop is not None and required_stop.exists():
+                    return
+                exit_code = supervisor.processes["embedding"].poll()
+                reason = (
+                    f"process exited with code {exit_code}"
+                    if exit_code is not None
+                    else f"model download/warmup timed out after {_LOCAL_INFERENCE_READY_TIMEOUT_SECS:g}s"
                 )
-                if not _wait_for_all_ready(
-                    {"embedding": supervisor.ready_events["embedding"]},
-                    {"embedding": supervisor.processes["embedding"]},
-                    timeout=_LOCAL_INFERENCE_READY_TIMEOUT_SECS,
-                    stop_request=required_stop,
-                ):
-                    if required_stop is not None and required_stop.exists():
-                        supervisor.stop_started_services()
-                        supervisor.clear_process_records()
-                        return
-                    exit_code = supervisor.processes["embedding"].poll()
-                    reason = (
-                        f"process exited with code {exit_code}"
-                        if exit_code is not None
-                        else f"model download/warmup timed out after {_LOCAL_INFERENCE_READY_TIMEOUT_SECS:g}s"
-                    )
-                    raise RuntimeError(
-                        "embedding service did not become ready before backend startup: "
-                        f"{reason}. See the embedding logs above for the failing stage."
-                    )
+                raise RuntimeError(
+                    "embedding service did not become ready before backend startup: "
+                    f"{reason}. See the embedding logs above for the failing stage."
+                )
 
-            for svc in services:
-                if gate_local_embedding and svc.name == "embedding":
-                    continue
-                supervisor.start_service(svc)
-            supervisor.write_current_pidfile()
-        except (OSError, RuntimeError):
-            supervisor.stop_started_services()
-            supervisor.clear_process_records()
-            raise
+        for svc in services:
+            if gate_local_embedding and svc.name == "embedding":
+                continue
+            supervisor.start_service(svc)
+        supervisor.write_current_pidfile()
 
         # Wait for all services to be ready (or timeout with shared deadline)
         if on_all_ready and _wait_for_all_ready(
@@ -694,7 +736,6 @@ def run_services(
         # Wait for any child to exit
         while supervisor.processes or supervisor.pending_respawns:
             if required_stop is not None and required_stop.exists():
-                supervisor.stop_started_services()
                 break
             supervisor.respawn_due_services()
             for name, proc in list(supervisor.processes.items()):
@@ -703,20 +744,25 @@ def run_services(
                     supervisor.handle_service_exit(name, ret)
             supervisor.check_required_service_readiness()
             if supervisor.required_service_exit is not None:
-                supervisor.stop_started_services()
                 break
             if supervisor.processes or supervisor.pending_respawns:
                 time.sleep(_SERVICE_MONITOR_POLL_INTERVAL_SECS)
 
-        supervisor.clear_process_records()
         if supervisor.required_service_exit == "failed":
             raise RuntimeError(f"Required service {required_service} stopped.")
     except KeyboardInterrupt:
-        supervisor.shutdown()
+        supervisor.write_output("\nShutting down services...")
+        raise SystemExit(0) from None
     finally:
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
-        supervisor.report_starting(False)
+        supervisor.shutting_down = True
+        try:
+            if owns_records:
+                supervisor.stop_started_services()
+                supervisor.clear_process_records()
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+            supervisor.report_starting(False)
 
 
 def stop_services(
