@@ -178,9 +178,16 @@ def test_embedded_first_launch_initializes_a_missing_sqlite_config(
     assert config["storage_config"]["type"] == "sqlite"
 
 
-def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(monkeypatch):
+@pytest.mark.parametrize("web_concurrency", [None, ""])
+def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
+    monkeypatch, web_concurrency
+):
     from reflexio.server import _embedded
 
+    if web_concurrency is None:
+        monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+    else:
+        monkeypatch.setenv("WEB_CONCURRENCY", web_concurrency)
     monkeypatch.setattr(
         "sys.argv", ["embedded", "--host", "127.0.0.1", "--port", "15087"]
     )
