@@ -262,6 +262,36 @@ def test_sqlite_startup_work_includes_replaying_pending_vectors(monkeypatch, cap
     ]
 
 
+def test_default_sqlite_path_scan_is_startup_recovery(monkeypatch, tmp_path, capsys):
+    from reflexio.server.services.storage.sqlite_storage import _dataset_path
+    from reflexio.startup_signals import (
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        report_sqlite_startup,
+    )
+
+    legacy = tmp_path / _dataset_path.LEGACY_DB_FILENAME
+    legacy.touch()
+
+    def scan(_filename):
+        print("legacy scan")
+        return {"claude-smart"}
+
+    monkeypatch.setattr(_dataset_path, "stored_identity_labels", scan)
+    monkeypatch.setattr(_dataset_path, "claim_or_read_identity", lambda _, name: name)
+
+    with report_sqlite_startup():
+        assert _dataset_path.resolve_sqlite_db_path(tmp_path, "claude-smart") == str(
+            legacy
+        )
+
+    assert capsys.readouterr().out.splitlines() == [
+        SQLITE_MIGRATION_STARTED,
+        "legacy scan",
+        SQLITE_MIGRATION_FINISHED,
+    ]
+
+
 @pytest.mark.parametrize("database_present", [True, False])
 def test_embedded_preparation_preserves_an_existing_sqlite_binding(
     saved_local_config, monkeypatch, database_present

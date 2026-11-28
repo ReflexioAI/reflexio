@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from reflexio.local_instance import is_valid_local_org_id
+from reflexio.startup_signals import observe_sqlite_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +305,7 @@ def verify_existing_dataset_owner(path: Path, org_id: str) -> None:
         )
 
 
+@observe_sqlite_recovery()
 def resolve_sqlite_db_path(root: str | Path, org_id: str) -> str:
     """Return the SQLite file *org_id* should open under *root*.
 
