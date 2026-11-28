@@ -10,7 +10,7 @@ import pytest
 from reflexio.cli import run_services
 from reflexio.cli.bootstrap_config import default_config_path
 from reflexio.config_document import decode_config_document
-from reflexio.config_file import LocalConfigFile
+from reflexio.config_file import LocalConfigFile, encode_local_config_document
 
 
 @pytest.fixture
@@ -32,6 +32,68 @@ def saved_local_config(tmp_path, monkeypatch):
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(data))
     return path
+
+
+def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
+    saved_local_config, monkeypatch
+):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    original = saved_local_config.read_text()
+    captured = []
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "cloud")
+    monkeypatch.delenv("REFLEXIO_EMBEDDING_SERVICE_URL")
+    monkeypatch.setattr(
+        run_services,
+        "run_services",
+        lambda services, ports: captured.append((services, ports)),
+    )
+
+    run_services.start_embedded_backend(host="127.0.0.1", port=port)
+
+    ((services, ports),) = captured
+    embedding, backend = services
+    assert embedding.name == "embedding"
+    assert backend.command[1:] == [
+        "-m",
+        "reflexio.server._embedded",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+    ]
+    assert ports["backend"] == port
+    assert (
+        LocalConfigFile(saved_local_config).read_document()["storage_config"]
+        == (decode_config_document(original)["storage_config"])
+    )
+
+
+def test_embedded_launch_rejects_a_native_saved_dataset_even_with_sqlite_env(
+    saved_local_config, monkeypatch
+):
+    original = encode_local_config_document(
+        {
+            "storage_config": {
+                "type": "postgres",
+                "db_url": "postgresql://127.0.0.1:9/unused",
+            },
+        }
+    )
+    saved_local_config.write_text(original)
+    monkeypatch.setenv("REFLEXIO_STORAGE", "sqlite")
+    monkeypatch.setattr(
+        run_services, "run_services", lambda *_args: pytest.fail("must refuse launch")
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    with pytest.raises(ValueError, match="requires its local SQLite instance"):
+        run_services.start_embedded_backend(host="127.0.0.1", port=port)
+
+    assert saved_local_config.read_text() == original
 
 
 @pytest.mark.parametrize(

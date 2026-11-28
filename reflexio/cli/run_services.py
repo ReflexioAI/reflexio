@@ -12,6 +12,7 @@ from pathlib import Path
 
 import reflexio
 from reflexio.cli.env_loader import (
+    block_implicit_dotenv_walkup,
     load_local_launch_env,
     local_instance_env_path,
     local_worker_env,
@@ -336,6 +337,7 @@ def _ensure_nextjs_dependencies(project_dir: Path) -> bool:
 
 def start_embedded_backend(*, host: str, port: int) -> None:
     """Start the local application's supervised backend and required inference."""
+    block_implicit_dotenv_walkup()
     args = argparse.Namespace(only="backend", backend_host=host, backend_port=port)
     _execute(args, embedded_backend=True)
 
@@ -376,21 +378,15 @@ def _execute(
         ensure_requested_ports_available(
             {"backend": ports["backend"]}, host=args.backend_host
         )
-        if storage is None and not embedded_backend:
-            prepare_local_config()
+        if storage is None:
+            prepare_local_config(require_sqlite=embedded_backend)
     if "backend" in only or storage is not None:
         from reflexio.cli.bootstrap_config import (
             resolve_storage,
             save_storage_to_config,
         )
 
-        resolved = resolve_storage(storage)
-        if embedded_backend:
-            if resolved != "sqlite":
-                raise ValueError(
-                    "The embedded backend requires its local SQLite instance."
-                )
-            prepare_local_config()
+        resolved = "sqlite" if embedded_backend else resolve_storage(storage)
         os.environ["REFLEXIO_STORAGE"] = resolved
         if storage is not None:
             from reflexio.cli.env_loader import set_env_var

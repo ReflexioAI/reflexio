@@ -19,7 +19,7 @@ def main() -> None:
     args = parser.parse_args()
     initialize_server_runtime()
     reject_removed_env(os.environ, canonical="services start")
-    _prepare_local_backend(args.host, args.port)
+    _prepare_local_backend(args.host, args.port, require_sqlite=True)
     config = uvicorn.Config(
         "reflexio.server.api:app",
         host=args.host,

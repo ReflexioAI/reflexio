@@ -6,6 +6,7 @@ import contextlib
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from reflexio.config_file import LocalConfigFile, encode_local_config_document
 from reflexio.config_migration import canonicalize_config_document
@@ -53,8 +54,23 @@ def convert_config_file(source: Path, destination: Path) -> None:
                 temporary.unlink(missing_ok=True)
 
 
+def _require_sqlite(document: dict[str, Any], _version: int) -> None:
+    from reflexio.models.config_schema import (
+        StorageConfigSQLite,
+        validate_stored_config,
+    )
+
+    if not isinstance(
+        validate_stored_config(document).storage_config, StorageConfigSQLite
+    ):
+        raise ValueError("The embedded backend requires its local SQLite instance.")
+
+
 def prepare_local_config(
-    org_id: str | None = None, *, base_dir: str | None = None
+    org_id: str | None = None,
+    *,
+    base_dir: str | None = None,
+    require_sqlite: bool = False,
 ) -> bool:
     """Prepare only the selected local org before strict startup readers.
 
@@ -67,4 +83,4 @@ def prepare_local_config(
     )
 
     storage = LocalFileConfigStorage(org_id or default_org_id(), base_dir=base_dir)
-    return storage.prepare_for_startup()
+    return storage.prepare_for_startup(edit=_require_sqlite if require_sqlite else None)
