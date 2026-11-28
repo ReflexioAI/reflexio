@@ -9,9 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar, get_args
 from urllib.parse import urljoin
+from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from reflexio.defaults import DEFAULT_AGENT_VERSION
 from reflexio.http_tls import tls_verify_from_env
@@ -3028,14 +3029,53 @@ class ReflexioClient:
 
     async def _run_playbook_aggregation_async(
         self, request: RunPlaybookAggregationRequest
-    ) -> RunPlaybookAggregationResponse:
-        """Internal async method to run playbook aggregation."""
+    ) -> None:
+        """Commit background work through the durable API when available."""
+        try:
+            payload = SubmitPlaybookAggregationRequest(
+                request_id=uuid4().hex, agent_version=request.agent_version
+            )
+        except ValidationError:
+            # Older callers can use agent versions outside the durable schema.
+            pass
+        else:
+            try:
+                receipt = await self._make_async_request(
+                    "POST",
+                    "/api/playbook_aggregation_operations",
+                    json=payload.model_dump(mode="json"),
+                )
+            except httpx.HTTPStatusError as exc:
+                try:
+                    error = exc.response.json()
+                except ValueError:
+                    error = None
+                detail = error.get("detail") if isinstance(error, dict) else None
+                if (
+                    exc.response.status_code == 409
+                    and isinstance(detail, dict)
+                    and detail.get("message") == "aggregation operation already active"
+                    and detail.get("operation_id")
+                ):
+                    # Existing work already owns this version's background run.
+                    return
+                if (exc.response.status_code, detail) not in (
+                    (404, "Not Found"),
+                    (503, "Durable aggregation is unavailable on this storage"),
+                ):
+                    raise
+            else:
+                PlaybookAggregationOperation.model_validate(receipt)
+                return
+
+        # Explicit route/storage rejection proves the durable POST did not
+        # commit. Transport errors and other ambiguous responses propagate.
         response = await self._make_async_request(
             "POST",
             "/api/run_playbook_aggregation",
             json=request.model_dump(mode="json"),
         )
-        return RunPlaybookAggregationResponse(**response)
+        RunPlaybookAggregationResponse.model_validate(response)
 
     def run_playbook_aggregation(
         self,
@@ -3046,6 +3086,11 @@ class ReflexioClient:
         playbook_name: str | None = None,
     ) -> RunPlaybookAggregationResponse | None:
         """Run playbook aggregation to cluster similar user playbooks.
+
+        Background calls submit through durable admission on supported servers
+        and share any active aggregation for the requested agent version.
+        Older servers and storage without durable admission use the synchronous
+        route in the background. Use submit_playbook_aggregation to track status.
 
         This method is optimized for resource efficiency:
         - In async contexts (e.g., FastAPI): Uses existing event loop (most efficient)
