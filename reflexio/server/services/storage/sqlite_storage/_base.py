@@ -31,6 +31,7 @@ from reflexio.server.services.storage.error import (
 )
 from reflexio.server.services.storage.retention_mixin import RetentionMixin
 from reflexio.server.services.storage.storage_base import BaseStorage
+from reflexio.startup_signals import observe_sqlite_recovery
 
 from ._connection import VecAwareConnection
 from .migrations import VEC_STEP
@@ -216,7 +217,7 @@ class SQLiteStorageBase(
         # connection is cold-starting the same file. Serialize that setup by
         # database path while allowing unrelated SQLite files to initialize in
         # parallel.
-        with initialization_lock:
+        with observe_sqlite_recovery(), initialization_lock:
             reserve_new_sqlite_dataset(db_path, org_id)
             self.conn = sqlite3.connect(
                 db_path, check_same_thread=False, factory=VecAwareConnection
@@ -267,15 +268,16 @@ class SQLiteStorageBase(
 
         # Migrations use an instance-local lock, so separate storage instances
         # for the same file also need the shared path lock.
-        with initialization_lock:
+        with observe_sqlite_recovery(), initialization_lock:
             self.migrate()
             complete_sqlite_dataset_creation(self.conn, db_path, org_id)
 
     def migrate(self) -> bool:
         """Apply schema steps before retiring abandoned optimizer work."""
-        migrated = super().migrate()
-        self._retire_unfinished_gepa_jobs()
-        return migrated
+        with observe_sqlite_recovery():
+            migrated = super().migrate()
+            self._retire_unfinished_gepa_jobs()
+            return migrated
 
     def _retire_unfinished_gepa_jobs(self) -> None:
         """Terminate GEPA jobs the retired optimizer can never finish.

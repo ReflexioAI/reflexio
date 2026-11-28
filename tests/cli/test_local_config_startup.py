@@ -200,37 +200,96 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(monkeypatch):
     assert exc.value.code == 1
 
 
-def test_embedded_child_only_reports_migrations_during_startup(
-    monkeypatch, tmp_path, capsys
-):
+def test_embedded_startup_reports_sqlite_work_on_other_threads(monkeypatch, capsys):
     from reflexio.server import _embedded
-    from reflexio.server.services.storage.sqlite_storage import migrations
     from reflexio.startup_signals import (
         SQLITE_MIGRATION_FINISHED,
         SQLITE_MIGRATION_STARTED,
-        sqlite_migration_observer,
+        observe_sqlite_recovery,
     )
 
-    storage = SimpleNamespace(db_path=str(tmp_path / "test.sqlite"))
-    monkeypatch.setattr(migrations, "_run_pending_migrations", lambda _storage: None)
+    def recover():
+        with observe_sqlite_recovery():
+            print("recovery thread")
 
     async def fake_startup(_server, sockets=None):
-        async def lifespan():
-            migrations.run_pending_migrations(storage)
-
-        await asyncio.create_task(lifespan())
+        await asyncio.to_thread(recover)
+        with observe_sqlite_recovery():
+            await asyncio.to_thread(recover)
         _server.started = True
-        await asyncio.create_task(lifespan())
 
     monkeypatch.setattr(_embedded.uvicorn.Server, "startup", fake_startup)
     server = _embedded._EmbeddedServer(_embedded.uvicorn.Config("unused"))
     asyncio.run(server.startup())
 
+    recover()
     assert capsys.readouterr().out.splitlines() == [
         SQLITE_MIGRATION_STARTED,
+        "recovery thread",
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        "recovery thread",
+        SQLITE_MIGRATION_FINISHED,
+        "recovery thread",
+    ]
+
+
+def test_sqlite_startup_work_includes_replaying_pending_vectors(monkeypatch, capsys):
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+    from reflexio.server.services.storage.sqlite_storage.migrations import _steps
+    from reflexio.startup_signals import (
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        report_sqlite_startup,
+    )
+
+    storage = object.__new__(SQLiteStorage)
+    storage._has_sqlite_vec = True
+    monkeypatch.setattr(
+        _steps, "run_pending_migrations", lambda _storage: print("schema")
+    )
+    monkeypatch.setattr(storage, "_repair_pending_vectors", lambda: print("vectors"))
+    monkeypatch.setattr(storage, "_retire_unfinished_gepa_jobs", lambda: None)
+
+    with report_sqlite_startup():
+        assert storage.migrate()
+
+    assert capsys.readouterr().out.splitlines() == [
+        SQLITE_MIGRATION_STARTED,
+        "schema",
+        "vectors",
         SQLITE_MIGRATION_FINISHED,
     ]
-    assert sqlite_migration_observer.get() is None
+
+
+def test_default_sqlite_path_scan_is_startup_recovery(monkeypatch, tmp_path, capsys):
+    from reflexio.server.services.storage.sqlite_storage import _dataset_path
+    from reflexio.startup_signals import (
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        report_sqlite_startup,
+    )
+
+    legacy = tmp_path / _dataset_path.LEGACY_DB_FILENAME
+    legacy.touch()
+
+    def scan(_filename):
+        print("legacy scan")
+        return {"claude-smart"}
+
+    monkeypatch.setattr(_dataset_path, "stored_identity_labels", scan)
+    monkeypatch.setattr(_dataset_path, "claim_or_read_identity", lambda _, name: name)
+
+    with report_sqlite_startup():
+        assert _dataset_path.resolve_sqlite_db_path(tmp_path, "claude-smart") == str(
+            legacy
+        )
+
+    assert capsys.readouterr().out.splitlines() == [
+        SQLITE_MIGRATION_STARTED,
+        "legacy scan",
+        SQLITE_MIGRATION_FINISHED,
+    ]
 
 
 @pytest.mark.parametrize("database_present", [True, False])
