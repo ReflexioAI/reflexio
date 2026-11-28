@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from reflexio.server import search_runtime
 from reflexio.server.operation_limiter import (
-    OperationName,
+    BlockingOperationName,
     limiter_http_exception,
     run_with_operation_limit,
 )
@@ -12,7 +12,7 @@ from reflexio.server.operation_limiter import (
 
 def _run_limited_api[T](
     org_id: str,
-    operation: OperationName,
+    operation: BlockingOperationName,
     fn: Callable[[], T],
 ) -> T:
     try:

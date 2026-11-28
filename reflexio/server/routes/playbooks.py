@@ -1,8 +1,11 @@
 """Playbook route handlers (extracted from api.py, Tier3 A2)."""
 
+import asyncio
 import logging
 import threading
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, Self
+from uuid import uuid4
 
 if TYPE_CHECKING:
     pass
@@ -14,6 +17,7 @@ from fastapi import (
     HTTPException,
     Request,
 )
+from pydantic import ValidationError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
@@ -71,6 +75,7 @@ from reflexio.models.api_schema.ui.converters import (
 from reflexio.server.api_endpoints import (
     publisher_api,
 )
+from reflexio.server.api_endpoints.request_context import RequestContext
 from reflexio.server.auth import (
     default_billing_gate,
     default_get_caller_type,
@@ -83,16 +88,17 @@ from reflexio.server.operation_limiter import (
     try_aggregation_capacity,
 )
 from reflexio.server.rate_limit import limiter
-from reflexio.server.routes._common import _run_limited_api
 from reflexio.server.services.operation_state_utils import OperationStateManager
 from reflexio.server.services.playbook.aggregation_scheduler import (
     ensure_local_playbook_aggregation_scheduler,
 )
 from reflexio.server.services.playbook.review_service import new_review_run_id
 from reflexio.server.services.search_metering_worker import enqueue_search_metering
+from reflexio.server.services.storage.storage_base import BaseStorage
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+_AGGREGATION_RECEIPT_POLL_SECONDS = 3
 
 
 class _AdmittedReviewResponse(JSONResponse):
@@ -219,9 +225,8 @@ async def review_user_playbooks_endpoint(
     reflexio = await run_in_threadpool(reflexio_cache.get_reflexio, org_id=org_id)
     if payload.report_only:
         return await run_in_threadpool(
-            _run_limited_api,
+            _run_inline_aggregation,
             org_id,
-            "aggregation",
             lambda: reflexio.review_user_playbooks(payload),
         )
 
@@ -432,16 +437,87 @@ def delete_all_agent_playbooks(
     response_model_exclude_none=True,
 )
 @limiter.limit("10/minute")  # Strict limit for expensive operations
-def run_playbook_aggregation(
+async def run_playbook_aggregation(
     request: Request,
     payload: RunPlaybookAggregationRequest,
     org_id: str = Depends(default_get_org_id),
 ) -> RunPlaybookAggregationResponse:
-    return _run_limited_api(
+    admission = await run_in_threadpool(_begin_blocking_aggregation, org_id, payload)
+    if isinstance(admission, RunPlaybookAggregationResponse):
+        return admission
+
+    storage, operation = admission
+    operation_id = operation.operation_id
+    # The HTTP middleware owns the request deadline. Waiting here holds neither
+    # a worker thread nor an aggregation permit between receipt reads.
+    while operation.status in {"queued", "running", "retrying"}:
+        if await request.is_disconnected():
+            raise HTTPException(499, f"Aggregation {operation_id} was admitted")
+        await asyncio.sleep(_AGGREGATION_RECEIPT_POLL_SECONDS)
+        current = await run_in_threadpool(
+            storage.get_playbook_aggregation_operation, operation_id
+        )
+        if current is None:
+            break
+        operation = current
+
+    if operation.status == "succeeded" and operation.result is not None:
+        return publisher_api.playbook_aggregation_response(operation.result)
+    return RunPlaybookAggregationResponse(
+        success=False,
+        message=operation.error or f"Aggregation {operation_id} has no result",
+    )
+
+
+def _begin_blocking_aggregation(
+    org_id: str, payload: RunPlaybookAggregationRequest
+) -> RunPlaybookAggregationResponse | tuple[BaseStorage, PlaybookAggregationOperation]:
+    reflexio = publisher_api.get_reflexio(org_id=org_id)
+    storage = reflexio.request_context.storage
+    if storage is not None and storage.supports_durable_playbook_aggregation_operations:
+        config = reflexio.request_context.configurator.get_config()
+        extractor = config.user_playbook_extractor_config
+        if extractor is not None and extractor.aggregation_config.min_cluster_size >= 2:
+            try:
+                command = SubmitPlaybookAggregationRequest(
+                    request_id=uuid4().hex, agent_version=payload.agent_version
+                )
+            except ValidationError:
+                # Keep the compatibility endpoint's broader legacy version input.
+                pass
+            else:
+                # Publish the current local context before the receipt becomes
+                # visible to any tick that captured a previous context.
+                scheduler = ensure_local_playbook_aggregation_scheduler(
+                    reflexio.request_context
+                )
+                try:
+                    operation = storage.submit_playbook_aggregation_operation(
+                        command.request_id, command.agent_version
+                    )
+                except AggregationOperationConflictError:
+                    return RunPlaybookAggregationResponse(
+                        success=False,
+                        message="another playbook aggregation is already running for this organization",
+                    )
+                if scheduler is not None:
+                    scheduler.wake()
+                return storage, operation
+
+    # Unsupported storage and legacy configurations still use the direct result
+    # path, including the existing skipped result for disabled aggregation.
+    return _run_inline_aggregation(
         org_id,
-        "aggregation",
         lambda: publisher_api.run_playbook_aggregation(org_id=org_id, request=payload),
     )
+
+
+def _run_inline_aggregation[T](org_id: str, run: Callable[[], T]) -> T:
+    """Serve response-only work when it can start immediately."""
+    with try_aggregation_capacity(org_id) as admitted:
+        if not admitted:
+            raise limiter_http_exception("aggregation")
+        return run()
 
 
 @router.post(
@@ -768,9 +844,15 @@ def submit_playbook_aggregation_operation(
         raise HTTPException(
             409, {"message": str(exc), "operation_id": exc.operation_id}
         ) from exc
-    if operation.status in {"queued", "running", "retrying"}:
-        ensure_local_playbook_aggregation_scheduler(reflexio.request_context)
+    _ensure_receipt_scheduler(reflexio.request_context, operation)
     return operation
+
+
+def _ensure_receipt_scheduler(
+    context: RequestContext, operation: PlaybookAggregationOperation
+) -> None:
+    if operation.status in {"queued", "running", "retrying"}:
+        ensure_local_playbook_aggregation_scheduler(context)
 
 
 @router.get("/api/playbook_aggregation_operations/{operation_id}")
@@ -803,8 +885,6 @@ def get_playbook_aggregation_operation(
                 503, "Durable aggregation is unavailable on this storage"
             )
         raise HTTPException(404, "Aggregation operation not found")
-    if operation.status in {"queued", "running", "retrying"} and getattr(
-        storage, "supports_durable_playbook_aggregation_operations", False
-    ):
-        ensure_local_playbook_aggregation_scheduler(reflexio.request_context)
+    if getattr(storage, "supports_durable_playbook_aggregation_operations", False):
+        _ensure_receipt_scheduler(reflexio.request_context, operation)
     return operation

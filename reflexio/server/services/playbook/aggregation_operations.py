@@ -64,6 +64,7 @@ def _run_admitted_operation(
     project_id: str | None,
     on_work_claimed: Callable[[RequestContext], None] | None,
     on_claim_completed: Callable[[], None] | None,
+    context_is_current: Callable[[], bool] | None = None,
 ) -> bool:
     """Execute under the wrapper's capacity owner through finalization."""
     from .aggregation_scheduler import (
@@ -85,6 +86,10 @@ def _run_admitted_operation(
     operation = storage.next_playbook_aggregation_operation()
     if operation is None:
         return False
+    # Local receipt admission publishes its context before committing the row.
+    # A tick that retained an older context leaves the receipt unclaimed.
+    if context_is_current is not None and not context_is_current():
+        return True
     claim = storage.claim_due_playbook_aggregation(
         owner=owner,
         lease_seconds=AGGREGATION_LEASE_SECONDS,

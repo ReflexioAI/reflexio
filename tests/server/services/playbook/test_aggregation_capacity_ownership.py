@@ -25,9 +25,6 @@ from reflexio.server.services.storage.storage_base.playbook import (
 @pytest.fixture(autouse=True)
 def capacity(monkeypatch):
     monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
-    monkeypatch.delenv(
-        "REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS", raising=False
-    )
     reset_operation_limiters_for_tests()
     yield
     reset_operation_limiters_for_tests()

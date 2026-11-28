@@ -14,14 +14,12 @@ from typing import Any, Literal
 
 from fastapi import HTTPException, status
 
-from reflexio.durable_learning_policy import (
-    aggregation_admission_wait_seconds,
-    validate_aggregation_timing_env,
-)
+from reflexio.durable_learning_policy import validate_aggregation_timing_env
 from reflexio.server.tracing import profile_step
 from reflexio.server.usage_metrics import record_usage_event
 
 OperationName = Literal["search", "publish", "aggregation"]
+BlockingOperationName = Literal["search", "publish"]
 
 logger = logging.getLogger(__name__)
 
@@ -72,9 +70,6 @@ def _timeout_for(operation: OperationName) -> float | None:
     # for call compatibility without advertising an ineffective environment knob.
     if operation == "publish":
         return 5.0
-    if operation == "aggregation":
-        validate_aggregation_timing_env(os.environ)
-        return aggregation_admission_wait_seconds()
     # HTTP searches consume their ingress deadline. Internal callers can pass
     # an explicit per-call wait; there is no second implicit search clock.
     return None
@@ -489,15 +484,13 @@ def _should_log_publish_pressure(org_id: str, now: float) -> bool:
 @contextmanager
 def operation_limit(
     org_id: str,
-    operation: OperationName,
+    operation: BlockingOperationName,
     *,
     timeout_seconds: float | None = None,
     wait_forever: bool = False,
     log_timeout: bool = True,
 ) -> Any:
     """Acquire the per-org limiter for an operation, recording wait metrics."""
-    if operation == "aggregation":
-        validate_aggregation_timing_env(os.environ)
     state = _state_for(org_id, operation)
     timeout = (
         None
@@ -629,7 +622,7 @@ def operation_limit(
 def run_with_operation_limit[T](
     *,
     org_id: str,
-    operation: OperationName,
+    operation: BlockingOperationName,
     fn: Callable[[], T],
     timeout_seconds: float | None = None,
     wait_forever: bool = False,

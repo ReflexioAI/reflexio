@@ -127,8 +127,9 @@ def test_request_org_admission_and_restart_poll_register_only_local_worker(
         polled = client.get(f"/api/playbook_aggregation_operations/{operation_id}")
         assert polled.status_code == 200 and polled.json()["status"] == "queued"
         if deployment_mode is None:
-            assert set(aggregation_scheduler._LOCAL_SCHEDULERS) == {context.org_id}
-            scheduler = aggregation_scheduler._LOCAL_SCHEDULERS[context.org_id]
+            target = aggregation_scheduler._local_scheduler_target(context)
+            assert set(aggregation_scheduler._LOCAL_SCHEDULERS) == {target}
+            scheduler = aggregation_scheduler._LOCAL_SCHEDULERS[target]
             assert list(scheduler._context_provider()) == [context]
             scheduler._run_once()
             aggregation_scheduler._LOCAL_SCHEDULERS.clear()

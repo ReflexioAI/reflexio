@@ -27,7 +27,6 @@ _PAYLOAD = {
 @pytest.fixture(autouse=True)
 def isolated_admission(monkeypatch):
     monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
-    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS", "0")
     operation_limiter.reset_operation_limiters_for_tests()
     yield
     operation_limiter.reset_operation_limiters_for_tests()
