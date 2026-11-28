@@ -344,11 +344,14 @@ class _PollableProcess(Protocol):
 @dataclasses.dataclass
 class _ListenerStartup:
     deadline: float
+    ready: threading.Event = dataclasses.field(default_factory=threading.Event)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     migration_started: float | None = None
 
-    def observe(self, line: str) -> None:
+    def observe(self, line: str, *, ready: bool = False) -> None:
         with self.lock:
+            if ready:
+                self.ready.set()
             if line == SQLITE_MIGRATION_STARTED and self.migration_started is None:
                 self.migration_started = time.monotonic()
             elif (
@@ -359,7 +362,11 @@ class _ListenerStartup:
 
     def timed_out(self) -> bool:
         with self.lock:
-            return self.migration_started is None and time.monotonic() >= self.deadline
+            return (
+                not self.ready.is_set()
+                and self.migration_started is None
+                and time.monotonic() >= self.deadline
+            )
 
 
 def _stream_output(
@@ -387,14 +394,15 @@ def _stream_output(
         line = raw_line.decode("utf-8", errors="replace").rstrip()
         if not line:
             continue
+        ready = any(marker in line for marker in ready_patterns)
         if listener_startup is not None:
-            listener_startup.observe(line)
+            listener_startup.observe(line, ready=ready)
+        elif ready:
+            ready_event.set()
         formatted = format_service_line(service_name, line)
         with lock:
             sys.stdout.write(formatted + "\n")
             sys.stdout.flush()
-        if not ready_event.is_set() and any(p in line for p in ready_patterns):
-            ready_event.set()
 
 
 def _wait_for_all_ready(
@@ -483,7 +491,9 @@ class _ServiceSupervisor:
             ready_event = threading.Event()
             self.ready_events[svc.name] = ready_event
             startup = (
-                _ListenerStartup(time.monotonic() + _SERVICE_READY_TIMEOUT_SECS)
+                _ListenerStartup(
+                    time.monotonic() + _SERVICE_READY_TIMEOUT_SECS, ready_event
+                )
                 if svc.watch_listener_startup
                 else None
             )

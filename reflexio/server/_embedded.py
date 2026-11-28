@@ -10,27 +10,13 @@ from reflexio.removed_env import reject_removed_env
 from reflexio.server import initialize_server_runtime
 from reflexio.server.__main__ import _prepare_local_backend
 from reflexio.server.uvicorn_logging import UVICORN_LOG_CONFIG
-from reflexio.startup_signals import (
-    SQLITE_MIGRATION_FINISHED,
-    SQLITE_MIGRATION_STARTED,
-    sqlite_migration_observer,
-)
+from reflexio.startup_signals import report_sqlite_startup
 
 
 class _EmbeddedServer(uvicorn.Server):
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-        def report_migration(starting: bool) -> None:
-            if not self.started:
-                message = (
-                    SQLITE_MIGRATION_STARTED if starting else SQLITE_MIGRATION_FINISHED
-                )
-                print(message, flush=True)
-
-        token = sqlite_migration_observer.set(report_migration)
-        try:
+        with report_sqlite_startup():
             await super().startup(sockets=sockets)
-        finally:
-            sqlite_migration_observer.reset(token)
 
 
 def main() -> None:

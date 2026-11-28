@@ -584,6 +584,29 @@ def test_listener_watchdog_counts_only_time_outside_sqlite_migration(monkeypatch
     assert startup.timed_out()
 
 
+def test_listener_readiness_is_visible_even_while_the_log_is_forwarded(monkeypatch):
+    process = _FakeProcess(pid=1000, polls_to_exit=None)
+    process.stdout = io.BytesIO(b"Uvicorn running on\n")
+    startup = utils._ListenerStartup(deadline=0.0)
+
+    class Output(io.StringIO):
+        def write(self, message):
+            assert "Uvicorn running on" in message
+            assert startup.ready.is_set()
+            assert not startup.timed_out()
+            return super().write(message)
+
+    monkeypatch.setattr(utils.sys, "stdout", Output())
+    utils._stream_output(
+        process,
+        "backend",
+        threading.Lock(),
+        startup.ready,
+        "Uvicorn running on",
+        startup,
+    )
+
+
 @pytest.mark.parametrize("phase", ["bound", "before_bind", "retry", "inference"])
 def test_stopping_required_child_reaps_owned_services(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str
