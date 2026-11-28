@@ -334,8 +334,23 @@ def _ensure_nextjs_dependencies(project_dir: Path) -> bool:
     return True
 
 
+def start_embedded_backend(*, host: str, port: int) -> None:
+    """Start the local application's supervised backend and required inference."""
+    args = argparse.Namespace(only="backend", backend_host=host, backend_port=port)
+    _execute(args, embedded_backend=True)
+
+
 def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
     """Execute the run-services command."""
+    _execute(args, storage=storage)
+
+
+def _execute(
+    args: argparse.Namespace,
+    *,
+    storage: str | None = None,
+    embedded_backend: bool = False,
+) -> None:
     load_local_launch_env()
 
     # Banner so any captured stdout (e.g. ~/.reflexio/logs/server.log via the
@@ -361,7 +376,7 @@ def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
         ensure_requested_ports_available(
             {"backend": ports["backend"]}, host=args.backend_host
         )
-        if storage is None:
+        if storage is None and not embedded_backend:
             prepare_local_config()
     if "backend" in only or storage is not None:
         from reflexio.cli.bootstrap_config import (
@@ -370,6 +385,12 @@ def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
         )
 
         resolved = resolve_storage(storage)
+        if embedded_backend:
+            if resolved != "sqlite":
+                raise ValueError(
+                    "The embedded backend requires its local SQLite instance."
+                )
+            prepare_local_config()
         os.environ["REFLEXIO_STORAGE"] = resolved
         if storage is not None:
             from reflexio.cli.env_loader import set_env_var
@@ -396,7 +417,23 @@ def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
     if "embedding" in only:
         services.append(build_embedding_service(ports))
 
-    if "backend" in only:
+    if embedded_backend:
+        services.append(
+            ServiceConfig(
+                name="backend",
+                command=[
+                    sys.executable,
+                    "-m",
+                    "reflexio.server._embedded",
+                    "--host",
+                    args.backend_host,
+                    "--port",
+                    str(ports["backend"]),
+                ],
+                env=local_worker_env(),
+            )
+        )
+    elif "backend" in only:
         reload = not args.no_reload
         # Dev mode (--reload) is always single-worker; coerce silently so
         # users running with default flags (reload on, workers default 2)

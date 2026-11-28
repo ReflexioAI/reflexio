@@ -170,6 +170,40 @@ def test_backend_starts_shared_service_for_cloud_embeddings(monkeypatch) -> None
     assert "REFLEXIO_EMBEDDING_SERVICE_URL" not in os.environ
 
 
+def test_embedded_backend_supervises_one_application_with_local_inference(
+    monkeypatch, tmp_path
+) -> None:
+    import reflexio.cli.run_services as run_services_module
+
+    captured = {}
+    monkeypatch.setenv("REFLEXIO_STORAGE", "sqlite")
+    monkeypatch.setenv("REFLEXIO_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("REFLEXIO_ENV_FILE", str(tmp_path / ".env"))
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "cloud")
+    monkeypatch.delenv("REFLEXIO_EMBEDDING_SERVICE_URL", raising=False)
+    monkeypatch.setattr(run_services_module, "load_local_launch_env", lambda: None)
+    monkeypatch.setattr(
+        run_services_module,
+        "run_services",
+        lambda services, ports: captured.update(services=services, ports=ports),
+    )
+
+    run_services_module.start_embedded_backend(host="127.0.0.1", port=15087)
+
+    embedding, backend = captured["services"]
+    assert embedding.name == "embedding"
+    assert backend.name == "backend"
+    assert backend.command[1:] == [
+        "-m",
+        "reflexio.server._embedded",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "15087",
+    ]
+    assert captured["ports"]["backend"] == 15087
+
+
 def test_services_cli_forwards_backend_host(monkeypatch, runner, app) -> None:
     import reflexio.cli.commands.services as services_module
     from reflexio.cli import bootstrap_config, env_loader

@@ -362,6 +362,12 @@ The `--reload + --workers > 1` combination is rejected at CLI parse time (autore
 
 When the storage backend is SQLite and `--workers > 1`, a warning is logged at startup — SQLite supports concurrent reads but serializes writes (even in WAL mode), so high-QPS writes hit `SQLITE_BUSY`. Switch to Postgres/Supabase for higher write throughput.
 
+The embedded Claude Smart launcher can start the application through
+`reflexio.cli.run_services.start_embedded_backend`. The existing SDK supervisor
+starts required local inference and then runs one application process against
+the bound SQLite instance. The application has no scheduled worker recycling.
+The supervisor restarts it after an unexpected exit and handles shutdown.
+
 Fresh SQLite databases declare the current columns directly in their creation
 DDL, avoiding additive column upgrades during initialization. Existing migration
 helpers still install indexes/triggers and upgrade older or partial database
