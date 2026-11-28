@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import reflexio
@@ -17,7 +18,12 @@ from reflexio.cli.env_loader import (
     local_instance_env_path,
     local_worker_env,
 )
-from reflexio.cli.utils import ServiceConfig, get_env_port, run_services
+from reflexio.cli.utils import (
+    _SERVICE_READY_TIMEOUT_SECS,
+    ServiceConfig,
+    get_env_port,
+    run_services,
+)
 from reflexio.inference_launch import ordinary_inference_launch
 
 logger = logging.getLogger(__name__)
@@ -335,11 +341,30 @@ def _ensure_nextjs_dependencies(project_dir: Path) -> bool:
     return True
 
 
-def start_embedded_backend(*, host: str, port: int) -> None:
-    """Start the local application's supervised backend and required inference."""
+def start_embedded_backend(
+    *,
+    host: str,
+    port: int,
+    prepare_instance: Callable[[], None] | None = None,
+    on_startup_deadline: Callable[[float | None], None] | None = None,
+) -> None:
+    """Prepare the local instance and supervise its bounded startup.
+
+    The embedder can prepare its stored identity before SDK configuration
+    discovery. The observer uses the local monotonic clock and receives None
+    when there is no pending startup.
+    """
     block_implicit_dotenv_walkup()
     args = argparse.Namespace(only="backend", backend_host=host, backend_port=port)
-    _execute(args, embedded_backend=True)
+    if on_startup_deadline is not None:
+        on_startup_deadline(time.monotonic() + _SERVICE_READY_TIMEOUT_SECS)
+    try:
+        if prepare_instance is not None:
+            prepare_instance()
+        _execute(args, embedded_backend=True, on_startup_deadline=on_startup_deadline)
+    finally:
+        if on_startup_deadline is not None:
+            on_startup_deadline(None)
 
 
 def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
@@ -352,6 +377,7 @@ def _execute(
     *,
     storage: str | None = None,
     embedded_backend: bool = False,
+    on_startup_deadline: Callable[[float | None], None] | None = None,
 ) -> None:
     load_local_launch_env()
 
@@ -380,7 +406,7 @@ def _execute(
         )
         if storage is None:
             prepare_local_config(require_sqlite=embedded_backend)
-    if "backend" in only or storage is not None:
+
         from reflexio.cli.bootstrap_config import (
             resolve_storage,
             save_storage_to_config,
@@ -475,4 +501,12 @@ def _execute(
 
     started_ports = {s.name: ports[s.name] for s in services}
     print(f"Starting services: {', '.join(s.name for s in services)}")
-    run_services(services, started_ports)
+    if embedded_backend:
+        run_services(
+            services,
+            started_ports,
+            required_service="backend",
+            on_startup_deadline=on_startup_deadline,
+        )
+    else:
+        run_services(services, started_ports)

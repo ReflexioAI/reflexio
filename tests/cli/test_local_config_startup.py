@@ -48,17 +48,36 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
         port = probe.getsockname()[1]
     original = saved_local_config.read_text()
     captured = []
+    deadlines = []
+    observer = deadlines.append
+    prepared = []
+
+    def prepare_instance():
+        assert len(deadlines) == 1 and deadlines[0] is not None
+        prepared.append(True)
+
     monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "cloud")
     monkeypatch.delenv("REFLEXIO_EMBEDDING_SERVICE_URL")
     monkeypatch.setattr(
         run_services,
         "run_services",
-        lambda services, ports: captured.append((services, ports)),
+        lambda services, ports, *, required_service, on_startup_deadline: (
+            captured.append((services, ports, required_service, on_startup_deadline))
+        ),
     )
 
-    run_services.start_embedded_backend(host="127.0.0.1", port=port)
+    run_services.start_embedded_backend(
+        host="127.0.0.1",
+        port=port,
+        prepare_instance=prepare_instance,
+        on_startup_deadline=observer,
+    )
 
-    ((services, ports),) = captured
+    assert prepared == [True]
+    assert deadlines[-1] is None
+    ((services, ports, required_service, callback),) = captured
+    assert required_service == "backend"
+    assert callback is observer
     embedding, backend = services
     assert embedding.name == "embedding"
     assert backend.command[1:] == [
@@ -111,7 +130,7 @@ def test_embedded_first_launch_initializes_a_missing_sqlite_config(
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     monkeypatch.setattr(
-        run_services, "run_services", lambda *args: launches.append(args)
+        run_services, "run_services", lambda *args, **_kwargs: launches.append(args)
     )
 
     run_services.start_embedded_backend(host="127.0.0.1", port=port)
@@ -171,7 +190,7 @@ def test_embedded_preparation_preserves_an_existing_sqlite_binding(
         port = probe.getsockname()[1]
     launches = []
     monkeypatch.setattr(
-        run_services, "run_services", lambda *args: launches.append(args)
+        run_services, "run_services", lambda *args, **_kwargs: launches.append(args)
     )
 
     if not database_present:

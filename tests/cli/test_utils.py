@@ -476,6 +476,63 @@ def test_run_services_gives_up_on_crash_loop_and_keeps_sibling_running(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("exit_code", "spawn_fails", "hangs", "expected_attempts"),
+    [
+        (0, False, False, 1),
+        (1, False, False, 5),
+        (1, True, False, 2),
+        (1, False, True, 1),
+    ],
+)
+def test_run_services_reaps_sibling_when_required_child_cannot_return(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exit_code: int,
+    spawn_fails: bool,
+    hangs: bool,
+    expected_attempts: int,
+) -> None:
+    pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
+    sibling = _FakeProcess(pid=1001, polls_to_exit=None)
+    attempts = []
+    deadlines: list[float | None] = []
+
+    def fake_popen(command, **_kwargs):
+        if command[0] == "sibling":
+            return sibling
+        attempts.append(command)
+        if spawn_fails and len(attempts) == 2:
+            raise OSError("backend binary unavailable")
+        return _FakeProcess(
+            pid=1100 + len(attempts),
+            polls_to_exit=None if hangs else 1,
+            returncode=exit_code,
+        )
+
+    monkeypatch.setattr(utils.subprocess, "Popen", fake_popen)
+
+    with pytest.raises(RuntimeError, match="Required service backend stopped"):
+        utils.run_services(
+            [
+                utils.ServiceConfig(name="backend", command=["backend"]),
+                utils.ServiceConfig(name="sibling", command=["sibling"]),
+            ],
+            {"backend": 8071, "sibling": 8072},
+            required_service="backend",
+            on_startup_deadline=deadlines.append,
+        )
+
+    assert len(attempts) == expected_attempts
+    active = [deadline for deadline in deadlines if deadline is not None]
+    assert active == sorted(active)
+    assert len(active) >= expected_attempts
+    assert deadlines[-1] is None
+    assert sibling.terminated
+    assert not pidfile.exists()
+
+
+@pytest.mark.unit
 def test_run_services_does_not_respawn_during_shutdown(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
