@@ -148,8 +148,17 @@ def migration_lock(db_path: str) -> Iterator[None]:
 
 def run_pending_migrations(storage: SQLiteSchemaMigrationsMixin) -> None:
     """Run the ledger under the cross-process migration lock."""
-    with migration_lock(storage.db_path):
-        _run_pending_migrations(storage)
+    from reflexio.startup_signals import sqlite_migration_observer
+
+    observer = sqlite_migration_observer.get()
+    if observer is not None:
+        observer(True)
+    try:
+        with migration_lock(storage.db_path):
+            _run_pending_migrations(storage)
+    finally:
+        if observer is not None:
+            observer(False)
 
 
 def _run_pending_migrations(storage: SQLiteSchemaMigrationsMixin) -> None:
