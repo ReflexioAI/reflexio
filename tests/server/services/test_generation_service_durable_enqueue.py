@@ -282,14 +282,21 @@ def test_public_publish_to_durable_worker_persists_profile_and_playbook(
             )
 
             with aggregation_scheduler._LOCAL_SCHEDULERS_LOCK:
-                scheduler = aggregation_scheduler._LOCAL_SCHEDULERS.get(org_id)
-            if scheduler is not None:
+                schedulers = [
+                    scheduler
+                    for (
+                        owner,
+                        _,
+                    ), scheduler in aggregation_scheduler._LOCAL_SCHEDULERS.items()
+                    if owner == org_id
+                ]
+            for scheduler in schedulers:
                 scheduler.stop(timeout_seconds=10)
             tagging = TaggingScheduler._instance
             if tagging is not None:
                 assert tagging.drain(timeout_seconds=10)
             clear_reflexio_cache()
-            assert scheduler is None or not scheduler.is_running()
+            assert all(not scheduler.is_running() for scheduler in schedulers)
 
 
 def test_enqueue_failure_rolls_back_interactions(monkeypatch):

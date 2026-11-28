@@ -507,7 +507,6 @@ def create_app(  # noqa: C901
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # noqa: ARG001
         gc_scheduler = None
         durable_learning_scheduler = None
-        aggregation_scheduler = None
         started_caps: list = []
         if capabilities is None:
             from reflexio.server.usage_metrics import (
@@ -567,11 +566,7 @@ def create_app(  # noqa: C901
 
                     try:
                         aggregation_context = RequestContext(org_id=bootstrap_org_id)
-                        aggregation_scheduler = (
-                            ensure_local_playbook_aggregation_scheduler(
-                                aggregation_context
-                            )
-                        )
+                        ensure_local_playbook_aggregation_scheduler(aggregation_context)
                     except Exception:  # noqa: BLE001
                         # A composition root may intentionally install an enterprise
                         # configurator while exercising the OSS app shape without
@@ -638,10 +633,15 @@ def create_app(  # noqa: C901
             for sched in (
                 gc_scheduler,
                 durable_learning_scheduler,
-                aggregation_scheduler,
             ):
                 if sched is not None:
                     sched.stop()
+            if mounts_data_plane and capabilities is None:
+                from reflexio.server.services.playbook.aggregation_scheduler import (
+                    stop_local_playbook_aggregation_schedulers,
+                )
+
+                stop_local_playbook_aggregation_schedulers()
 
     app = FastAPI(docs_url="/docs", lifespan=lifespan)
     app.add_exception_handler(

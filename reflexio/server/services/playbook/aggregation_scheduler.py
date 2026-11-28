@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any
 
 from reflexio.durable_learning_policy import (
@@ -711,13 +712,13 @@ class PlaybookAggregationScheduler(ThreadedScheduler):
     def _on_stopped(self) -> None:
         if not self.is_running():
             with _LOCAL_SCHEDULERS_LOCK:
-                stale_org_ids = [
-                    org_id
-                    for org_id, scheduler in _LOCAL_SCHEDULERS.items()
+                stopped_targets = [
+                    target
+                    for target, scheduler in _LOCAL_SCHEDULERS.items()
                     if scheduler is self
                 ]
-                for org_id in stale_org_ids:
-                    _LOCAL_SCHEDULERS.pop(org_id, None)
+                for target in stopped_targets:
+                    _LOCAL_SCHEDULERS.pop(target, None)
         logger.info("event=playbook_aggregation_scheduler_stopped")
 
 
@@ -729,22 +730,51 @@ def _aggregation_budget() -> int:
     return max_clustering_playbooks()
 
 
-_LOCAL_SCHEDULERS: dict[str, PlaybookAggregationScheduler] = {}
+_LOCAL_SCHEDULERS: dict[tuple[str, Path | int], PlaybookAggregationScheduler] = {}
 _LOCAL_SCHEDULERS_LOCK = threading.Lock()
+
+
+def _local_scheduler_target(context: RequestContext) -> tuple[str, Path | int]:
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+
+    storage = context.storage
+    # Separate in-memory connections have separate receipts. On disk the
+    # physical path survives configuration reload and connection replacement.
+    if isinstance(storage, SQLiteStorage) and storage.db_path != ":memory:":
+        return context.org_id, Path(storage.db_path).resolve()
+    return context.org_id, id(storage)
 
 
 def ensure_local_playbook_aggregation_scheduler(
     request_context: RequestContext,
 ) -> PlaybookAggregationScheduler | None:
     """Lazily provide the time-driven scheduler in OSS local mode."""
-    if os.getenv("DEPLOYMENT_MODE", "").strip() in {"platform", "self_host"}:
+    if request_context.storage is None or os.getenv("DEPLOYMENT_MODE", "").strip() in {
+        "platform",
+        "self_host",
+    }:
         return None
+    target = _local_scheduler_target(request_context)
+
+    def provider() -> tuple[RequestContext]:
+        return (request_context,)
+
     with _LOCAL_SCHEDULERS_LOCK:
-        scheduler = _LOCAL_SCHEDULERS.get(request_context.org_id)
+        scheduler = _LOCAL_SCHEDULERS.get(target)
         if scheduler is None or not scheduler.is_running():
-            scheduler = PlaybookAggregationScheduler(
-                context_provider=lambda: [request_context]
-            )
-            _LOCAL_SCHEDULERS[request_context.org_id] = scheduler
+            scheduler = PlaybookAggregationScheduler(context_provider=provider)
+            _LOCAL_SCHEDULERS[target] = scheduler
             scheduler.start()
+        else:
+            # An in-flight attempt retains its context. The next iteration
+            # uses the context that admitted the latest work for this target.
+            scheduler._context_provider = provider  # noqa: SLF001 - local registry owns provider refresh.
         return scheduler
+
+
+def stop_local_playbook_aggregation_schedulers() -> None:
+    """Join local workers, including ones still draining a prior database."""
+    with _LOCAL_SCHEDULERS_LOCK:
+        schedulers = tuple(_LOCAL_SCHEDULERS.values())
+    for scheduler in schedulers:
+        scheduler.stop()

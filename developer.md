@@ -2116,6 +2116,10 @@ Remove `REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` from deployments.
 Stale assignments have no runtime effect. The independent drained-cycle
 interval remains configurable.
 
+In local mode, a scheduler follows the latest request context for its SQLite
+target. A live database-path change starts a worker for the new target and the
+old worker can finish its outstanding receipts before server shutdown.
+
 The existing heartbeat stop still uses a five-second bounded join. A blocked
 renewal thread may therefore outlive that stop call; this change holds capacity
 through the existing cleanup sequence, not proven heartbeat-thread termination.

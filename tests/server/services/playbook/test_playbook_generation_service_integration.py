@@ -151,7 +151,7 @@ def mock_request_context(tmp_path, monkeypatch):
         # owns the DB, so join its scheduler before the driver can be closed.
         with aggregation_scheduler._LOCAL_SCHEDULERS_LOCK:
             scheduler = aggregation_scheduler._LOCAL_SCHEDULERS.pop(
-                context.org_id, None
+                aggregation_scheduler._local_scheduler_target(context), None
             )
         if scheduler is not None:
             scheduler.stop()

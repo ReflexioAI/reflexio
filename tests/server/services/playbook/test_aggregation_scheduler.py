@@ -614,6 +614,54 @@ def test_stopped_local_scheduler_drops_captured_context(monkeypatch) -> None:
     assert list(second._context_provider()) == [second_context]
 
 
+def test_local_aggregation_refreshes_context_without_moving_prior_receipts(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.delenv("DEPLOYMENT_MODE", raising=False)
+    monkeypatch.setattr(aggregation_scheduler, "_LOCAL_SCHEDULERS", {})
+    scheduler_type = aggregation_scheduler.PlaybookAggregationScheduler
+    monkeypatch.setattr(scheduler_type, "start", MagicMock())
+    monkeypatch.setattr(scheduler_type, "is_running", MagicMock(return_value=True))
+
+    stores = [
+        SQLiteStorage(org_id="org-1", db_path=str(tmp_path / name))
+        for name in ("before.db", "before.db", "after.db")
+    ]
+    try:
+        initial, same_target, new_target = [_context(storage) for storage in stores]
+        first = aggregation_scheduler.ensure_local_playbook_aggregation_scheduler(
+            initial
+        )
+        assert first is not None
+        receipt = stores[0].submit_playbook_aggregation_operation("prior", "v1")
+
+        assert (
+            aggregation_scheduler.ensure_local_playbook_aggregation_scheduler(
+                same_target
+            )
+            is first
+        )
+        assert tuple(first._context_provider()) == (same_target,)
+
+        second = aggregation_scheduler.ensure_local_playbook_aggregation_scheduler(
+            new_target
+        )
+        assert second is not None and second is not first
+        assert tuple(second._context_provider()) == (new_target,)
+        assert (
+            stores[2].get_playbook_aggregation_operation(receipt.operation_id) is None
+        )
+        assert tuple(first._context_provider()) == (same_target,)
+        assert (
+            stores[1].get_playbook_aggregation_operation(receipt.operation_id)
+            == receipt
+        )
+    finally:
+        aggregation_scheduler._LOCAL_SCHEDULERS.clear()
+        for storage in stores:
+            storage.conn.close()
+
+
 def test_scheduler_keeps_sqlite_work_pending_when_vector_index_is_unavailable(
     tmp_path, monkeypatch, caplog
 ) -> None:

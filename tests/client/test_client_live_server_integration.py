@@ -564,6 +564,26 @@ def test_blocking_aggregation_preserves_skip_for_disabled_extractor(live):
     assert live.storage.next_playbook_aggregation_operation() is None
 
 
+def test_blocking_aggregation_uses_config_enabled_after_scheduler_start(live):
+    enabled = Config.model_validate(
+        live.client.get_config().model_dump(mode="python"), extra="ignore"
+    )
+    disabled = enabled.model_copy(update={"user_playbook_extractor_config": None})
+    assert live.client.set_config(disabled)["success"]
+    stale = get_reflexio(org_id=live.org_id).request_context
+    assert stale.configurator.get_config().user_playbook_extractor_config is None
+    scheduler = ensure_local_playbook_aggregation_scheduler(stale)
+    assert scheduler is not None
+    try:
+        assert live.client.set_config(enabled)["success"]
+        response = live.client.run_playbook_aggregation(
+            agent_version="reloaded-v1", wait_for_response=True
+        )
+        assert response is not None and response.success
+    finally:
+        scheduler.stop()
+
+
 def test_blocking_aggregation_waits_for_a_durable_receipt(live, monkeypatch):
     monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
     with (
