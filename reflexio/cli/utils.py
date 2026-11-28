@@ -16,13 +16,15 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Literal, Protocol
 
 from reflexio.cli.log_format import format_service_line
 from reflexio.native_compute import native_compute_env
 from reflexio.startup_signals import (
+    EMBEDDED_BACKEND_DRAINING,
+    EMBEDDED_BACKEND_PROGRESS,
     SQLITE_MIGRATION_FINISHED,
     SQLITE_MIGRATION_STARTED,
 )
@@ -347,12 +349,20 @@ class _ListenerStartup:
     ready: threading.Event = dataclasses.field(default_factory=threading.Event)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     migration_started: float | None = None
+    last_poll: float | None = None
+    observed_silence: float = 0.0
+    draining: bool = False
 
     def observe(self, line: str, *, ready: bool = False) -> None:
         with self.lock:
             if ready:
                 self.ready.set()
-            if line == SQLITE_MIGRATION_STARTED and self.migration_started is None:
+            if line == EMBEDDED_BACKEND_PROGRESS:
+                self.observed_silence = 0.0
+                self.last_poll = time.monotonic()
+            elif line == EMBEDDED_BACKEND_DRAINING:
+                self.draining = True
+            elif line == SQLITE_MIGRATION_STARTED and self.migration_started is None:
                 self.migration_started = time.monotonic()
             elif (
                 line == SQLITE_MIGRATION_FINISHED and self.migration_started is not None
@@ -368,9 +378,23 @@ class _ListenerStartup:
                 and time.monotonic() >= self.deadline
             )
 
+    def liveness_expired(self, *, output_blocked: bool) -> bool:
+        with self.lock:
+            if self.draining:
+                return False
+            now = time.monotonic()
+            # Count only while sampled. After machine sleep or log
+            # backpressure, let the child deliver progress before judging it.
+            if self.last_poll is not None and not output_blocked:
+                self.observed_silence += min(
+                    now - self.last_poll, _SERVICE_MONITOR_POLL_INTERVAL_SECS
+                )
+            self.last_poll = now
+            return self.observed_silence >= _SERVICE_HEALTHY_WINDOW_SECS
+
 
 def _stream_output(
-    proc: subprocess.Popen[bytes],
+    stream: Iterable[bytes],
     service_name: str,
     lock: threading.Lock,
     ready_event: threading.Event,
@@ -380,7 +404,7 @@ def _stream_output(
     """Read subprocess stdout line by line, prefix, and write to stdout.
 
     Args:
-        proc: The subprocess to read from.
+        stream: Output pipe of the child process.
         service_name: Name of the service for prefixing.
         lock: Lock to prevent interleaved partial lines.
         ready_event: Event to set when the service is ready.
@@ -389,14 +413,15 @@ def _stream_output(
     ready_patterns = (
         [ready_marker] if ready_marker else _READY_PATTERNS.get(service_name, [])
     )
-    assert proc.stdout is not None  # noqa: S101
-    for raw_line in proc.stdout:
+    for raw_line in stream:
         line = raw_line.decode("utf-8", errors="replace").rstrip()
         if not line:
             continue
         ready = any(marker in line for marker in ready_patterns)
         if listener_startup is not None:
             listener_startup.observe(line, ready=ready)
+            if line in (EMBEDDED_BACKEND_PROGRESS, EMBEDDED_BACKEND_DRAINING):
+                continue
         elif ready:
             ready_event.set()
         formatted = format_service_line(service_name, line)
@@ -499,10 +524,11 @@ class _ServiceSupervisor:
             )
             if svc.name == self.required_service:
                 self.listener_startup = startup
+            assert proc.stdout is not None  # noqa: S101
             thread = threading.Thread(
                 target=_stream_output,
                 args=(
-                    proc,
+                    proc.stdout,
                     svc.name,
                     self.output_lock,
                     ready_event,
@@ -523,23 +549,33 @@ class _ServiceSupervisor:
         if svc.name == self.required_service:
             self.report_starting(True)
 
-    def check_required_service_readiness(self) -> None:
-        if self.required_service is None or not self.required_service_starting:
+    def check_required_listener(self) -> None:
+        name = self.required_service
+        if name is None:
             return
-        event = self.ready_events.get(self.required_service)
-        if event is not None and event.is_set():
+        event = self.ready_events.get(name)
+        if event is None:
+            return
+        listener = self.listener_startup
+        if not self.required_service_starting:
+            if (
+                listener is not None
+                and not self.stop_request_paths[name].exists()
+                and listener.liveness_expired(output_blocked=self.output_lock.locked())
+            ):
+                # This handle belongs to the exact direct child being monitored.
+                # The ordinary exit path owns reaping and bounded respawns.
+                with contextlib.suppress(ProcessLookupError):
+                    self.processes[name].kill()
+                self.write_output(
+                    format_service_line(name, "listener stopped making progress")
+                )
+        elif event.is_set():
             self.required_service_unready_failures = 0
-            self.listener_startup = None
             self.report_starting(False)
-        elif (
-            event is not None
-            and self.listener_startup is not None
-            and self.listener_startup.timed_out()
-        ):
-            self.write_output(
-                format_service_line(self.required_service, "listener startup timed out")
-            )
-            self.record_terminal_exit(self.required_service)
+        elif listener is not None and listener.timed_out():
+            self.write_output(format_service_line(name, "listener startup timed out"))
+            self.record_terminal_exit(name)
 
     def stop_started_services(self) -> None:
         for proc in self.processes.values():
@@ -752,7 +788,7 @@ def run_services(
                 ret = proc.poll()
                 if ret is not None:
                     supervisor.handle_service_exit(name, ret)
-            supervisor.check_required_service_readiness()
+            supervisor.check_required_listener()
             if supervisor.required_service_exit is not None:
                 break
             if supervisor.processes or supervisor.pending_respawns:

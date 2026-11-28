@@ -117,7 +117,7 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     assert callback is observer
     embedding, backend = services
     assert embedding.name == "embedding"
-    assert backend.ready_marker == "Uvicorn running on"
+    assert backend.ready_marker == run_services.EMBEDDED_BACKEND_PROGRESS
     assert backend.command[1:] == [
         "-m",
         "reflexio.server._embedded",

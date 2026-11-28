@@ -5,6 +5,8 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+EMBEDDED_BACKEND_PROGRESS = "Embedded backend event loop progressed"
+EMBEDDED_BACKEND_DRAINING = "Embedded backend is draining"
 SQLITE_MIGRATION_STARTED = "Embedded SQLite migration started"
 SQLITE_MIGRATION_FINISHED = "Embedded SQLite migration finished"
 

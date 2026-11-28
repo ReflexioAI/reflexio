@@ -536,16 +536,99 @@ def test_run_services_reaps_sibling_when_required_child_cannot_return(
 
 @pytest.mark.parametrize(
     ("message", "should_be_ready"),
-    [(b"Application startup complete", False), (b"Uvicorn running on", True)],
+    [
+        (b"Application startup complete", False),
+        (b"Uvicorn running on", False),
+        (utils.EMBEDDED_BACKEND_PROGRESS.encode(), True),
+    ],
 )
 def test_embedded_readiness_requires_the_listener(message, should_be_ready) -> None:
     process = _FakeProcess(pid=1000, polls_to_exit=None)
     process.stdout = io.BytesIO(message + b"\n")
     ready = threading.Event()
     utils._stream_output(
-        process, "backend", threading.Lock(), ready, "Uvicorn running on"
+        process.stdout,
+        "backend",
+        threading.Lock(),
+        ready,
+        utils.EMBEDDED_BACKEND_PROGRESS,
     )
     assert ready.is_set() is should_be_ready
+
+
+def test_ready_embedded_child_without_event_loop_progress_is_replaced(
+    monkeypatch, tmp_path
+):
+    pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
+    monkeypatch.setattr(utils, "_SERVICE_HEALTHY_WINDOW_SECS", 2.0)
+    attempts = []
+
+    class Listener(_FakeProcess):
+        def kill(self) -> None:
+            self._returncode = -1
+            self._polls_to_exit = 0
+            super().kill()
+
+    def fake_popen(_command, **_kwargs):
+        process = Listener(pid=1000 + len(attempts), polls_to_exit=None)
+        process.stdout = io.BytesIO(
+            b"Uvicorn running on\nEmbedded backend event loop progressed\n"
+        )
+        attempts.append(process)
+        return process
+
+    monkeypatch.setattr(utils.subprocess, "Popen", fake_popen)
+    real_sleep = utils.time.sleep
+
+    def limit_test(seconds):
+        real_sleep(seconds)
+        if len(attempts) == 2:
+            (tmp_path / "backend_8071.stop").touch()
+        if utils.time.monotonic() > 10:
+            pytest.fail("watchdog never replaced the unresponsive listener")
+
+    monkeypatch.setattr(utils.time, "sleep", limit_test)
+    utils.run_services(
+        [
+            utils.ServiceConfig(
+                name="backend",
+                command=["backend"],
+                ready_marker=utils.EMBEDDED_BACKEND_PROGRESS,
+                watch_listener_startup=True,
+            )
+        ],
+        {"backend": 8071},
+        required_service="backend",
+    )
+
+    assert len(attempts) == 2
+    assert attempts[0].terminated
+    assert not pidfile.exists()
+
+
+def test_listener_progress_tolerates_delayed_sampling_and_drain(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(utils.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(utils, "_SERVICE_HEALTHY_WINDOW_SECS", 2.0)
+    listener = utils._ListenerStartup(deadline=0.0)
+    listener.observe(utils.EMBEDDED_BACKEND_PROGRESS, ready=True)
+
+    clock[0] += 600.0
+    assert not listener.liveness_expired(output_blocked=False)
+    for _ in range(10):
+        clock[0] += 0.5
+        assert not listener.liveness_expired(output_blocked=True)
+    for _ in range(2):
+        clock[0] += 0.5
+        assert not listener.liveness_expired(output_blocked=False)
+    listener.observe(utils.EMBEDDED_BACKEND_PROGRESS)
+    for _ in range(3):
+        clock[0] += 0.5
+        assert not listener.liveness_expired(output_blocked=False)
+    listener.observe(utils.EMBEDDED_BACKEND_DRAINING)
+    for _ in range(10):
+        clock[0] += 0.5
+        assert not listener.liveness_expired(output_blocked=False)
 
 
 def test_supervisor_reaps_children_if_startup_observer_raises(monkeypatch, tmp_path):
@@ -598,7 +681,7 @@ def test_listener_readiness_is_visible_even_while_the_log_is_forwarded(monkeypat
 
     monkeypatch.setattr(utils.sys, "stdout", Output())
     utils._stream_output(
-        process,
+        process.stdout,
         "backend",
         threading.Lock(),
         startup.ready,
