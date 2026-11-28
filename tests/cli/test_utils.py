@@ -477,12 +477,15 @@ def test_run_services_gives_up_on_crash_loop_and_keeps_sibling_running(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("exit_code", "spawn_fails", "hangs", "expected_attempts"),
+    ("exit_code", "spawn_fails", "polls_to_exit", "expected_attempts"),
     [
-        (0, False, False, 1),
-        (1, False, False, 5),
-        (1, True, False, 2),
-        (1, False, True, 1),
+        (0, False, 1, 1),
+        (1, False, 1, 5),
+        (1, True, 1, 2),
+        (1, False, None, 1),
+        # At a half-second poll interval, each attempt lasts 40 seconds.
+        # It outlives the rapid-crash window without ever becoming ready.
+        (1, False, 81, 5),
     ],
 )
 def test_run_services_reaps_sibling_when_required_child_cannot_return(
@@ -490,7 +493,7 @@ def test_run_services_reaps_sibling_when_required_child_cannot_return(
     tmp_path: Path,
     exit_code: int,
     spawn_fails: bool,
-    hangs: bool,
+    polls_to_exit: int | None,
     expected_attempts: int,
 ) -> None:
     pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
@@ -506,7 +509,7 @@ def test_run_services_reaps_sibling_when_required_child_cannot_return(
             raise OSError("backend binary unavailable")
         return _FakeProcess(
             pid=1100 + len(attempts),
-            polls_to_exit=None if hangs else 1,
+            polls_to_exit=polls_to_exit,
             returncode=exit_code,
         )
 

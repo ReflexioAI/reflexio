@@ -216,7 +216,7 @@ def test_embedded_preparation_preserves_an_existing_sqlite_binding(
         ("127.0.0.1", "localhost"),
     ],
 )
-@pytest.mark.parametrize("launcher", ["cli", "module"])
+@pytest.mark.parametrize("launcher", ["cli", "module", "embedded"])
 def test_occupied_backend_never_prepares_when_pid_tools_cannot_see_it(
     saved_local_config, monkeypatch, listener_host, requested_host, launcher
 ):
@@ -244,6 +244,14 @@ def test_occupied_backend_never_prepares_when_pid_tools_cannot_see_it(
         with pytest.raises(SystemExit):
             if launcher == "cli":
                 run_services.execute(args)
+            elif launcher == "embedded":
+                run_services.start_embedded_backend(
+                    host=requested_host,
+                    port=listener.getsockname()[1],
+                    prepare_instance=lambda: pytest.fail(
+                        "must not prepare the instance"
+                    ),
+                )
             else:
                 from reflexio.server.__main__ import main
 

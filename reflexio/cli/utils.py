@@ -400,6 +400,7 @@ class _ServiceSupervisor:
     output_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     shutting_down: bool = False
     required_service_failed: bool = False
+    required_service_unready_failures: int = 0
     required_service_ready_by: float | None = None
 
     def report_startup_deadline(self, deadline: float | None) -> None:
@@ -465,6 +466,8 @@ class _ServiceSupervisor:
             return
         event = self.ready_events.get(self.required_service)
         if event is None or event.is_set():
+            if event is not None:
+                self.required_service_unready_failures = 0
             self.required_service_ready_by = None
             if self.required_service not in self.pending_respawns:
                 self.report_startup_deadline(None)
@@ -511,7 +514,7 @@ class _ServiceSupervisor:
         self.write_output(format_service_line(name, f"exited with code {ret}"))
         del self.processes[name]
         self.threads.pop(name, None)
-        self.ready_events.pop(name, None)
+        ready = self.ready_events.pop(name).is_set()
         self.write_current_pidfile()
 
         stop_requested = self.stop_request_paths[name].exists()
@@ -531,12 +534,21 @@ class _ServiceSupervisor:
         ]
         failures.append(now)
         self.recent_failures[name] = failures
-        if len(failures) >= _SERVICE_MAX_RAPID_FAILURES:
+        failure_count = len(failures)
+        failure_reason = "rapid failures"
+        if name == self.required_service:
+            self.required_service_unready_failures = (
+                0 if ready else self.required_service_unready_failures + 1
+            )
+            if self.required_service_unready_failures > failure_count:
+                failure_count = self.required_service_unready_failures
+                failure_reason = "attempts that failed to reach readiness"
+        if failure_count >= _SERVICE_MAX_RAPID_FAILURES:
             self.write_output(
                 format_service_line(
                     name,
-                    f"marked degraded after {len(failures)} "
-                    "rapid failures; will not respawn",
+                    f"marked degraded after {failure_count} "
+                    f"{failure_reason}; will not respawn",
                 )
             )
             self.record_terminal_failure(name)

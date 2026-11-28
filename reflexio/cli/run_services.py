@@ -359,9 +359,12 @@ def start_embedded_backend(
     if on_startup_deadline is not None:
         on_startup_deadline(time.monotonic() + _SERVICE_READY_TIMEOUT_SECS)
     try:
-        if prepare_instance is not None:
-            prepare_instance()
-        _execute(args, embedded_backend=True, on_startup_deadline=on_startup_deadline)
+        _execute(
+            args,
+            embedded_backend=True,
+            prepare_instance=prepare_instance,
+            on_startup_deadline=on_startup_deadline,
+        )
     finally:
         if on_startup_deadline is not None:
             on_startup_deadline(None)
@@ -377,6 +380,7 @@ def _execute(
     *,
     storage: str | None = None,
     embedded_backend: bool = False,
+    prepare_instance: Callable[[], None] | None = None,
     on_startup_deadline: Callable[[float | None], None] | None = None,
 ) -> None:
     load_local_launch_env()
@@ -404,6 +408,8 @@ def _execute(
         ensure_requested_ports_available(
             {"backend": ports["backend"]}, host=args.backend_host
         )
+        if prepare_instance is not None:
+            prepare_instance()
         if storage is None:
             prepare_local_config(require_sqlite=embedded_backend)
 
