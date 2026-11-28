@@ -740,15 +740,42 @@ _LOCAL_SCHEDULERS: dict[tuple[str, Path | int], PlaybookAggregationScheduler] = 
 _LOCAL_SCHEDULERS_LOCK = threading.Lock()
 
 
-def _local_scheduler_target(context: RequestContext) -> tuple[str, Path | int]:
+def ensure_local_playbook_aggregation_scheduler(
+    request_context: RequestContext, *, require_current_config: bool = False
+) -> PlaybookAggregationScheduler | None:
+    """Provide the SQLite worker, optionally requiring the current configuration."""
     from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 
-    storage = context.storage
+    storage = request_context.storage
+    if not isinstance(storage, SQLiteStorage):
+        return None
     # Separate in-memory connections have separate receipts. On disk the
     # physical path survives configuration reload and connection replacement.
-    if isinstance(storage, SQLiteStorage) and storage.db_path != ":memory:":
-        return context.org_id, Path(storage.db_path).resolve()
-    return context.org_id, id(storage)
+    target = (
+        request_context.org_id,
+        id(storage)
+        if storage.db_path == ":memory:"
+        else Path(storage.db_path).resolve(),
+    )
+
+    def provider() -> tuple[RequestContext]:
+        return (request_context,)
+
+    with _LOCAL_SCHEDULERS_LOCK:
+        current_config = _context_matches_current_config(request_context)
+        if require_current_config and not current_config:
+            return None
+        scheduler = _LOCAL_SCHEDULERS.get(target)
+        if scheduler is None or not scheduler.is_running():
+            scheduler = PlaybookAggregationScheduler(context_provider=provider)
+            scheduler._uses_local_context_registry = True  # noqa: SLF001 - only local registrations refresh.
+            _LOCAL_SCHEDULERS[target] = scheduler
+            scheduler.start()
+        elif current_config:
+            # A late post-persist notification can carry stale configuration.
+            # An in-flight attempt still retains its original context.
+            scheduler._context_provider = provider  # noqa: SLF001 - local registry owns provider refresh.
+        return scheduler
 
 
 def _context_matches_current_config(context: RequestContext) -> bool:
@@ -761,31 +788,3 @@ def _context_matches_current_config(context: RequestContext) -> bool:
         # An unverified refresh must not displace the active context.
         return False
     return revision is not None and revision == configurator.loaded_config_version
-
-
-def ensure_local_playbook_aggregation_scheduler(
-    request_context: RequestContext,
-) -> PlaybookAggregationScheduler | None:
-    """Lazily provide the time-driven scheduler in OSS local mode."""
-    if request_context.storage is None or os.getenv("DEPLOYMENT_MODE", "").strip() in {
-        "platform",
-        "self_host",
-    }:
-        return None
-    target = _local_scheduler_target(request_context)
-
-    def provider() -> tuple[RequestContext]:
-        return (request_context,)
-
-    with _LOCAL_SCHEDULERS_LOCK:
-        scheduler = _LOCAL_SCHEDULERS.get(target)
-        if scheduler is None or not scheduler.is_running():
-            scheduler = PlaybookAggregationScheduler(context_provider=provider)
-            scheduler._uses_local_context_registry = True  # noqa: SLF001 - only local registrations refresh.
-            _LOCAL_SCHEDULERS[target] = scheduler
-            scheduler.start()
-        elif _context_matches_current_config(request_context):
-            # A late post-persist notification can carry stale configuration.
-            # An in-flight attempt still retains its original context.
-            scheduler._context_provider = provider  # noqa: SLF001 - local registry owns provider refresh.
-        return scheduler

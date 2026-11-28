@@ -49,9 +49,9 @@ def test_receipt_lookup_checks_dedicated_capability(available, existing, increme
         assert response.status_code == (404 if available else 503)
 
 
-@pytest.mark.parametrize("deployment_mode", [None, "platform", "self_host"])
+@pytest.mark.parametrize("local_storage", [True, False], ids=["sqlite", "remote"])
 def test_request_org_admission_and_restart_poll_register_only_local_worker(
-    tmp_path, monkeypatch, deployment_mode
+    tmp_path, monkeypatch, local_storage
 ):
     from types import SimpleNamespace
 
@@ -65,11 +65,8 @@ def test_request_org_admission_and_restart_poll_register_only_local_worker(
         aggregation_scheduler,
     )
     from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+    from reflexio.server.services.storage.storage_base import BaseStorage
 
-    if deployment_mode is None:
-        monkeypatch.delenv("DEPLOYMENT_MODE", raising=False)
-    else:
-        monkeypatch.setenv("DEPLOYMENT_MODE", deployment_mode)
     monkeypatch.setattr(aggregation_scheduler, "_LOCAL_SCHEDULERS", {})
     starts = MagicMock()
     monkeypatch.setattr(
@@ -80,8 +77,14 @@ def test_request_org_admission_and_restart_poll_register_only_local_worker(
         "create_generation_litellm_client",
         lambda _context: MagicMock(),
     )
-    storage = SQLiteStorage(org_id="request-org", db_path=str(tmp_path / "request.db"))
-    storage.supports_incremental_playbook_aggregation = False
+    db_path = tmp_path / "request.db"
+    sqlite_storage = SQLiteStorage(org_id="request-org", db_path=str(db_path))
+    sqlite_storage.supports_incremental_playbook_aggregation = False
+    storage = (
+        sqlite_storage
+        if local_storage
+        else MagicMock(wraps=sqlite_storage, spec=BaseStorage)
+    )
     configurator = MagicMock(spec=BaseConfigurator)
     configurator.get_prompt_bank_paths.return_value = []
     configurator.create_storage.return_value = storage
@@ -115,7 +118,7 @@ def test_request_org_admission_and_restart_poll_register_only_local_worker(
         )
         assert response.status_code == 202 and response.json()["status"] == "queued"
         operation_id = response.json()["operation_id"]
-        expected_starts = 1 if deployment_mode is None else 0
+        expected_starts = 1 if local_storage else 0
         assert starts.call_count == expected_starts
         conflict = client.post(
             "/api/playbook_aggregation_operations",
@@ -126,8 +129,8 @@ def test_request_org_admission_and_restart_poll_register_only_local_worker(
         aggregation_scheduler._LOCAL_SCHEDULERS.clear()
         polled = client.get(f"/api/playbook_aggregation_operations/{operation_id}")
         assert polled.status_code == 200 and polled.json()["status"] == "queued"
-        if deployment_mode is None:
-            target = aggregation_scheduler._local_scheduler_target(context)
+        if local_storage:
+            target = context.org_id, db_path.resolve()
             assert set(aggregation_scheduler._LOCAL_SCHEDULERS) == {target}
             scheduler = aggregation_scheduler._LOCAL_SCHEDULERS[target]
             assert list(scheduler._context_provider()) == [context]
@@ -146,7 +149,7 @@ def test_request_org_admission_and_restart_poll_register_only_local_worker(
             )
     finally:
         client.close()
-        storage.conn.close()
+        sqlite_storage.conn.close()
 
 
 def test_missing_sqlite_vec_blocks_admission_without_hiding_receipts(tmp_path):

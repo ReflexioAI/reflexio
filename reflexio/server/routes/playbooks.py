@@ -94,6 +94,7 @@ from reflexio.server.services.playbook.aggregation_scheduler import (
 )
 from reflexio.server.services.playbook.review_service import new_review_run_id
 from reflexio.server.services.search_metering_worker import enqueue_search_metering
+from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 from reflexio.server.services.storage.storage_base import BaseStorage
 
 logger = logging.getLogger(__name__)
@@ -443,6 +444,14 @@ async def run_playbook_aggregation(
     org_id: str = Depends(default_get_org_id),
 ) -> RunPlaybookAggregationResponse:
     admission = await run_in_threadpool(_begin_blocking_aggregation, org_id, payload)
+    if admission is None:
+        return await run_in_threadpool(
+            _run_inline_aggregation,
+            org_id,
+            lambda: publisher_api.run_playbook_aggregation(
+                org_id=org_id, request=payload
+            ),
+        )
     if isinstance(admission, RunPlaybookAggregationResponse):
         return admission
 
@@ -471,7 +480,11 @@ async def run_playbook_aggregation(
 
 def _begin_blocking_aggregation(
     org_id: str, payload: RunPlaybookAggregationRequest
-) -> RunPlaybookAggregationResponse | tuple[BaseStorage, PlaybookAggregationOperation]:
+) -> (
+    RunPlaybookAggregationResponse
+    | tuple[BaseStorage, PlaybookAggregationOperation]
+    | None
+):
     reflexio = publisher_api.get_reflexio(org_id=org_id)
     storage = reflexio.request_context.storage
     if storage is not None and storage.supports_durable_playbook_aggregation_operations:
@@ -489,8 +502,10 @@ def _begin_blocking_aggregation(
                 # Publish the current local context before the receipt becomes
                 # visible to any tick that captured a previous context.
                 scheduler = ensure_local_playbook_aggregation_scheduler(
-                    reflexio.request_context
+                    reflexio.request_context, require_current_config=True
                 )
+                if isinstance(storage, SQLiteStorage) and scheduler is None:
+                    return None
                 try:
                     operation = storage.submit_playbook_aggregation_operation(
                         command.request_id, command.agent_version
@@ -506,10 +521,7 @@ def _begin_blocking_aggregation(
 
     # Unsupported storage and legacy configurations still use the direct result
     # path, including the existing skipped result for disabled aggregation.
-    return _run_inline_aggregation(
-        org_id,
-        lambda: publisher_api.run_playbook_aggregation(org_id=org_id, request=payload),
-    )
+    return None
 
 
 def _run_inline_aggregation[T](org_id: str, run: Callable[[], T]) -> T:
