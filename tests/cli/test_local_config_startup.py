@@ -48,12 +48,12 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
         port = probe.getsockname()[1]
     original = saved_local_config.read_text()
     captured = []
-    deadlines = []
-    observer = deadlines.append
+    startup = []
+    observer = startup.append
     prepared = []
 
     def prepare_instance():
-        assert len(deadlines) == 1 and deadlines[0] is not None
+        assert startup == [True]
         prepared.append(True)
 
     monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "cloud")
@@ -61,8 +61,8 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     monkeypatch.setattr(
         run_services,
         "run_services",
-        lambda services, ports, *, required_service, on_startup_deadline: (
-            captured.append((services, ports, required_service, on_startup_deadline))
+        lambda services, ports, *, required_service, on_starting: captured.append(
+            (services, ports, required_service, on_starting)
         ),
     )
 
@@ -70,11 +70,11 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
         host="127.0.0.1",
         port=port,
         prepare_instance=prepare_instance,
-        on_startup_deadline=observer,
+        on_starting=observer,
     )
 
     assert prepared == [True]
-    assert deadlines[-1] is None
+    assert startup == [True, False]
     ((services, ports, required_service, callback),) = captured
     assert required_service == "backend"
     assert callback is observer

@@ -482,10 +482,12 @@ def test_run_services_gives_up_on_crash_loop_and_keeps_sibling_running(
         (0, False, 1, 1),
         (1, False, 1, 5),
         (1, True, 1, 2),
-        (1, False, None, 1),
         # At a half-second poll interval, each attempt lasts 40 seconds.
         # It outlives the rapid-crash window without ever becoming ready.
         (1, False, 81, 5),
+        # A still-running backend can spend longer than the old shell
+        # grace interval in a SQLite migration before it reports readiness.
+        (1, False, 201, 5),
     ],
 )
 def test_run_services_reaps_sibling_when_required_child_cannot_return(
@@ -499,7 +501,7 @@ def test_run_services_reaps_sibling_when_required_child_cannot_return(
     pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
     sibling = _FakeProcess(pid=1001, polls_to_exit=None)
     attempts = []
-    deadlines: list[float | None] = []
+    startup: list[bool] = []
 
     def fake_popen(command, **_kwargs):
         if command[0] == "sibling":
@@ -523,14 +525,11 @@ def test_run_services_reaps_sibling_when_required_child_cannot_return(
             ],
             {"backend": 8071, "sibling": 8072},
             required_service="backend",
-            on_startup_deadline=deadlines.append,
+            on_starting=startup.append,
         )
 
     assert len(attempts) == expected_attempts
-    active = [deadline for deadline in deadlines if deadline is not None]
-    assert active == sorted(active)
-    assert len(active) >= expected_attempts
-    assert deadlines[-1] is None
+    assert startup == [True, False]
     assert sibling.terminated
     assert not pidfile.exists()
 

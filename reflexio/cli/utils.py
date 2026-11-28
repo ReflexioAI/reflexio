@@ -394,7 +394,7 @@ class _ServiceSupervisor:
     pidfile: Path
     stop_request_paths: dict[str, Path]
     required_service: str | None = None
-    on_startup_deadline: Callable[[float | None], None] | None = None
+    on_starting: Callable[[bool], None] | None = None
     processes: dict[str, subprocess.Popen[bytes]] = dataclasses.field(
         default_factory=dict
     )
@@ -406,11 +406,14 @@ class _ServiceSupervisor:
     shutting_down: bool = False
     required_service_exit: Literal["stopped", "failed"] | None = None
     required_service_unready_failures: int = 0
-    required_service_ready_by: float | None = None
+    required_service_starting: bool = False
 
-    def report_startup_deadline(self, deadline: float | None) -> None:
-        if self.on_startup_deadline is not None:
-            self.on_startup_deadline(deadline)
+    def report_starting(self, starting: bool) -> None:
+        if self.required_service_starting == starting:
+            return
+        self.required_service_starting = starting
+        if self.on_starting is not None:
+            self.on_starting(starting)
 
     def record_terminal_exit(self, name: str, *, stopped: bool = False) -> None:
         if name == self.required_service:
@@ -461,28 +464,15 @@ class _ServiceSupervisor:
             raise
         self.write_output(f"  {svc.name} started (PID {proc.pid})")
         if svc.name == self.required_service:
-            self.required_service_ready_by = (
-                time.monotonic() + _SERVICE_READY_TIMEOUT_SECS
-            )
-            self.report_startup_deadline(self.required_service_ready_by)
+            self.report_starting(True)
 
     def check_required_service_readiness(self) -> None:
-        if self.required_service is None or self.required_service_ready_by is None:
+        if self.required_service is None or not self.required_service_starting:
             return
         event = self.ready_events.get(self.required_service)
-        if event is None or event.is_set():
-            if event is not None:
-                self.required_service_unready_failures = 0
-            self.required_service_ready_by = None
-            if self.required_service not in self.pending_respawns:
-                self.report_startup_deadline(None)
-        elif time.monotonic() >= self.required_service_ready_by:
-            self.write_output(
-                format_service_line(
-                    self.required_service, "startup readiness timed out"
-                )
-            )
-            self.record_terminal_exit(self.required_service)
+        if event is not None and event.is_set():
+            self.required_service_unready_failures = 0
+            self.report_starting(False)
 
     def stop_started_services(self) -> None:
         for proc in self.processes.values():
@@ -496,6 +486,7 @@ class _ServiceSupervisor:
             except subprocess.TimeoutExpired:
                 with contextlib.suppress(OSError):
                     proc.kill()
+                    proc.wait()
         for thread in self.threads.values():
             thread.join(timeout=1.0)
 
@@ -561,9 +552,7 @@ class _ServiceSupervisor:
 
         self.pending_respawns[name] = now + _SERVICE_RESPAWN_DELAY_SECS
         if name == self.required_service:
-            self.report_startup_deadline(
-                self.pending_respawns[name] + _SERVICE_READY_TIMEOUT_SECS
-            )
+            self.report_starting(True)
 
     def respawn_due_services(self) -> None:
         if self.shutting_down:
@@ -599,7 +588,7 @@ def run_services(
     *,
     on_all_ready: Callable[[dict[str, int]], None] | None = None,
     required_service: str | None = None,
-    on_startup_deadline: Callable[[float | None], None] | None = None,
+    on_starting: Callable[[bool], None] | None = None,
 ) -> None:
     """Launch services, pipe output with prefixes, and manage lifecycle.
 
@@ -615,9 +604,9 @@ def run_services(
         ports: Port mapping for pidfile identification.
         on_all_ready: Optional callback invoked with ports when all services are ready.
         required_service: Finish with this child after a terminal exit or stop request.
-        on_startup_deadline: Report the active startup deadline on the local
-            monotonic clock, or None when startup is no longer pending. The
-            observer must handle its own errors and return without blocking.
+        on_starting: Observe whether the required service is starting or
+            retrying. The observer must handle its own errors and return
+            without blocking.
     """
     pidfile = get_pidfile_path(ports)
     supervisor = _ServiceSupervisor(
@@ -627,13 +616,15 @@ def run_services(
             name: get_stop_request_path(name, ports[name]) for name in ports
         },
         required_service=required_service,
-        on_startup_deadline=on_startup_deadline,
+        on_starting=on_starting,
     )
 
-    signal.signal(signal.SIGINT, supervisor.request_shutdown)
-    signal.signal(signal.SIGTERM, supervisor.request_shutdown)
-
+    handlers = {
+        signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)
+    }
     try:
+        for signum in handlers:
+            signal.signal(signum, supervisor.request_shutdown)
         ensure_requested_ports_available(ports)
         for path in supervisor.stop_request_paths.values():
             remove_pidfile(path)
@@ -649,9 +640,6 @@ def run_services(
                     f"Waiting up to {_LOCAL_INFERENCE_READY_TIMEOUT_SECS:g}s for "
                     "local inference readiness; first launch "
                     "may download and initialize embedding and reranker models."
-                )
-                supervisor.report_startup_deadline(
-                    time.monotonic() + _LOCAL_INFERENCE_READY_TIMEOUT_SECS
                 )
                 if not _wait_for_all_ready(
                     {"embedding": supervisor.ready_events["embedding"]},
@@ -709,7 +697,9 @@ def run_services(
     except KeyboardInterrupt:
         supervisor.shutdown()
     finally:
-        supervisor.report_startup_deadline(None)
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        supervisor.report_starting(False)
 
 
 def stop_services(

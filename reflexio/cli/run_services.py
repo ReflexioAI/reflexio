@@ -19,7 +19,6 @@ from reflexio.cli.env_loader import (
     local_worker_env,
 )
 from reflexio.cli.utils import (
-    _SERVICE_READY_TIMEOUT_SECS,
     ServiceConfig,
     get_env_port,
     run_services,
@@ -346,28 +345,29 @@ def start_embedded_backend(
     host: str,
     port: int,
     prepare_instance: Callable[[], None] | None = None,
-    on_startup_deadline: Callable[[float | None], None] | None = None,
+    on_starting: Callable[[bool], None] | None = None,
 ) -> None:
-    """Prepare the local instance and supervise its bounded startup.
+    """Prepare the local instance and observe its supervised startup.
 
-    The embedder can prepare its stored identity before SDK configuration
-    discovery. The observer uses the local monotonic clock and receives None
-    when there is no pending startup.
+    Instance preparation runs after the port check and before SDK storage
+    discovery. The observer sees preparation and retries as startup. A
+    live SQLite migration can finish even when its duration exceeds a
+    normal listener readiness wait.
     """
     block_implicit_dotenv_walkup()
     args = argparse.Namespace(only="backend", backend_host=host, backend_port=port)
-    if on_startup_deadline is not None:
-        on_startup_deadline(time.monotonic() + _SERVICE_READY_TIMEOUT_SECS)
+    if on_starting is not None:
+        on_starting(True)
     try:
         _execute(
             args,
             embedded_backend=True,
             prepare_instance=prepare_instance,
-            on_startup_deadline=on_startup_deadline,
+            on_starting=on_starting,
         )
     finally:
-        if on_startup_deadline is not None:
-            on_startup_deadline(None)
+        if on_starting is not None:
+            on_starting(False)
 
 
 def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
@@ -381,7 +381,7 @@ def _execute(
     storage: str | None = None,
     embedded_backend: bool = False,
     prepare_instance: Callable[[], None] | None = None,
-    on_startup_deadline: Callable[[float | None], None] | None = None,
+    on_starting: Callable[[bool], None] | None = None,
 ) -> None:
     load_local_launch_env()
 
@@ -514,7 +514,7 @@ def _execute(
             services,
             started_ports,
             required_service="backend",
-            on_startup_deadline=on_startup_deadline,
+            on_starting=on_starting,
         )
     else:
         run_services(services, started_ports)
