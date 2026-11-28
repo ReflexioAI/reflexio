@@ -27,7 +27,10 @@ def main() -> None:
         log_config=UVICORN_LOG_CONFIG,
         proxy_headers=False,
     )
-    uvicorn.Server(config).run()
+    server = uvicorn.Server(config)
+    server.run()
+    if not server.started:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

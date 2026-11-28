@@ -83,4 +83,11 @@ def prepare_local_config(
     )
 
     storage = LocalFileConfigStorage(org_id or default_org_id(), base_dir=base_dir)
-    return storage.prepare_for_startup(edit=_require_sqlite if require_sqlite else None)
+    if not require_sqlite:
+        return storage.prepare_for_startup()
+    initial = (
+        storage.get_default_config().model_dump(mode="json")
+        if not Path(storage.config_file).exists()
+        else None
+    )
+    return storage.prepare_for_startup(edit=_require_sqlite, initial_document=initial)

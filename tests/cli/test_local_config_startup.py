@@ -4,6 +4,7 @@ import json
 import os
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -94,6 +95,47 @@ def test_embedded_launch_rejects_a_native_saved_dataset_even_with_sqlite_env(
         run_services.start_embedded_backend(host="127.0.0.1", port=port)
 
     assert saved_local_config.read_text() == original
+
+
+def test_embedded_first_launch_initializes_a_missing_sqlite_config(
+    saved_local_config, monkeypatch
+):
+    saved_local_config.unlink()
+    launches = []
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setattr(
+        run_services, "run_services", lambda *args: launches.append(args)
+    )
+
+    run_services.start_embedded_backend(host="127.0.0.1", port=port)
+
+    assert len(launches) == 1
+    config = LocalConfigFile(saved_local_config).read_document()
+    assert config["storage_config"]["type"] == "sqlite"
+
+
+def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(monkeypatch):
+    from reflexio.server import _embedded
+
+    monkeypatch.setattr(
+        "sys.argv", ["embedded", "--host", "127.0.0.1", "--port", "15087"]
+    )
+    monkeypatch.setattr(_embedded, "initialize_server_runtime", lambda: None)
+    monkeypatch.setattr(
+        _embedded, "_prepare_local_backend", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        _embedded.uvicorn,
+        "Server",
+        lambda _config: SimpleNamespace(started=False, run=lambda: None),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        _embedded.main()
+
+    assert exc.value.code == 1
 
 
 @pytest.mark.parametrize(
