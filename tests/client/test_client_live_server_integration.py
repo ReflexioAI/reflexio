@@ -529,9 +529,14 @@ def test_run_playbook_aggregation_returns_blocking_result(live):
     assert aggregation is not None
 
 
-def test_background_aggregation_commits_while_execution_capacity_is_busy(live):
+def test_background_aggregation_commits_while_execution_capacity_is_busy(
+    live, monkeypatch
+):
+    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
     with try_aggregation_capacity(live.org_id) as admitted:
         assert admitted
+        with try_aggregation_capacity(live.org_id) as available:
+            assert not available
         scheduler = ensure_local_playbook_aggregation_scheduler(live.context)
         assert scheduler is not None
         try:
