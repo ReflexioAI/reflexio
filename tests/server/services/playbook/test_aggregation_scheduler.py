@@ -642,6 +642,13 @@ def test_local_aggregation_refreshes_context_without_moving_prior_receipts(
             is first
         )
         assert tuple(first._context_provider()) == (same_target,)
+        # A tick started before reconfiguration can see committed receipts, but
+        # it must defer rather than claim under the superseded configuration.
+        first._run_context(initial)
+        assert (
+            stores[1].get_playbook_aggregation_operation(receipt.operation_id)
+            == receipt
+        )
 
         second = aggregation_scheduler.ensure_local_playbook_aggregation_scheduler(
             new_target

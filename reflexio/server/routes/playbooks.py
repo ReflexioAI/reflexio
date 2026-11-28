@@ -486,6 +486,11 @@ def _begin_blocking_aggregation(
                 # Keep the compatibility endpoint's broader legacy version input.
                 pass
             else:
+                # Publish the current local context before the receipt becomes
+                # visible to any tick that captured a previous context.
+                scheduler = ensure_local_playbook_aggregation_scheduler(
+                    reflexio.request_context
+                )
                 try:
                     operation = storage.submit_playbook_aggregation_operation(
                         command.request_id, command.agent_version
@@ -495,9 +500,6 @@ def _begin_blocking_aggregation(
                         success=False,
                         message="another playbook aggregation is already running for this organization",
                     )
-                scheduler = ensure_local_playbook_aggregation_scheduler(
-                    reflexio.request_context
-                )
                 if scheduler is not None:
                     scheduler.wake()
                 return storage, operation

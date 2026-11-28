@@ -276,6 +276,7 @@ class PlaybookAggregationScheduler(ThreadedScheduler):
             start_gate=start_gate,
         )
         self._context_provider = context_provider
+        self._uses_local_context_registry = False
         self._scope_inventory_provider = scope_inventory_provider
         self._on_work_claimed = on_work_claimed
         self._on_scope_deferred = on_scope_deferred
@@ -365,6 +366,10 @@ class PlaybookAggregationScheduler(ThreadedScheduler):
             on_work_claimed=self._on_work_claimed,
             on_claim_completed=lambda: report_background_success(
                 f"playbook-aggregation-org:{org_id}:{project_id}"
+            ),
+            context_is_current=lambda: (
+                not self._uses_local_context_registry
+                or context is next(iter(self._context_provider()), None)
             ),
         ):
             return
@@ -776,6 +781,7 @@ def ensure_local_playbook_aggregation_scheduler(
         scheduler = _LOCAL_SCHEDULERS.get(target)
         if scheduler is None or not scheduler.is_running():
             scheduler = PlaybookAggregationScheduler(context_provider=provider)
+            scheduler._uses_local_context_registry = True  # noqa: SLF001 - only local registrations refresh.
             _LOCAL_SCHEDULERS[target] = scheduler
             scheduler.start()
         elif _context_matches_current_config(request_context):
@@ -783,11 +789,3 @@ def ensure_local_playbook_aggregation_scheduler(
             # An in-flight attempt still retains its original context.
             scheduler._context_provider = provider  # noqa: SLF001 - local registry owns provider refresh.
         return scheduler
-
-
-def stop_local_playbook_aggregation_schedulers() -> None:
-    """Join local workers, including ones still draining a prior database."""
-    with _LOCAL_SCHEDULERS_LOCK:
-        schedulers = tuple(_LOCAL_SCHEDULERS.values())
-    for scheduler in schedulers:
-        scheduler.stop()
