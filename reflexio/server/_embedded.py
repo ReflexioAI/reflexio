@@ -32,6 +32,7 @@ def main() -> None:
         "reflexio.server.api:app",
         host=args.host,
         port=args.port,
+        workers=1,
         log_config=UVICORN_LOG_CONFIG,
         proxy_headers=False,
     )
