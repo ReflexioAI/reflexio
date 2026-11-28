@@ -318,7 +318,7 @@ def test_run_services_waits_for_local_embedding_before_starting_backend(
         lifecycle.append(f"start:{command[0]}")
         return _FakeProcess(pid=1000 + len(lifecycle), polls_to_exit=1)
 
-    def fake_wait_for_ready(ready_events, processes, *, timeout) -> bool:
+    def fake_wait_for_ready(ready_events, processes, *, timeout, stop_request) -> bool:
         assert set(ready_events) == {"embedding"}
         assert set(processes) == {"embedding"}
         assert timeout == utils._LOCAL_INFERENCE_READY_TIMEOUT_SECS
@@ -473,6 +473,125 @@ def test_run_services_gives_up_on_crash_loop_and_keeps_sibling_running(
     assert sibling._poll_count == 10
     assert sibling.terminated is False
     assert "marked degraded after 5 rapid failures" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("exit_code", "spawn_fails", "polls_to_exit", "expected_attempts"),
+    [
+        (0, False, 1, 1),
+        (1, False, 1, 5),
+        (1, True, 1, 2),
+        # At a half-second poll interval, each attempt lasts 40 seconds.
+        # It outlives the rapid-crash window without ever becoming ready.
+        (1, False, 81, 5),
+        # A still-running backend can spend longer than the old shell
+        # grace interval in a SQLite migration before it reports readiness.
+        (1, False, 201, 5),
+    ],
+)
+def test_run_services_reaps_sibling_when_required_child_cannot_return(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exit_code: int,
+    spawn_fails: bool,
+    polls_to_exit: int | None,
+    expected_attempts: int,
+) -> None:
+    pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
+    sibling = _FakeProcess(pid=1001, polls_to_exit=None)
+    attempts = []
+    startup: list[bool] = []
+
+    def fake_popen(command, **_kwargs):
+        if command[0] == "sibling":
+            return sibling
+        attempts.append(command)
+        if spawn_fails and len(attempts) == 2:
+            raise OSError("backend binary unavailable")
+        return _FakeProcess(
+            pid=1100 + len(attempts),
+            polls_to_exit=polls_to_exit,
+            returncode=exit_code,
+        )
+
+    monkeypatch.setattr(utils.subprocess, "Popen", fake_popen)
+
+    with pytest.raises(RuntimeError, match="Required service backend stopped"):
+        utils.run_services(
+            [
+                utils.ServiceConfig(name="backend", command=["backend"]),
+                utils.ServiceConfig(name="sibling", command=["sibling"]),
+            ],
+            {"backend": 8071, "sibling": 8072},
+            required_service="backend",
+            on_starting=startup.append,
+        )
+
+    assert len(attempts) == expected_attempts
+    assert startup == [True, False]
+    assert sibling.terminated
+    assert not pidfile.exists()
+
+
+@pytest.mark.parametrize(
+    ("message", "should_be_ready"),
+    [(b"Application startup complete", False), (b"Uvicorn running on", True)],
+)
+def test_embedded_readiness_requires_the_listener(message, should_be_ready) -> None:
+    process = _FakeProcess(pid=1000, polls_to_exit=None)
+    process.stdout = io.BytesIO(message + b"\n")
+    ready = threading.Event()
+    utils._stream_output(
+        process, "backend", threading.Lock(), ready, "Uvicorn running on"
+    )
+    assert ready.is_set() is should_be_ready
+
+
+@pytest.mark.parametrize("phase", ["bound", "before_bind", "retry", "inference"])
+def test_stopping_required_child_reaps_owned_services(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str
+) -> None:
+    pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
+    sibling = _FakeProcess(pid=1001, polls_to_exit=None)
+    stop = utils.get_stop_request_path("backend", 8071)
+    attempts: list[int] = []
+
+    def fake_popen(command, **_kwargs):
+        if command[0] != "backend":
+            return sibling
+        attempts.append(1)
+        if phase == "bound":
+            stop.touch()
+        return _FakeProcess(
+            pid=1002,
+            polls_to_exit=None if phase == "before_bind" else 1,
+            returncode=-15,
+        )
+
+    sleep = utils.time.sleep
+
+    def stop_while_waiting(seconds):
+        if phase != "bound":
+            stop.touch()
+        sleep(seconds)
+
+    monkeypatch.setattr(utils.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(utils.time, "sleep", stop_while_waiting)
+    companion = "embedding" if phase == "inference" else "sibling"
+    utils.run_services(
+        [
+            utils.ServiceConfig(name="backend", command=["backend"]),
+            utils.ServiceConfig(name=companion, command=[companion]),
+        ],
+        {"backend": 8071, companion: 8072},
+        required_service="backend",
+    )
+
+    assert len(attempts) == (0 if phase == "inference" else 1)
+    assert sibling.terminated
+    assert not pidfile.exists()
+    assert not stop.exists()
 
 
 @pytest.mark.unit

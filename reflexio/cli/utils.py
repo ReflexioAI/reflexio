@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from reflexio.cli.log_format import format_service_line
 from reflexio.native_compute import native_compute_env
@@ -32,6 +32,7 @@ class ServiceConfig:
     command: list[str]
     cwd: str | None = None
     env: dict[str, str] | None = None
+    ready_marker: str | None = None
 
 
 def get_env_port(name: str, default: int) -> int:
@@ -340,6 +341,7 @@ def _stream_output(
     service_name: str,
     lock: threading.Lock,
     ready_event: threading.Event,
+    ready_marker: str | None = None,
 ) -> None:
     """Read subprocess stdout line by line, prefix, and write to stdout.
 
@@ -348,8 +350,11 @@ def _stream_output(
         service_name: Name of the service for prefixing.
         lock: Lock to prevent interleaved partial lines.
         ready_event: Event to set when the service is ready.
+        ready_marker: Specific readiness line expected from this child.
     """
-    ready_patterns = _READY_PATTERNS.get(service_name, [])
+    ready_patterns = (
+        [ready_marker] if ready_marker else _READY_PATTERNS.get(service_name, [])
+    )
     assert proc.stdout is not None  # noqa: S101
     for raw_line in proc.stdout:
         line = raw_line.decode("utf-8", errors="replace").rstrip()
@@ -368,12 +373,15 @@ def _wait_for_all_ready(
     processes: Mapping[str, _PollableProcess],
     *,
     timeout: float | None = None,
+    stop_request: Path | None = None,
 ) -> bool:
-    """Wait for readiness, returning early when a child exits or times out."""
+    """Wait for readiness until exit, timeout, or an explicit stop."""
     deadline = time.monotonic() + (
         _SERVICE_READY_TIMEOUT_SECS if timeout is None else timeout
     )
     while time.monotonic() < deadline:
+        if stop_request is not None and stop_request.exists():
+            return False
         if any(proc.poll() is not None for proc in processes.values()):
             return False
         if all(event.is_set() for event in ready_events.values()):
@@ -388,6 +396,8 @@ class _ServiceSupervisor:
     service_configs: dict[str, ServiceConfig]
     pidfile: Path
     stop_request_paths: dict[str, Path]
+    required_service: str | None = None
+    on_starting: Callable[[bool], None] | None = None
     processes: dict[str, subprocess.Popen[bytes]] = dataclasses.field(
         default_factory=dict
     )
@@ -397,6 +407,20 @@ class _ServiceSupervisor:
     pending_respawns: dict[str, float] = dataclasses.field(default_factory=dict)
     output_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     shutting_down: bool = False
+    required_service_exit: Literal["stopped", "failed"] | None = None
+    required_service_unready_failures: int = 0
+    required_service_starting: bool = False
+
+    def report_starting(self, starting: bool) -> None:
+        if self.required_service_starting == starting:
+            return
+        self.required_service_starting = starting
+        if self.on_starting is not None:
+            self.on_starting(starting)
+
+    def record_terminal_exit(self, name: str, *, stopped: bool = False) -> None:
+        if name == self.required_service:
+            self.required_service_exit = "stopped" if stopped else "failed"
 
     def write_output(self, message: str) -> None:
         with self.output_lock:
@@ -430,7 +454,7 @@ class _ServiceSupervisor:
             self.ready_events[svc.name] = ready_event
             thread = threading.Thread(
                 target=_stream_output,
-                args=(proc, svc.name, self.output_lock, ready_event),
+                args=(proc, svc.name, self.output_lock, ready_event, svc.ready_marker),
                 daemon=True,
             )
             thread.start()
@@ -442,6 +466,16 @@ class _ServiceSupervisor:
                 proc.terminate()
             raise
         self.write_output(f"  {svc.name} started (PID {proc.pid})")
+        if svc.name == self.required_service:
+            self.report_starting(True)
+
+    def check_required_service_readiness(self) -> None:
+        if self.required_service is None or not self.required_service_starting:
+            return
+        event = self.ready_events.get(self.required_service)
+        if event is not None and event.is_set():
+            self.required_service_unready_failures = 0
+            self.report_starting(False)
 
     def stop_started_services(self) -> None:
         for proc in self.processes.values():
@@ -455,6 +489,7 @@ class _ServiceSupervisor:
             except subprocess.TimeoutExpired:
                 with contextlib.suppress(OSError):
                     proc.kill()
+                    proc.wait()
         for thread in self.threads.values():
             thread.join(timeout=1.0)
 
@@ -469,16 +504,19 @@ class _ServiceSupervisor:
         self.shutting_down = True
         self.write_output("\nShutting down services...")
         self.stop_started_services()
+        self.clear_process_records()
+        sys.exit(0)
+
+    def clear_process_records(self) -> None:
         remove_pidfile(self.pidfile)
         for path in self.stop_request_paths.values():
             remove_pidfile(path)
-        sys.exit(0)
 
     def handle_service_exit(self, name: str, ret: int) -> None:
         self.write_output(format_service_line(name, f"exited with code {ret}"))
         del self.processes[name]
         self.threads.pop(name, None)
-        self.ready_events.pop(name, None)
+        ready = self.ready_events.pop(name).is_set()
         self.write_current_pidfile()
 
         stop_requested = self.stop_request_paths[name].exists()
@@ -486,6 +524,8 @@ class _ServiceSupervisor:
         if ret == 0 or self.shutting_down or stop_requested:
             self.recent_failures.pop(name, None)
             remove_pidfile(self.stop_request_paths[name])
+            if not self.shutting_down:
+                self.record_terminal_exit(name, stopped=stop_requested)
             return
 
         now = time.monotonic()
@@ -496,17 +536,29 @@ class _ServiceSupervisor:
         ]
         failures.append(now)
         self.recent_failures[name] = failures
-        if len(failures) >= _SERVICE_MAX_RAPID_FAILURES:
+        failure_count = len(failures)
+        failure_reason = "rapid failures"
+        if name == self.required_service:
+            self.required_service_unready_failures = (
+                0 if ready else self.required_service_unready_failures + 1
+            )
+            if self.required_service_unready_failures > failure_count:
+                failure_count = self.required_service_unready_failures
+                failure_reason = "attempts that failed to reach readiness"
+        if failure_count >= _SERVICE_MAX_RAPID_FAILURES:
             self.write_output(
                 format_service_line(
                     name,
-                    f"marked degraded after {len(failures)} "
-                    "rapid failures; will not respawn",
+                    f"marked degraded after {failure_count} "
+                    f"{failure_reason}; will not respawn",
                 )
             )
+            self.record_terminal_exit(name)
             return
 
         self.pending_respawns[name] = now + _SERVICE_RESPAWN_DELAY_SECS
+        if name == self.required_service:
+            self.report_starting(True)
 
     def respawn_due_services(self) -> None:
         if self.shutting_down:
@@ -519,6 +571,7 @@ class _ServiceSupervisor:
             self.pending_respawns.pop(name)
             if self.stop_request_paths[name].exists():
                 remove_pidfile(self.stop_request_paths[name])
+                self.record_terminal_exit(name, stopped=True)
                 continue
             try:
                 self.start_service(self.service_configs[name], respawn=True)
@@ -532,6 +585,7 @@ class _ServiceSupervisor:
                 self.write_output(
                     format_service_line(name, f"respawn failed; marked degraded: {exc}")
                 )
+                self.record_terminal_exit(name)
 
 
 def run_services(
@@ -539,6 +593,8 @@ def run_services(
     ports: dict[str, int],
     *,
     on_all_ready: Callable[[dict[str, int]], None] | None = None,
+    required_service: str | None = None,
+    on_starting: Callable[[bool], None] | None = None,
 ) -> None:
     """Launch services, pipe output with prefixes, and manage lifecycle.
 
@@ -553,6 +609,11 @@ def run_services(
         services: List of service configurations to launch.
         ports: Port mapping for pidfile identification.
         on_all_ready: Optional callback invoked with ports when all services are ready.
+        required_service: Finish with this child after a terminal exit or stop request.
+            Its launcher owns clearing stale stop requests before preparation.
+        on_starting: Observe whether the required service is starting or
+            retrying. The observer must handle its own errors and return
+            without blocking.
     """
     pidfile = get_pidfile_path(ports)
     supervisor = _ServiceSupervisor(
@@ -561,15 +622,25 @@ def run_services(
         stop_request_paths={
             name: get_stop_request_path(name, ports[name]) for name in ports
         },
+        required_service=required_service,
+        on_starting=on_starting,
     )
 
-    signal.signal(signal.SIGINT, supervisor.request_shutdown)
-    signal.signal(signal.SIGTERM, supervisor.request_shutdown)
-
+    required_stop = supervisor.stop_request_paths.get(required_service or "")
+    handlers = {
+        signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)
+    }
     try:
+        for signum in handlers:
+            signal.signal(signum, supervisor.request_shutdown)
         ensure_requested_ports_available(ports)
-        for path in supervisor.stop_request_paths.values():
+        for path in set(supervisor.stop_request_paths.values()).difference(
+            (required_stop,)
+        ):
             remove_pidfile(path)
+        if required_stop is not None and required_stop.exists():
+            supervisor.clear_process_records()
+            return
 
         service_names = {svc.name for svc in services}
         gate_local_embedding = {"embedding", "backend"}.issubset(service_names)
@@ -587,7 +658,12 @@ def run_services(
                     {"embedding": supervisor.ready_events["embedding"]},
                     {"embedding": supervisor.processes["embedding"]},
                     timeout=_LOCAL_INFERENCE_READY_TIMEOUT_SECS,
+                    stop_request=required_stop,
                 ):
+                    if required_stop is not None and required_stop.exists():
+                        supervisor.stop_started_services()
+                        supervisor.clear_process_records()
+                        return
                     exit_code = supervisor.processes["embedding"].poll()
                     reason = (
                         f"process exited with code {exit_code}"
@@ -606,9 +682,7 @@ def run_services(
             supervisor.write_current_pidfile()
         except (OSError, RuntimeError):
             supervisor.stop_started_services()
-            remove_pidfile(pidfile)
-            for path in supervisor.stop_request_paths.values():
-                remove_pidfile(path)
+            supervisor.clear_process_records()
             raise
 
         # Wait for all services to be ready (or timeout with shared deadline)
@@ -619,19 +693,30 @@ def run_services(
 
         # Wait for any child to exit
         while supervisor.processes or supervisor.pending_respawns:
+            if required_stop is not None and required_stop.exists():
+                supervisor.stop_started_services()
+                break
             supervisor.respawn_due_services()
             for name, proc in list(supervisor.processes.items()):
                 ret = proc.poll()
                 if ret is not None:
                     supervisor.handle_service_exit(name, ret)
+            supervisor.check_required_service_readiness()
+            if supervisor.required_service_exit is not None:
+                supervisor.stop_started_services()
+                break
             if supervisor.processes or supervisor.pending_respawns:
                 time.sleep(_SERVICE_MONITOR_POLL_INTERVAL_SECS)
 
-        remove_pidfile(pidfile)
-        for path in supervisor.stop_request_paths.values():
-            remove_pidfile(path)
+        supervisor.clear_process_records()
+        if supervisor.required_service_exit == "failed":
+            raise RuntimeError(f"Required service {required_service} stopped.")
     except KeyboardInterrupt:
         supervisor.shutdown()
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        supervisor.report_starting(False)
 
 
 def stop_services(

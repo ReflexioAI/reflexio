@@ -40,6 +40,49 @@ def saved_local_config(tmp_path, monkeypatch):
     return path
 
 
+def test_embedded_stop_during_preparation_prevents_child_launch(
+    saved_local_config, monkeypatch, tmp_path
+):
+    from reflexio.cli import utils
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    marker = tmp_path / "backend.stop"
+    marker.touch()
+    startup = []
+
+    def observe(starting):
+        startup.append(starting)
+        if starting:
+            assert not marker.exists()
+            marker.touch()
+
+    monkeypatch.setattr(
+        utils,
+        "get_stop_request_path",
+        lambda role, _port: tmp_path / f"{role}.stop",
+    )
+    monkeypatch.setattr(
+        utils, "get_pidfile_path", lambda _ports: tmp_path / "services.pid"
+    )
+    monkeypatch.setattr(
+        utils, "ensure_requested_ports_available", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        utils._ServiceSupervisor,
+        "start_service",
+        lambda *_a: pytest.fail("must cancel"),
+    )
+
+    run_services.start_embedded_backend(
+        host="127.0.0.1", port=port, on_starting=observe
+    )
+
+    assert startup == [True, False]
+    assert not marker.exists()
+
+
 def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     saved_local_config, monkeypatch
 ):
@@ -48,19 +91,32 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
         port = probe.getsockname()[1]
     original = saved_local_config.read_text()
     captured = []
+    startup = []
+    observer = startup.append
+
     monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "cloud")
     monkeypatch.delenv("REFLEXIO_EMBEDDING_SERVICE_URL")
     monkeypatch.setattr(
         run_services,
         "run_services",
-        lambda services, ports: captured.append((services, ports)),
+        lambda services, ports, *, required_service, on_starting: captured.append(
+            (services, ports, required_service, on_starting)
+        ),
     )
 
-    run_services.start_embedded_backend(host="127.0.0.1", port=port)
+    run_services.start_embedded_backend(
+        host="127.0.0.1",
+        port=port,
+        on_starting=observer,
+    )
 
-    ((services, ports),) = captured
+    assert startup == [True, False]
+    ((services, ports, required_service, callback),) = captured
+    assert required_service == "backend"
+    assert callback is observer
     embedding, backend = services
     assert embedding.name == "embedding"
+    assert backend.ready_marker == "Uvicorn running on"
     assert backend.command[1:] == [
         "-m",
         "reflexio.server._embedded",
@@ -111,7 +167,7 @@ def test_embedded_first_launch_initializes_a_missing_sqlite_config(
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     monkeypatch.setattr(
-        run_services, "run_services", lambda *args: launches.append(args)
+        run_services, "run_services", lambda *args, **_kwargs: launches.append(args)
     )
 
     run_services.start_embedded_backend(host="127.0.0.1", port=port)
@@ -171,7 +227,7 @@ def test_embedded_preparation_preserves_an_existing_sqlite_binding(
         port = probe.getsockname()[1]
     launches = []
     monkeypatch.setattr(
-        run_services, "run_services", lambda *args: launches.append(args)
+        run_services, "run_services", lambda *args, **_kwargs: launches.append(args)
     )
 
     if not database_present:
@@ -197,7 +253,7 @@ def test_embedded_preparation_preserves_an_existing_sqlite_binding(
         ("127.0.0.1", "localhost"),
     ],
 )
-@pytest.mark.parametrize("launcher", ["cli", "module"])
+@pytest.mark.parametrize("launcher", ["cli", "module", "embedded"])
 def test_occupied_backend_never_prepares_when_pid_tools_cannot_see_it(
     saved_local_config, monkeypatch, listener_host, requested_host, launcher
 ):
@@ -225,6 +281,11 @@ def test_occupied_backend_never_prepares_when_pid_tools_cannot_see_it(
         with pytest.raises(SystemExit):
             if launcher == "cli":
                 run_services.execute(args)
+            elif launcher == "embedded":
+                run_services.start_embedded_backend(
+                    host=requested_host,
+                    port=listener.getsockname()[1],
+                )
             else:
                 from reflexio.server.__main__ import main
 
