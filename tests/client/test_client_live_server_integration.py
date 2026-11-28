@@ -526,7 +526,9 @@ def test_upgrades_promote_pending_rows(live):
     assert [r.content for r in live.storage.get_user_playbooks()] == ["Pending rule."]
 
 
-def test_run_playbook_aggregation_returns_blocking_result(live):
+def test_run_playbook_aggregation_returns_blocking_result(live, monkeypatch):
+    monkeypatch.setenv("DEPLOYMENT_MODE", "self_host")
+    monkeypatch.setattr(playbooks, "_AGGREGATION_RECEIPT_POLL_SECONDS", 0.02)
     scheduler = ensure_local_playbook_aggregation_scheduler(live.context)
     assert scheduler is not None
     try:
@@ -565,6 +567,31 @@ def test_blocking_aggregation_preserves_skip_for_disabled_extractor(live):
     assert live.storage.next_playbook_aggregation_operation() is None
 
 
+def test_blocking_aggregation_does_not_commit_under_stale_config(live, monkeypatch):
+    enabled = Config.model_validate(
+        live.client.get_config().model_dump(mode="python"), extra="ignore"
+    )
+    disabled = enabled.model_copy(update={"user_playbook_extractor_config": None})
+
+    def change_config_before_admission(context, *, require_current_config):
+        assert live.client.set_config(disabled)["success"]
+        return ensure_local_playbook_aggregation_scheduler(
+            context, require_current_config=require_current_config
+        )
+
+    monkeypatch.setattr(
+        playbooks,
+        "ensure_local_playbook_aggregation_scheduler",
+        change_config_before_admission,
+    )
+    result = live.client.run_playbook_aggregation(
+        agent_version="v1", wait_for_response=True
+    )
+    assert result is not None and result.success
+    assert result.message == "Skipped: no aggregator config or min_cluster_size < 2"
+    assert live.storage.next_playbook_aggregation_operation() is None
+
+
 def test_blocking_aggregation_uses_config_enabled_after_scheduler_start(
     live, monkeypatch
 ):
@@ -578,8 +605,10 @@ def test_blocking_aggregation_uses_config_enabled_after_scheduler_start(
     scheduler = ensure_local_playbook_aggregation_scheduler(stale)
     assert scheduler is not None
 
-    def notify_after_reload(context):
-        current = ensure_local_playbook_aggregation_scheduler(context)
+    def notify_after_reload(context, *, require_current_config):
+        current = ensure_local_playbook_aggregation_scheduler(
+            context, require_current_config=require_current_config
+        )
         # An older extraction request finishes after the fresh admission.
         assert ensure_local_playbook_aggregation_scheduler(stale) is current
         return current

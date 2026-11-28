@@ -597,14 +597,15 @@ def test_stopped_local_scheduler_drops_captured_context(monkeypatch) -> None:
         "is_running",
         MagicMock(return_value=False),
     )
-    first_context = _context(MagicMock())
+    storage = MagicMock(spec=SQLiteStorage, db_path=":memory:")
+    first_context = _context(storage)
     first = aggregation_scheduler.ensure_local_playbook_aggregation_scheduler(
         first_context
     )
     assert first is not None
 
     first._on_stopped()
-    second_context = _context(MagicMock())
+    second_context = _context(storage)
     second = aggregation_scheduler.ensure_local_playbook_aggregation_scheduler(
         second_context
     )
