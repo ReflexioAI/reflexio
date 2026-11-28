@@ -459,6 +459,8 @@ def _execute(
                     str(ports["backend"]),
                 ],
                 env=local_worker_env(),
+                # Uvicorn completes lifespan before binding the socket.
+                ready_marker="Uvicorn running on",
             )
         )
     elif "backend" in only:

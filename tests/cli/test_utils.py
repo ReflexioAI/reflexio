@@ -535,6 +535,61 @@ def test_run_services_reaps_sibling_when_required_child_cannot_return(
     assert not pidfile.exists()
 
 
+@pytest.mark.parametrize(
+    ("message", "should_be_ready"),
+    [(b"Application startup complete", False), (b"Uvicorn running on", True)],
+)
+def test_embedded_readiness_requires_the_listener(message, should_be_ready) -> None:
+    process = _FakeProcess(pid=1000, polls_to_exit=None)
+    process.stdout = io.BytesIO(message + b"\n")
+    ready = threading.Event()
+    utils._stream_output(
+        process, "backend", threading.Lock(), ready, "Uvicorn running on"
+    )
+    assert ready.is_set() is should_be_ready
+
+
+@pytest.mark.parametrize("during_retry", [False, True])
+def test_stopping_required_child_reaps_owned_services(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, during_retry: bool
+) -> None:
+    pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
+    sibling = _FakeProcess(pid=1001, polls_to_exit=None)
+    stop = utils.get_stop_request_path("backend", 8071)
+    attempts: list[int] = []
+
+    def fake_popen(command, **_kwargs):
+        if command[0] == "sibling":
+            return sibling
+        attempts.append(1)
+        if not during_retry:
+            stop.touch()
+        return _FakeProcess(pid=1002, polls_to_exit=1, returncode=-15)
+
+    sleep = utils.time.sleep
+
+    def stop_while_waiting(seconds):
+        if during_retry:
+            stop.touch()
+        sleep(seconds)
+
+    monkeypatch.setattr(utils.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(utils.time, "sleep", stop_while_waiting)
+    utils.run_services(
+        [
+            utils.ServiceConfig(name="backend", command=["backend"]),
+            utils.ServiceConfig(name="sibling", command=["sibling"]),
+        ],
+        {"backend": 8071, "sibling": 8072},
+        required_service="backend",
+    )
+
+    assert len(attempts) == 1
+    assert sibling.terminated
+    assert not pidfile.exists()
+    assert not stop.exists()
+
+
 @pytest.mark.unit
 def test_run_services_does_not_respawn_during_shutdown(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
