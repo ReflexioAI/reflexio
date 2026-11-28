@@ -606,6 +606,7 @@ Key files:
 
 - Interactions → PlaybookExtractor (extraction-only) → PlaybookConsolidator (consolidates new vs existing DB playbooks) → UserPlaybook (with optional `blocking_issue`) → Storage
 - UserPlaybook write → durable hourly-coalesced signal → PlaybookAggregationScheduler → fixed-page invalidation drain → same-version centroid match → one current-agent-plus-bounded-delta refresh per changed cluster → bounded residual clustering → AgentPlaybook → Storage
+- SDK background aggregation → `POST /api/playbook_aggregation_operations` → queued administrative full rerun on durable storage
 - `POST /api/run_playbook_aggregation` → fenced, capped administrative full rerun
 
 `reflexio.durable_learning_policy` shares the aggregation timing resolvers.

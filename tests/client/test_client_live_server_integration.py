@@ -38,8 +38,12 @@ from reflexio.server.api_endpoints.request_context import (
     get_request_context,
 )
 from reflexio.server.cache.reflexio_cache import get_reflexio
+from reflexio.server.operation_limiter import try_aggregation_capacity
 from reflexio.server.rate_limit import limiter
 from reflexio.server.services.operation_state_utils import OperationStateManager
+from reflexio.server.services.playbook.aggregation_scheduler import (
+    ensure_local_playbook_aggregation_scheduler,
+)
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 
 pytestmark = pytest.mark.integration
@@ -518,12 +522,34 @@ def test_upgrades_promote_pending_rows(live):
     assert [r.content for r in live.storage.get_user_playbooks()] == ["Pending rule."]
 
 
-def test_run_playbook_aggregation_over_both_transports(live):
+def test_run_playbook_aggregation_returns_blocking_result(live):
     aggregation = live.client.run_playbook_aggregation(
         agent_version="v1", wait_for_response=True
     )
     assert aggregation is not None
-    assert live.client.run_playbook_aggregation(agent_version="v1") is None
+
+
+def test_background_aggregation_commits_while_execution_capacity_is_busy(
+    live, monkeypatch
+):
+    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
+    with try_aggregation_capacity(live.org_id) as admitted:
+        assert admitted
+        with try_aggregation_capacity(live.org_id) as available:
+            assert not available
+        scheduler = ensure_local_playbook_aggregation_scheduler(live.context)
+        assert scheduler is not None
+        try:
+            assert live.client.run_playbook_aggregation(agent_version="v2") is None
+            wait_until(
+                lambda: live.storage.next_playbook_aggregation_operation() is not None
+            )
+            operation = live.storage.next_playbook_aggregation_operation()
+            assert operation is not None
+            assert operation.status == "queued" and operation.attempts == 0
+            assert operation.agent_version == "v2"
+        finally:
+            scheduler.stop()
 
 
 def test_whoami_my_config_and_set_config(live):
