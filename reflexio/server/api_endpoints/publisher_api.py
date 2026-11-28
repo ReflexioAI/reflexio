@@ -4,6 +4,7 @@ Create, edit, delete user interaction and user profile
 
 import logging
 
+from reflexio.models.api_schema.aggregation_operations import PlaybookAggregationResult
 from reflexio.models.api_schema.retriever_schema import (
     UpdateAgentPlaybookRequest,
     UpdateAgentPlaybookResponse,
@@ -511,15 +512,23 @@ def run_playbook_aggregation(
             logger.exception("Failed to run playbook aggregation")
         return RunPlaybookAggregationResponse(success=False, message=str(e))
 
-    if result.get("skipped"):
+    return playbook_aggregation_response(
+        PlaybookAggregationResult.model_validate(result)
+    )
+
+
+def playbook_aggregation_response(
+    result: PlaybookAggregationResult,
+) -> RunPlaybookAggregationResponse:
+    if result.skipped:
         return RunPlaybookAggregationResponse(
-            success=True, message=f"Skipped: {result['skipped']}"
+            success=True, message=f"Skipped: {result.skipped}"
         )
 
     message = (
-        f"Processed {result['user_playbooks_processed']} user playbooks, "
-        f"found {result['clusters_found']} clusters, "
-        f"generated {result['playbooks_generated']} agent playbooks"
+        f"Processed {result.user_playbooks_processed} user playbooks, "
+        f"found {result.clusters_found} clusters, "
+        f"generated {result.playbooks_generated} agent playbooks"
     )
     return RunPlaybookAggregationResponse(success=True, message=message)
 

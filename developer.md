@@ -2105,22 +2105,16 @@ execution timeout is a run failure, rather than evidence of limiter contention.
 The direct explicit-operation executor also reserves before inspecting its queue,
 so a receipt completed concurrently before admission is not executed from a stale snapshot.
 
-Both `REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT` and
-`REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` retain their current meanings
-and defaults. This architecture prerequisite retires no configuration. Database
-fences protect logical publication; they do not replace ownership of physical
-work that may still be running after a lease expires. Legacy outbox execution and
-synchronous library reruns remain separate follow-up consumers before any
-queue-wait setting can be retired.
-
-Durable scheduler and direct explicit-operation admission now use
-`try_aggregation_capacity`, an immediate admitted/busy decision with no waiter
-queue. Busy requests keep their durable state and use the existing scope deferral
-and polling cadence. This does **not** retire the timeout setting: synchronous
-HTTP aggregation and user-playbook review calls still use the blocking limiter;
-background apply reviews need a safe accepted-work lifecycle before their wait
-policy can be removed. Synchronous library reruns remain a separate ownership
-follow-up. No wait is replaced with a code-owned constant in this change.
+HTTP aggregation on durable storage submits through the same receipt
+interface as the SDK and CLI. The blocking compatibility route waits within
+its existing HTTP request lifetime and formats the terminal result for older
+callers. An admitted operation can finish after the caller disconnects.
+Legacy direct execution and report-only reviews acquire the same immediate
+physical permit as scheduled work and return HTTP 503 if it is busy.
+`REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT` still controls physical concurrency.
+Remove `REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` from deployments.
+Stale assignments have no runtime effect. The independent drained-cycle
+interval remains configurable.
 
 The existing heartbeat stop still uses a five-second bounded join. A blocked
 renewal thread may therefore outlive that stop call; this change holds capacity

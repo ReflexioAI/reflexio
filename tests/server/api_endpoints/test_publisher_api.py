@@ -280,11 +280,18 @@ def test_endpoint_exception_contract(
 
 def test_run_playbook_aggregation_forwards_distinct_fields(mock_reflexio):
     request = MagicMock(agent_version="v1", playbook_name="quality")
+    mock_reflexio.run_playbook_aggregation.return_value = {
+        "clusters_found": 0,
+        "user_playbooks_processed": 0,
+        "playbooks_generated": 0,
+        "skipped": "no new playbooks",
+    }
 
     result = run_playbook_aggregation(ORG_ID, request)
 
     mock_reflexio.run_playbook_aggregation.assert_called_once_with("v1", "quality")
     assert result.success is True
+    assert result.message == "Skipped: no new playbooks"
 
 
 def test_run_playbook_aggregation_translates_exception(mock_reflexio):

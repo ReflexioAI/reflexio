@@ -1,5 +1,7 @@
 """HTTP contract tests for persisted user-playbook re-review."""
 
+import pytest
+
 from reflexio.models.api_schema.domain.entities import ReviewUserPlaybooksResponse
 
 
@@ -92,8 +94,13 @@ def test_review_user_playbooks_rejects_invalid_window_and_limit(client) -> None:
     assert response.status_code == 422
 
 
-def test_apply_review_does_not_acknowledge_started_when_capacity_is_busy(
-    client, mock_reflexio, patched_reflexio, monkeypatch
+@pytest.mark.parametrize("report_only", [False, True])
+def test_review_returns_busy_without_acquiring_when_capacity_is_full(
+    client,
+    mock_reflexio,
+    patched_reflexio,
+    monkeypatch,
+    report_only,
 ) -> None:
     from reflexio.server.operation_limiter import (
         reset_operation_limiters_for_tests,
@@ -101,7 +108,6 @@ def test_apply_review_does_not_acknowledge_started_when_capacity_is_busy(
     )
 
     monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
-    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS", "0")
     reset_operation_limiters_for_tests()
     try:
         with try_aggregation_capacity("test-org") as admitted:
@@ -112,7 +118,7 @@ def test_apply_review_does_not_acknowledge_started_when_capacity_is_busy(
                     "start_time": "2026-07-01T00:00:00Z",
                     "end_time": "2026-07-02T00:00:00Z",
                     "top_k": 25,
-                    "report_only": False,
+                    "report_only": report_only,
                 },
                 headers={"User-Agent": "test"},
             )
@@ -120,5 +126,6 @@ def test_apply_review_does_not_acknowledge_started_when_capacity_is_busy(
             mock_reflexio.review_user_playbooks.assert_not_called()
             assert response.status_code == 503
             assert response.json()["detail"] == "aggregation concurrency limit reached"
+            assert "Retry-After" not in response.headers
     finally:
         reset_operation_limiters_for_tests()

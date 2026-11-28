@@ -15,12 +15,14 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from unittest.mock import patch
 
 import pytest
 import uvicorn
+from httpx import HTTPStatusError
 
 from reflexio.client import ReflexioClient
 from reflexio.models.api_schema.service_schemas import (
@@ -32,6 +34,7 @@ from reflexio.models.api_schema.service_schemas import (
     UserPlaybook,
 )
 from reflexio.models.config_schema import Config
+from reflexio.server import middleware
 from reflexio.server.api import create_app
 from reflexio.server.api_endpoints.request_context import (
     RequestContext,
@@ -523,10 +526,115 @@ def test_upgrades_promote_pending_rows(live):
 
 
 def test_run_playbook_aggregation_returns_blocking_result(live):
-    aggregation = live.client.run_playbook_aggregation(
+    scheduler = ensure_local_playbook_aggregation_scheduler(live.context)
+    assert scheduler is not None
+    try:
+        aggregation = live.client.run_playbook_aggregation(
+            agent_version="v1", wait_for_response=True
+        )
+        assert aggregation is not None
+    finally:
+        scheduler.stop()
+
+
+def test_legacy_aggregation_input_returns_busy_without_a_receipt(live, monkeypatch):
+    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
+    with try_aggregation_capacity(live.org_id) as admitted:
+        assert admitted
+        with pytest.raises(HTTPStatusError) as error:
+            live.client.run_playbook_aggregation(
+                agent_version="v" * 201, wait_for_response=True
+            )
+        assert error.value.response.status_code == 503
+        assert "Retry-After" not in error.value.response.headers
+        assert live.storage.next_playbook_aggregation_operation() is None
+
+
+def test_blocking_aggregation_preserves_skip_for_disabled_extractor(live):
+    current = live.client.get_config().model_dump(mode="python")
+    current["user_playbook_extractor_config"] = None
+    config = Config.model_validate(current, extra="ignore")
+    assert live.client.set_config(config)["success"]
+
+    result = live.client.run_playbook_aggregation(
         agent_version="v1", wait_for_response=True
     )
-    assert aggregation is not None
+    assert result is not None and result.success
+    assert result.message == "Skipped: no aggregator config or min_cluster_size < 2"
+    assert live.storage.next_playbook_aggregation_operation() is None
+
+
+def test_blocking_aggregation_waits_for_a_durable_receipt(live, monkeypatch):
+    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
+    with (
+        ThreadPoolExecutor(max_workers=1) as caller,
+        patch(
+            "reflexio.server.services.playbook.aggregation_operations.create_generation_litellm_client"
+        ),
+        patch(
+            "reflexio.server.services.playbook.aggregation_operations.PlaybookAggregator.run",
+            return_value={
+                "clusters_found": 2,
+                "user_playbooks_processed": 3,
+                "playbooks_generated": 1,
+            },
+        ),
+    ):
+        with try_aggregation_capacity(live.org_id) as admitted:
+            assert admitted
+            scheduler = ensure_local_playbook_aggregation_scheduler(live.context)
+            assert scheduler is not None
+            result = caller.submit(
+                live.client.run_playbook_aggregation,
+                agent_version="busy-v2",
+                wait_for_response=True,
+            )
+            try:
+                wait_until(
+                    lambda: (
+                        live.storage.next_playbook_aggregation_operation() is not None
+                    ),
+                    timeout=3.0,
+                )
+                receipt = live.storage.next_playbook_aggregation_operation()
+                assert receipt is not None
+                assert receipt.status == "queued" and receipt.attempts == 0
+                assert not result.done()
+            except BaseException:
+                scheduler.stop()
+                raise
+        try:
+            response = result.result(timeout=25.0)
+            assert response is not None and response.success
+            assert response.message == (
+                "Processed 3 user playbooks, found 2 clusters, generated 1 agent playbooks"
+            )
+        finally:
+            scheduler.stop()
+
+
+def test_aggregation_http_deadline_leaves_the_admitted_receipt_queued(
+    live, monkeypatch
+):
+    storage = live.storage
+    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
+    monkeypatch.setattr(middleware, "SYNC_REQUEST_TIMEOUT_SECONDS", 0.5)
+    with try_aggregation_capacity(live.org_id) as admitted:
+        assert admitted
+        scheduler = ensure_local_playbook_aggregation_scheduler(live.context)
+        assert scheduler is not None
+        try:
+            with pytest.raises(HTTPStatusError) as error:
+                live.client.run_playbook_aggregation(
+                    agent_version="deadline-v1", wait_for_response=True
+                )
+            assert error.value.response.status_code == 504
+            assert error.value.response.json()["reason"] == "backstop_timeout"
+            operation = storage.next_playbook_aggregation_operation()
+            assert operation is not None
+            assert operation.status == "queued" and operation.attempts == 0
+        finally:
+            scheduler.stop()
 
 
 def test_background_aggregation_commits_while_execution_capacity_is_busy(

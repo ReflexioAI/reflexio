@@ -820,13 +820,12 @@ execution timeout is a run failure, rather than evidence of limiter contention.
 The direct explicit-operation executor also reserves before inspecting its queue,
 so a receipt completed while it waits is not executed from a stale snapshot.
 
-Both `REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT` and
-`REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` retain their current meanings
-and defaults. This architecture prerequisite retires no configuration. Database
-fences protect logical publication; they do not replace ownership of physical
-work that may still be running after a lease expires. Legacy outbox execution and
-synchronous library reruns remain separate follow-up consumers before any
-queue-wait setting can be retired.
+`REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT` bounds physical aggregation work.
+The blocking HTTP endpoint waits for a durable receipt when storage and
+aggregation support it. Inline review and legacy direct execution return busy
+immediately when the physical capacity is full. Remove the retired
+`REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` assignment during upgrade.
+Existing deployments may still start with the old assignment present.
 
 The existing heartbeat stop still uses a five-second bounded join. A blocked
 renewal thread may therefore outlive that stop call; this change holds capacity

@@ -607,15 +607,15 @@ Key files:
 - Interactions → PlaybookExtractor (extraction-only) → PlaybookConsolidator (consolidates new vs existing DB playbooks) → UserPlaybook (with optional `blocking_issue`) → Storage
 - UserPlaybook write → durable hourly-coalesced signal → PlaybookAggregationScheduler → fixed-page invalidation drain → same-version centroid match → one current-agent-plus-bounded-delta refresh per changed cluster → bounded residual clustering → AgentPlaybook → Storage
 - SDK background aggregation → `POST /api/playbook_aggregation_operations` → queued administrative full rerun on durable storage
-- `POST /api/run_playbook_aggregation` → fenced, capped administrative full rerun
+- `POST /api/run_playbook_aggregation` → durable administrative full rerun with the existing blocking result on supported storage and configs. Legacy direct execution and report-only review require immediately available capacity.
 
 `reflexio.durable_learning_policy` shares the aggregation timing resolvers.
 `REFLEXIO_AGGREGATION_MIN_INTERVAL_SECONDS` selects the drained-cycle delay
-(default 3600 positive integer seconds); `REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS`
-selects the finite nonnegative slot wait (default 1 second; zero means immediate
-admission only). Signed-64-bit epoch headroom bounds the interval;
-`threading.TIMEOUT_MAX` bounds the wait. Valid custom values are supported;
-malformed or out-of-range values fail before startup. Capacity, backlog and retry policies remain separate.
+(default 3600 positive integer seconds), within signed-64-bit epoch headroom.
+The worker owns when queued work can execute. The blocking HTTP endpoint waits
+for the receipt within the normal request lifetime. Remove
+`REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` from launch files and
+deployment environments. A stale assignment has no effect on startup or admission.
 
 **Tool Analysis**: PlaybookExtractor reads `tool_can_use` from root `Config` and passes it to prompts for tool usage analysis and blocking issue detection.
 
