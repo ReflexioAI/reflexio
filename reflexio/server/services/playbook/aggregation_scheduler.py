@@ -26,6 +26,7 @@ from reflexio.server.background_work import (
 from reflexio.server.extensions import get_service
 from reflexio.server.operation_limiter import try_aggregation_capacity
 from reflexio.server.scheduling import LeaderGate, ThreadedScheduler
+from reflexio.server.services.configurator.configurator import DefaultConfigurator
 from reflexio.server.services.playbook.aggregation_prompt_processing import (
     AGGREGATION_PROMPT_PROCESSOR,
 )
@@ -745,6 +746,18 @@ def _local_scheduler_target(context: RequestContext) -> tuple[str, Path | int]:
     return context.org_id, id(storage)
 
 
+def _context_matches_current_config(context: RequestContext) -> bool:
+    configurator = context.configurator
+    if not isinstance(configurator, DefaultConfigurator):
+        return True
+    try:
+        revision = configurator.config_storage.get_version()
+    except OSError:
+        # An unverified refresh must not displace the active context.
+        return False
+    return revision is not None and revision == configurator.loaded_config_version
+
+
 def ensure_local_playbook_aggregation_scheduler(
     request_context: RequestContext,
 ) -> PlaybookAggregationScheduler | None:
@@ -765,9 +778,9 @@ def ensure_local_playbook_aggregation_scheduler(
             scheduler = PlaybookAggregationScheduler(context_provider=provider)
             _LOCAL_SCHEDULERS[target] = scheduler
             scheduler.start()
-        else:
-            # An in-flight attempt retains its context. The next iteration
-            # uses the context that admitted the latest work for this target.
+        elif _context_matches_current_config(request_context):
+            # A late post-persist notification can carry stale configuration.
+            # An in-flight attempt still retains its original context.
             scheduler._context_provider = provider  # noqa: SLF001 - local registry owns provider refresh.
         return scheduler
 

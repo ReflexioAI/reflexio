@@ -43,6 +43,7 @@ from reflexio.server.api_endpoints.request_context import (
 from reflexio.server.cache.reflexio_cache import get_reflexio
 from reflexio.server.operation_limiter import try_aggregation_capacity
 from reflexio.server.rate_limit import limiter
+from reflexio.server.routes import playbooks
 from reflexio.server.services.operation_state_utils import OperationStateManager
 from reflexio.server.services.playbook.aggregation_scheduler import (
     ensure_local_playbook_aggregation_scheduler,
@@ -564,7 +565,9 @@ def test_blocking_aggregation_preserves_skip_for_disabled_extractor(live):
     assert live.storage.next_playbook_aggregation_operation() is None
 
 
-def test_blocking_aggregation_uses_config_enabled_after_scheduler_start(live):
+def test_blocking_aggregation_uses_config_enabled_after_scheduler_start(
+    live, monkeypatch
+):
     enabled = Config.model_validate(
         live.client.get_config().model_dump(mode="python"), extra="ignore"
     )
@@ -574,6 +577,16 @@ def test_blocking_aggregation_uses_config_enabled_after_scheduler_start(live):
     assert stale.configurator.get_config().user_playbook_extractor_config is None
     scheduler = ensure_local_playbook_aggregation_scheduler(stale)
     assert scheduler is not None
+
+    def notify_after_reload(context):
+        current = ensure_local_playbook_aggregation_scheduler(context)
+        # An older extraction request finishes after the fresh admission.
+        assert ensure_local_playbook_aggregation_scheduler(stale) is current
+        return current
+
+    monkeypatch.setattr(
+        playbooks, "ensure_local_playbook_aggregation_scheduler", notify_after_reload
+    )
     try:
         assert live.client.set_config(enabled)["success"]
         response = live.client.run_playbook_aggregation(
@@ -582,6 +595,22 @@ def test_blocking_aggregation_uses_config_enabled_after_scheduler_start(live):
         assert response is not None and response.success
     finally:
         scheduler.stop()
+
+
+def test_duplicate_blocking_aggregation_returns_legacy_failure(live, monkeypatch):
+    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
+    with try_aggregation_capacity(live.org_id) as admitted:
+        assert admitted
+        previous = live.storage.submit_playbook_aggregation_operation("earlier", "v1")
+        result = live.client.run_playbook_aggregation(
+            agent_version="v1", wait_for_response=True
+        )
+        assert result is not None and not result.success
+        assert (
+            result.message
+            == "another playbook aggregation is already running for this organization"
+        )
+        assert live.storage.next_playbook_aggregation_operation() == previous
 
 
 def test_blocking_aggregation_waits_for_a_durable_receipt(live, monkeypatch):

@@ -486,8 +486,20 @@ def _begin_blocking_aggregation(
                 # Keep the compatibility endpoint's broader legacy version input.
                 pass
             else:
-                operation = _submit_aggregation(storage, command)
-                _wake_aggregation_scheduler(reflexio.request_context, operation)
+                try:
+                    operation = storage.submit_playbook_aggregation_operation(
+                        command.request_id, command.agent_version
+                    )
+                except AggregationOperationConflictError:
+                    return RunPlaybookAggregationResponse(
+                        success=False,
+                        message="another playbook aggregation is already running for this organization",
+                    )
+                scheduler = ensure_local_playbook_aggregation_scheduler(
+                    reflexio.request_context
+                )
+                if scheduler is not None:
+                    scheduler.wake()
                 return storage, operation
 
     # Unsupported storage and legacy configurations still use the direct result
@@ -822,25 +834,19 @@ def submit_playbook_aggregation_operation(
         storage, "supports_durable_playbook_aggregation_operations", False
     ):
         raise HTTPException(503, "Durable aggregation is unavailable on this storage")
-    operation = _submit_aggregation(storage, payload)
-    _wake_aggregation_scheduler(reflexio.request_context, operation)
-    return operation
-
-
-def _submit_aggregation(
-    storage: BaseStorage, payload: SubmitPlaybookAggregationRequest
-) -> PlaybookAggregationOperation:
     try:
-        return storage.submit_playbook_aggregation_operation(
+        operation = storage.submit_playbook_aggregation_operation(
             payload.request_id, payload.agent_version
         )
     except AggregationOperationConflictError as exc:
         raise HTTPException(
             409, {"message": str(exc), "operation_id": exc.operation_id}
         ) from exc
+    _ensure_receipt_scheduler(reflexio.request_context, operation)
+    return operation
 
 
-def _wake_aggregation_scheduler(
+def _ensure_receipt_scheduler(
     context: RequestContext, operation: PlaybookAggregationOperation
 ) -> None:
     if operation.status in {"queued", "running", "retrying"}:
@@ -878,5 +884,5 @@ def get_playbook_aggregation_operation(
             )
         raise HTTPException(404, "Aggregation operation not found")
     if getattr(storage, "supports_durable_playbook_aggregation_operations", False):
-        _wake_aggregation_scheduler(reflexio.request_context, operation)
+        _ensure_receipt_scheduler(reflexio.request_context, operation)
     return operation
