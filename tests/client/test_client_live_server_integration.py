@@ -45,6 +45,7 @@ from reflexio.server.operation_limiter import try_aggregation_capacity
 from reflexio.server.rate_limit import limiter
 from reflexio.server.routes import playbooks
 from reflexio.server.services.operation_state_utils import OperationStateManager
+from reflexio.server.services.playbook import aggregation_scheduler
 from reflexio.server.services.playbook.aggregation_scheduler import (
     ensure_local_playbook_aggregation_scheduler,
 )
@@ -644,6 +645,15 @@ def test_duplicate_blocking_aggregation_returns_legacy_failure(live, monkeypatch
 
 def test_blocking_aggregation_waits_for_a_durable_receipt(live, monkeypatch):
     monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT", "1")
+    # Keep periodic retries real without waiting for the production polling interval.
+    monkeypatch.setattr(
+        aggregation_scheduler,
+        "PlaybookAggregationScheduler",
+        partial(
+            aggregation_scheduler.PlaybookAggregationScheduler,
+            poll_interval_seconds=0.1,
+        ),
+    )
     with (
         ThreadPoolExecutor(max_workers=1) as caller,
         patch(
