@@ -283,6 +283,8 @@ if __name__=='__main__':
     }
     env.update(
         OPENAI_API_KEY="sk-test-not-real",
+        # Keep LiteLLM startup on bundled metadata in the isolated child.
+        LITELLM_LOCAL_MODEL_COST_MAP="true",
         OMP_NUM_THREADS="1",
         OPENBLAS_NUM_THREADS="1",
         MKL_NUM_THREADS="1",
