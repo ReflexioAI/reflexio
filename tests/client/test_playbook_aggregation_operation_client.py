@@ -74,8 +74,10 @@ def test_admission_json_and_typed_poll_preserve_operation_identity(monkeypatch):
     ("status", "detail", "fallback"),
     [
         (404, "Not Found", True),
+        (403, "This API key role cannot access interactions or profiles", True),
         (503, "Durable aggregation is unavailable on this storage", True),
         (404, "Project not found", False),
+        (403, "Forbidden", False),
         (503, "Worker unavailable", False),
         (500, "Internal Server Error", False),
         (409, {"message": "Already submitted"}, False),

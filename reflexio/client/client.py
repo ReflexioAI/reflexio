@@ -3061,6 +3061,9 @@ class ReflexioClient:
                     return
                 if (exc.response.status_code, detail) not in (
                     (404, "Not Found"),
+                    # Older servers reject unlisted routes before routing a
+                    # limited key. The legacy route still checks that same key.
+                    (403, "This API key role cannot access interactions or profiles"),
                     (503, "Durable aggregation is unavailable on this storage"),
                 ):
                     raise
