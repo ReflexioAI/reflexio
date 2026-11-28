@@ -3,6 +3,7 @@
 import contextlib
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import litellm
@@ -149,10 +150,9 @@ def mock_request_context(tmp_path, monkeypatch):
 
         # The session autouse cleanup runs after fixture teardown. This fixture
         # owns the DB, so join its scheduler before the driver can be closed.
+        target = context.org_id, Path(real_storage.db_path).resolve()
         with aggregation_scheduler._LOCAL_SCHEDULERS_LOCK:
-            scheduler = aggregation_scheduler._LOCAL_SCHEDULERS.pop(
-                aggregation_scheduler._local_scheduler_target(context), None
-            )
+            scheduler = aggregation_scheduler._LOCAL_SCHEDULERS.pop(target, None)
         if scheduler is not None:
             scheduler.stop()
             assert not scheduler.is_running(), "test-owned scheduler did not stop"
