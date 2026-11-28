@@ -78,16 +78,40 @@ def prepare_local_config(
     never call this method, and enterprise auth rows use their migration owner.
     """
     from reflexio.cli.bootstrap_config import default_org_id
+    from reflexio.local_instance import (
+        DEFAULT_ORG_ID,
+        LocalInstanceError,
+        bound_local_org_id_for_preparation,
+        verify_bound_sqlite_storage,
+    )
     from reflexio.server.services.configurator.local_file_config_storage import (
         LocalFileConfigStorage,
     )
 
-    storage = LocalFileConfigStorage(org_id or default_org_id(), base_dir=base_dir)
     if not require_sqlite:
-        return storage.prepare_for_startup()
+        return LocalFileConfigStorage(
+            org_id or default_org_id(), base_dir=base_dir
+        ).prepare_for_startup()
+
+    bound = bound_local_org_id_for_preparation() if org_id is None else None
+    storage = LocalFileConfigStorage(
+        org_id or bound or DEFAULT_ORG_ID, base_dir=base_dir
+    )
     initial = (
         storage.get_default_config().model_dump(mode="json")
-        if not Path(storage.config_file).exists()
+        if bound is None and not Path(storage.config_file).exists()
         else None
     )
-    return storage.prepare_for_startup(edit=_require_sqlite, initial_document=initial)
+
+    def verify_storage(document: dict[str, Any]) -> None:
+        if bound is not None:
+            target = document.get("storage_config")
+            db_path = target.get("db_path") if isinstance(target, dict) else None
+            verify_bound_sqlite_storage(bound, db_path)
+
+    updated = storage.prepare_for_startup(
+        edit=_require_sqlite, initial_document=initial, verify_storage=verify_storage
+    )
+    if bound is not None and default_org_id() != bound:
+        raise LocalInstanceError("The local instance changed during preparation.")
+    return updated

@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +12,11 @@ import pytest
 from reflexio.cli import run_services
 from reflexio.cli.bootstrap_config import default_config_path
 from reflexio.config_document import decode_config_document
-from reflexio.config_file import LocalConfigFile, encode_local_config_document
+from reflexio.config_file import (
+    FILE_FORMAT_VERSION,
+    LocalConfigFile,
+    encode_local_config_document,
+)
 
 
 @pytest.fixture
@@ -136,6 +141,52 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(monkeypatch):
         _embedded.main()
 
     assert exc.value.code == 1
+
+
+@pytest.mark.parametrize("database_present", [True, False])
+def test_embedded_preparation_preserves_an_existing_sqlite_binding(
+    saved_local_config, monkeypatch, database_present
+):
+    from reflexio.local_instance import (
+        LocalInstanceError,
+        prepare_local_sqlite_instance,
+    )
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-no-network")
+    db_path = saved_local_config.parent.parent / "plugin.db"
+    assert prepare_local_sqlite_instance("claude-smart", db_path) == "claude-smart"
+    with closing(SQLiteStorage(org_id="claude-smart", db_path=str(db_path)).conn):
+        pass
+    config_path = default_config_path()
+    original = json.loads(config_path.read_text())
+    original["_reflexio_config_file"]["version"] = FILE_FORMAT_VERSION - 1
+    historical = json.dumps(original)
+    config_path.write_text(historical)
+    inode = db_path.stat().st_ino
+    if not database_present:
+        db_path.unlink()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    launches = []
+    monkeypatch.setattr(
+        run_services, "run_services", lambda *args: launches.append(args)
+    )
+
+    if not database_present:
+        with pytest.raises(LocalInstanceError):
+            run_services.start_embedded_backend(host="127.0.0.1", port=port)
+        assert config_path.read_text() == historical
+        assert not launches
+        return
+    run_services.start_embedded_backend(host="127.0.0.1", port=port)
+
+    assert len(launches) == 1
+    assert db_path.stat().st_ino == inode
+    assert LocalConfigFile(config_path).read_document()["storage_config"][
+        "db_path"
+    ] == str(db_path)
 
 
 @pytest.mark.parametrize(
