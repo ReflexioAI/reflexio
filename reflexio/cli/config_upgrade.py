@@ -6,6 +6,7 @@ import contextlib
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from reflexio.config_file import LocalConfigFile, encode_local_config_document
 from reflexio.config_migration import canonicalize_config_document
@@ -53,8 +54,23 @@ def convert_config_file(source: Path, destination: Path) -> None:
                 temporary.unlink(missing_ok=True)
 
 
+def _require_sqlite(document: dict[str, Any], _version: int) -> None:
+    from reflexio.models.config_schema import (
+        StorageConfigSQLite,
+        validate_stored_config,
+    )
+
+    if not isinstance(
+        validate_stored_config(document).storage_config, StorageConfigSQLite
+    ):
+        raise ValueError("The embedded backend requires its local SQLite instance.")
+
+
 def prepare_local_config(
-    org_id: str | None = None, *, base_dir: str | None = None
+    org_id: str | None = None,
+    *,
+    base_dir: str | None = None,
+    require_sqlite: bool = False,
 ) -> bool:
     """Prepare only the selected local org before strict startup readers.
 
@@ -62,9 +78,40 @@ def prepare_local_config(
     never call this method, and enterprise auth rows use their migration owner.
     """
     from reflexio.cli.bootstrap_config import default_org_id
+    from reflexio.local_instance import (
+        DEFAULT_ORG_ID,
+        LocalInstanceError,
+        bound_local_org_id_for_preparation,
+        verify_bound_sqlite_storage,
+    )
     from reflexio.server.services.configurator.local_file_config_storage import (
         LocalFileConfigStorage,
     )
 
-    storage = LocalFileConfigStorage(org_id or default_org_id(), base_dir=base_dir)
-    return storage.prepare_for_startup()
+    if not require_sqlite:
+        return LocalFileConfigStorage(
+            org_id or default_org_id(), base_dir=base_dir
+        ).prepare_for_startup()
+
+    bound = bound_local_org_id_for_preparation() if org_id is None else None
+    storage = LocalFileConfigStorage(
+        org_id or bound or DEFAULT_ORG_ID, base_dir=base_dir
+    )
+    initial = (
+        storage.get_default_config().model_dump(mode="json")
+        if bound is None and not Path(storage.config_file).exists()
+        else None
+    )
+
+    def verify_storage(document: dict[str, Any]) -> None:
+        if bound is not None:
+            target = document.get("storage_config")
+            db_path = target.get("db_path") if isinstance(target, dict) else None
+            verify_bound_sqlite_storage(bound, db_path)
+
+    updated = storage.prepare_for_startup(
+        edit=_require_sqlite, initial_document=initial, verify_storage=verify_storage
+    )
+    if bound is not None and default_org_id() != bound:
+        raise LocalInstanceError("The local instance changed during preparation.")
+    return updated

@@ -78,12 +78,19 @@ class LocalFileConfigStorage(ConfigStorage):
         *,
         edit: Callable[[dict[str, Any], int], None] | None = None,
         initial_document: dict[str, Any] | None = None,
+        verify_storage: Callable[[dict[str, Any]], None] | None = None,
     ) -> bool:
         """Admit the old and selected data target before the atomic file upgrade."""
+
+        def admit(document: dict[str, Any]) -> None:
+            if verify_storage is not None:
+                verify_storage(document)
+            self._admit_storage_upgrade(document)
+
         return LocalConfigFile(self.config_file).prepare(
             edit=edit,
             initial_document=initial_document,
-            admit=self._admit_storage_upgrade,
+            admit=admit,
         )
 
     def load_config(self) -> Config:

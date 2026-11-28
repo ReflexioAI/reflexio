@@ -1,0 +1,37 @@
+"""Internal process entry point for the embedded Reflexio application."""
+
+import argparse
+import os
+
+import uvicorn
+
+from reflexio.removed_env import reject_removed_env
+from reflexio.server import initialize_server_runtime
+from reflexio.server.__main__ import _prepare_local_backend
+from reflexio.server.uvicorn_logging import UVICORN_LOG_CONFIG
+
+
+def main() -> None:
+    """Serve one local application under the caller's process supervisor."""
+    parser = argparse.ArgumentParser(prog="reflexio.server._embedded")
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    args = parser.parse_args()
+    initialize_server_runtime()
+    reject_removed_env(os.environ, canonical="services start")
+    _prepare_local_backend(args.host, args.port, require_sqlite=True)
+    config = uvicorn.Config(
+        "reflexio.server.api:app",
+        host=args.host,
+        port=args.port,
+        log_config=UVICORN_LOG_CONFIG,
+        proxy_headers=False,
+    )
+    server = uvicorn.Server(config)
+    server.run()
+    if not server.started:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
