@@ -50,11 +50,6 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     captured = []
     startup = []
     observer = startup.append
-    prepared = []
-
-    def prepare_instance():
-        assert startup == [True]
-        prepared.append(True)
 
     monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "cloud")
     monkeypatch.delenv("REFLEXIO_EMBEDDING_SERVICE_URL")
@@ -69,11 +64,9 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     run_services.start_embedded_backend(
         host="127.0.0.1",
         port=port,
-        prepare_instance=prepare_instance,
         on_starting=observer,
     )
 
-    assert prepared == [True]
     assert startup == [True, False]
     ((services, ports, required_service, callback),) = captured
     assert required_service == "backend"
@@ -249,9 +242,6 @@ def test_occupied_backend_never_prepares_when_pid_tools_cannot_see_it(
                 run_services.start_embedded_backend(
                     host=requested_host,
                     port=listener.getsockname()[1],
-                    prepare_instance=lambda: pytest.fail(
-                        "must not prepare the instance"
-                    ),
                 )
             else:
                 from reflexio.server.__main__ import main

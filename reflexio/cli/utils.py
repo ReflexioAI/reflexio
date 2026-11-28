@@ -373,12 +373,15 @@ def _wait_for_all_ready(
     processes: Mapping[str, _PollableProcess],
     *,
     timeout: float | None = None,
+    stop_request: Path | None = None,
 ) -> bool:
-    """Wait for readiness, returning early when a child exits or times out."""
+    """Wait for readiness until exit, timeout, or an explicit stop."""
     deadline = time.monotonic() + (
         _SERVICE_READY_TIMEOUT_SECS if timeout is None else timeout
     )
     while time.monotonic() < deadline:
+        if stop_request is not None and stop_request.exists():
+            return False
         if any(proc.poll() is not None for proc in processes.values()):
             return False
         if all(event.is_set() for event in ready_events.values()):
@@ -501,10 +504,13 @@ class _ServiceSupervisor:
         self.shutting_down = True
         self.write_output("\nShutting down services...")
         self.stop_started_services()
+        self.clear_process_records()
+        sys.exit(0)
+
+    def clear_process_records(self) -> None:
         remove_pidfile(self.pidfile)
         for path in self.stop_request_paths.values():
             remove_pidfile(path)
-        sys.exit(0)
 
     def handle_service_exit(self, name: str, ret: int) -> None:
         self.write_output(format_service_line(name, f"exited with code {ret}"))
@@ -619,6 +625,7 @@ def run_services(
         on_starting=on_starting,
     )
 
+    required_stop = supervisor.stop_request_paths.get(required_service or "")
     handlers = {
         signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)
     }
@@ -645,7 +652,12 @@ def run_services(
                     {"embedding": supervisor.ready_events["embedding"]},
                     {"embedding": supervisor.processes["embedding"]},
                     timeout=_LOCAL_INFERENCE_READY_TIMEOUT_SECS,
+                    stop_request=required_stop,
                 ):
+                    if required_stop is not None and required_stop.exists():
+                        supervisor.stop_started_services()
+                        supervisor.clear_process_records()
+                        return
                     exit_code = supervisor.processes["embedding"].poll()
                     reason = (
                         f"process exited with code {exit_code}"
@@ -664,9 +676,7 @@ def run_services(
             supervisor.write_current_pidfile()
         except (OSError, RuntimeError):
             supervisor.stop_started_services()
-            remove_pidfile(pidfile)
-            for path in supervisor.stop_request_paths.values():
-                remove_pidfile(path)
+            supervisor.clear_process_records()
             raise
 
         # Wait for all services to be ready (or timeout with shared deadline)
@@ -677,6 +687,9 @@ def run_services(
 
         # Wait for any child to exit
         while supervisor.processes or supervisor.pending_respawns:
+            if required_stop is not None and required_stop.exists():
+                supervisor.stop_started_services()
+                break
             supervisor.respawn_due_services()
             for name, proc in list(supervisor.processes.items()):
                 ret = proc.poll()
@@ -689,9 +702,7 @@ def run_services(
             if supervisor.processes or supervisor.pending_respawns:
                 time.sleep(_SERVICE_MONITOR_POLL_INTERVAL_SECS)
 
-        remove_pidfile(pidfile)
-        for path in supervisor.stop_request_paths.values():
-            remove_pidfile(path)
+        supervisor.clear_process_records()
         if supervisor.required_service_exit == "failed":
             raise RuntimeError(f"Required service {required_service} stopped.")
     except KeyboardInterrupt:

@@ -344,15 +344,12 @@ def start_embedded_backend(
     *,
     host: str,
     port: int,
-    prepare_instance: Callable[[], None] | None = None,
     on_starting: Callable[[bool], None] | None = None,
 ) -> None:
     """Prepare the local instance and observe its supervised startup.
 
-    Instance preparation runs after the port check and before SDK storage
-    discovery. The observer sees preparation and retries as startup. A
-    live SQLite migration can finish even when its duration exceeds a
-    normal listener readiness wait.
+    The observer sees SDK preparation and retries as startup. A live SQLite
+    migration may finish even when it exceeds a normal listener readiness wait.
     """
     block_implicit_dotenv_walkup()
     args = argparse.Namespace(only="backend", backend_host=host, backend_port=port)
@@ -362,7 +359,6 @@ def start_embedded_backend(
         _execute(
             args,
             embedded_backend=True,
-            prepare_instance=prepare_instance,
             on_starting=on_starting,
         )
     finally:
@@ -380,7 +376,6 @@ def _execute(
     *,
     storage: str | None = None,
     embedded_backend: bool = False,
-    prepare_instance: Callable[[], None] | None = None,
     on_starting: Callable[[bool], None] | None = None,
 ) -> None:
     load_local_launch_env()
@@ -408,8 +403,6 @@ def _execute(
         ensure_requested_ports_available(
             {"backend": ports["backend"]}, host=args.backend_host
         )
-        if prepare_instance is not None:
-            prepare_instance()
         if storage is None:
             prepare_local_config(require_sqlite=embedded_backend)
 
