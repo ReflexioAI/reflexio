@@ -40,6 +40,49 @@ def saved_local_config(tmp_path, monkeypatch):
     return path
 
 
+def test_embedded_stop_during_preparation_prevents_child_launch(
+    saved_local_config, monkeypatch, tmp_path
+):
+    from reflexio.cli import utils
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    marker = tmp_path / "backend.stop"
+    marker.touch()
+    startup = []
+
+    def observe(starting):
+        startup.append(starting)
+        if starting:
+            assert not marker.exists()
+            marker.touch()
+
+    monkeypatch.setattr(
+        utils,
+        "get_stop_request_path",
+        lambda role, _port: tmp_path / f"{role}.stop",
+    )
+    monkeypatch.setattr(
+        utils, "get_pidfile_path", lambda _ports: tmp_path / "services.pid"
+    )
+    monkeypatch.setattr(
+        utils, "ensure_requested_ports_available", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        utils._ServiceSupervisor,
+        "start_service",
+        lambda *_a: pytest.fail("must cancel"),
+    )
+
+    run_services.start_embedded_backend(
+        host="127.0.0.1", port=port, on_starting=observe
+    )
+
+    assert startup == [True, False]
+    assert not marker.exists()
+
+
 def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     saved_local_config, monkeypatch
 ):

@@ -353,8 +353,6 @@ def start_embedded_backend(
     """
     block_implicit_dotenv_walkup()
     args = argparse.Namespace(only="backend", backend_host=host, backend_port=port)
-    if on_starting is not None:
-        on_starting(True)
     try:
         _execute(
             args,
@@ -396,13 +394,23 @@ def _execute(
     only = parse_only_flag(args.only, {"backend", "docs"})
     if "backend" in only or storage is not None:
         from reflexio.cli.config_upgrade import prepare_local_config
-        from reflexio.cli.utils import ensure_requested_ports_available
+        from reflexio.cli.utils import (
+            ensure_requested_ports_available,
+            get_stop_request_path,
+            remove_pidfile,
+        )
 
         # Explicit storage selection writes even when only docs are requested.
         # Do not rewrite a live predecessor's settings before a failed start.
         ensure_requested_ports_available(
             {"backend": ports["backend"]}, host=args.backend_host
         )
+        if embedded_backend:
+            # Discard an old request before preparation. From here the
+            # supervisor preserves a stop sent to this launch before bind.
+            remove_pidfile(get_stop_request_path("backend", ports["backend"]))
+            if on_starting is not None:
+                on_starting(True)
         if storage is None:
             prepare_local_config(require_sqlite=embedded_backend)
 

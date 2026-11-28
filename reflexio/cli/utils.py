@@ -610,6 +610,7 @@ def run_services(
         ports: Port mapping for pidfile identification.
         on_all_ready: Optional callback invoked with ports when all services are ready.
         required_service: Finish with this child after a terminal exit or stop request.
+            Its launcher owns clearing stale stop requests before preparation.
         on_starting: Observe whether the required service is starting or
             retrying. The observer must handle its own errors and return
             without blocking.
@@ -633,8 +634,13 @@ def run_services(
         for signum in handlers:
             signal.signal(signum, supervisor.request_shutdown)
         ensure_requested_ports_available(ports)
-        for path in supervisor.stop_request_paths.values():
+        for path in set(supervisor.stop_request_paths.values()).difference(
+            (required_stop,)
+        ):
             remove_pidfile(path)
+        if required_stop is not None and required_stop.exists():
+            supervisor.clear_process_records()
+            return
 
         service_names = {svc.name for svc in services}
         gate_local_embedding = {"embedding", "backend"}.issubset(service_names)
