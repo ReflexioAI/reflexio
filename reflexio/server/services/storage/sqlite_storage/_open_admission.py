@@ -33,13 +33,16 @@ def sqlite_open_admission(db_path: str) -> Iterator[None]:
     with _room:
         while True:
             free = available_file_descriptors()
-            if free is None or free // SQLITE_WAL_FILE_COUNT - _opening > 2:
+            if (
+                not isinstance(free, int)
+                or free // SQLITE_WAL_FILE_COUNT - _opening > 2
+            ):
                 break
             if _opening == 0:
                 if _release_idle_holders is not None:
                     _release_idle_holders()
                 free = available_file_descriptors()
-                if free is not None and free < SQLITE_WAL_FILE_COUNT:
+                if isinstance(free, int) and free < SQLITE_WAL_FILE_COUNT:
                     raise ReadinessUnavailableError(
                         "SQLite file open requires more process file descriptors"
                     )

@@ -687,6 +687,29 @@ def test_sqlite_capacity_rechecks_and_only_rejects_file_opens(monkeypatch, tmp_p
     release.assert_called_once()
 
 
+def test_denied_descriptor_counts_do_not_retain_idle_sqlite(tmp_path, monkeypatch):
+    import psutil
+
+    resource = pytest.importorskip("resource")
+
+    def denied(_process):
+        raise psutil.AccessDenied()
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _resource: (100, 100))
+    monkeypatch.setattr(psutil.Process, "num_fds", denied, raising=False)
+    from reflexio.server.cache import reflexio_cache as cache
+
+    def unexpected_collect():
+        pytest.fail("Missing telemetry should not force garbage collection")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(cache.gc, "collect", unexpected_collect)
+        context = get_reflexio("restricted-telemetry", str(tmp_path)).request_context
+        assert isinstance(context.storage, SQLiteStorage)
+        assert context.storage.conn.execute("SELECT 1").fetchone()[0] == 1
+        assert get_cache_stats()["current_size"] == 0
+
+
 def test_file_backed_sqlite_retention_preserves_descriptor_headroom(monkeypatch):
     from reflexio.server.cache import reflexio_cache as cache
 

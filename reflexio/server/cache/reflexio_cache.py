@@ -10,7 +10,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from math import inf
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 from weakref import ReferenceType, ref
 
 from cachetools import Cache, TLRUCache
@@ -227,16 +227,19 @@ def _entry_weight(
     )
 
 
-def _sqlite_retention_slots(entry: _CacheEntry) -> int | None:
+_SqliteRetentionSlots = int | None | Literal["unavailable"]
+
+
+def _sqlite_retention_slots(entry: _CacheEntry) -> _SqliteRetentionSlots:
     if not entry.file_backed_sqlite:
         return None
     free_fds = available_file_descriptors()
     # A SQLite WAL context can hold the database, WAL and shared-memory file.
-    return free_fds // SQLITE_WAL_FILE_COUNT if free_fds is not None else None
+    return free_fds // SQLITE_WAL_FILE_COUNT if isinstance(free_fds, int) else free_fds
 
 
-def _collect_released_sqlite_connections(sqlite_slots: int | None) -> None:
-    if sqlite_slots is not None and sqlite_slots <= 2:
+def _collect_released_sqlite_connections(sqlite_slots: _SqliteRetentionSlots) -> None:
+    if isinstance(sqlite_slots, int) and sqlite_slots <= 2:
         # SQLite connections can outlive their dropped cache entry due to
         # reference cycles. Reclaim unreachable holders before the next cold
         # open when descriptor room is down to two WAL file families.
@@ -265,19 +268,23 @@ register_idle_sqlite_release(_release_idle_sqlite_cache)
 
 
 def _retain_entry(
-    cache_key: CacheKey, entry: _CacheEntry, budget: int, sqlite_slots: int | None
+    cache_key: CacheKey,
+    entry: _CacheEntry,
+    budget: int,
+    sqlite_slots: _SqliteRetentionSlots,
 ) -> bool:
     """Retain optional configuration within observed headroom, with the cache locked."""
     with _reflexio_cache.timer as now:
         while _reflexio_cache.currsize > budget:
             _reflexio_cache.popitem()
         if sqlite_slots is not None:
+            slots = 0 if sqlite_slots == "unavailable" else sqlite_slots
             file_entries = _cached_sqlite_files()
-            excess = len(file_entries) + 1 - sqlite_slots
+            excess = len(file_entries) + 1 - slots
             if excess > 0:
                 for _, key in sorted(file_entries, key=lambda pair: pair[0])[:excess]:
                     del _reflexio_cache[key]
-            if sqlite_slots == 0:
+            if slots == 0:
                 return False
         if entry.retained_bytes > budget or now >= entry.expires_at:
             return False

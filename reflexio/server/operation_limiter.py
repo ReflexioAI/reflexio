@@ -338,8 +338,8 @@ def available_memory_for_optional_work() -> int | None:
     return min((value for value in (host, cgroup) if value is not None), default=None)
 
 
-def available_file_descriptors() -> int | None:
-    """Measure spare descriptors on systems with a process soft limit."""
+def available_file_descriptors() -> int | None | Literal["unavailable"]:
+    """Measure spare descriptors, distinguishing missing data from no Unix limit."""
     try:
         import resource
     except ImportError:
@@ -355,10 +355,9 @@ def available_file_descriptors() -> int | None:
     except OSError as error:
         # A descriptor-exhausted process may be unable to open its own
         # descriptor directory to count what remains.
-        return 0 if error.errno in {errno.EMFILE, errno.ENFILE} else None
+        return 0 if error.errno in {errno.EMFILE, errno.ENFILE} else "unavailable"
     except (ValueError, AttributeError, psutil.Error):
-        # Unavailable telemetry leaves the actual open to the kernel.
-        return None
+        return "unavailable"
 
 
 def _cgroup_pids_limit() -> int | None:
