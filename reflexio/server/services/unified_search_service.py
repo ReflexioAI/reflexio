@@ -21,6 +21,7 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from itertools import count
 from math import inf
 from struct import calcsize
 from sys import getsizeof
@@ -186,7 +187,8 @@ _VECTOR_VALUE_BYTES = calcsize("d")
 _QUERY_CACHE_PRESSURE_CHECK_SECONDS = 1.0
 _embedding_cache_next_pressure_check = 0.0
 _embedding_cache_check_running = False
-_embedding_cache_admission_revision = 0
+_embedding_cache_observations = count(1)
+_embedding_cache_applied_observation = 0
 _embedding_cache_lock = threading.Lock()
 _embedding_cache: TLRUCache[_QueryVectorKey, _QueryVector] = TLRUCache(
     maxsize=inf,
@@ -1563,22 +1565,32 @@ def _suppress_source_user_playbooks(
     return filtered
 
 
-def _trim_query_cache(remaining: int) -> None:
-    """Evict LRU entries while holding the cache lock."""
+def _observe_query_cache_budget() -> tuple[int, int]:
+    """Order the observation before reading host memory outside the cache lock."""
+    with _embedding_cache_lock:
+        observation = next(_embedding_cache_observations)
+    return observation, available_memory_for_optional_work() or 0
+
+
+def _apply_query_cache_budget(observation: int, remaining: int) -> bool:
+    """Trim to a new budget while holding the cache lock."""
+    global _embedding_cache_applied_observation
+
+    if observation <= _embedding_cache_applied_observation:
+        return False
+    _embedding_cache_applied_observation = observation
     while _embedding_cache.currsize > remaining:
         _embedding_cache.popitem()
+    return True
 
 
 def _check_query_cache_pressure() -> None:
     global _embedding_cache_check_running
 
     try:
-        with _embedding_cache_lock:
-            admission_revision = _embedding_cache_admission_revision
-        room = available_memory_for_optional_work() or 0
+        observation, room = _observe_query_cache_budget()
         with _embedding_cache_lock, _embedding_cache.timer:
-            if admission_revision == _embedding_cache_admission_revision:
-                _trim_query_cache(room)
+            _apply_query_cache_budget(observation, room)
     finally:
         with _embedding_cache_lock:
             _embedding_cache_check_running = False
@@ -1619,7 +1631,7 @@ def _get_cached_query_embedding(
     query: str,
 ) -> list[float]:
     """Return a cached query embedding when available."""
-    global _embedding_cache_next_pressure_check, _embedding_cache_admission_revision
+    global _embedding_cache_next_pressure_check
 
     if _EMBEDDING_CACHE_TTL_SECONDS == 0:
         return storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
@@ -1650,7 +1662,7 @@ def _get_cached_query_embedding(
         _schedule_query_cache_pressure_check()
         return embedding
 
-    room = available_memory_for_optional_work() or 0
+    observation, room = _observe_query_cache_budget()
     cost = (
         _QUERY_VECTOR_OVERHEAD
         + getsizeof(key)
@@ -1659,9 +1671,9 @@ def _get_cached_query_embedding(
     )
     with _embedding_cache_lock, _embedding_cache.timer as now:
         keep = cost <= room and now < expires_at and key not in _embedding_cache
-        _embedding_cache_admission_revision += 1
+        if not _apply_query_cache_budget(observation, room - cost if keep else room):
+            return embedding
         _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
-        _trim_query_cache(room - cost if keep else room)
         if keep:
             _embedding_cache[key] = _QueryVector(
                 array("d", embedding).tobytes(), expires_at, cost
