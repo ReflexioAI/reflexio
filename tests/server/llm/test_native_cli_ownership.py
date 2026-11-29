@@ -38,12 +38,12 @@ def test_watchdog_scratch_cleanup_requires_retired_native_output(tmp_path):
         assert not scratch.retire_embedded_scratch(root)
         assert output.is_file()
 
-    marker = attempt / scratch._NATIVE_LAUNCH_PENDING.format(1)
-    marker.touch()
+    guard = scratch._scratch_lease_path(attempt, "broker")
+    guard.write_bytes(scratch._BROKER_UNCONFIRMED)
     assert scratch.retire_embedded_scratch(root)
     assert output.is_file()
 
-    marker.unlink()
+    guard.write_bytes(scratch._BROKER_RETIRED)
     assert scratch.retire_embedded_scratch(root)
     assert not root.exists()
     assert scratch.try_scratch_lease(attempt, "broker") is None
@@ -118,25 +118,29 @@ def test_failed_receipt_stays_fenced_without_blocking_next_call(tmp_path, monkey
     from reflexio.server.llm import _native_cli_process as scratch
 
     published = []
-    first = tmp_path / scratch._NATIVE_LAUNCH_PENDING.format(1)
-    second = tmp_path / scratch._NATIVE_LAUNCH_PENDING.format(2)
+    scratch.prepare_scratch_leases(tmp_path)
+    lease = scratch.try_scratch_lease(tmp_path, "broker")
+    assert lease is not None
 
     def publish(receipt, result):
+        assert scratch._read_broker_state(lease) == scratch._BROKER_UNCONFIRMED
         if receipt.name == "retired-1.pickle":
-            assert first.exists()
             raise OSError("synthetic receipt publication failure")
-        assert second.exists()
         published.append(receipt.name)
 
     monkeypatch.setattr(scratch, "_publish", publish)
     # A missing request fails before launching a CLI and can retire safely.
-    with pytest.raises(OSError, match="synthetic receipt"):
-        scratch._execute_cli_request(tmp_path, 1, time.monotonic() + 1, supervised=True)
-    assert first.exists()
-    scratch._execute_cli_request(tmp_path, 2, time.monotonic() + 1, supervised=True)
-    assert published == ["retired-2.pickle"]
-    assert first.exists()
-    assert not second.exists()
+    with lease:
+        with pytest.raises(OSError, match="synthetic receipt"):
+            scratch._execute_cli_request(
+                tmp_path, 1, time.monotonic() + 1, broker_lease=lease
+            )
+        assert scratch._read_broker_state(lease) == scratch._BROKER_UNCONFIRMED
+        scratch._execute_cli_request(
+            tmp_path, 2, time.monotonic() + 1, broker_lease=lease
+        )
+        assert published == ["retired-2.pickle"]
+        assert scratch._read_broker_state(lease) == scratch._BROKER_UNCONFIRMED
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation needs Windows privilege")
@@ -191,7 +195,7 @@ def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypat
         root.chmod(0o700)
 
 
-@pytest.mark.parametrize("failure", ["marker_scan", "lease_stat"])
+@pytest.mark.parametrize("failure", ["broker_read", "lease_stat"])
 def test_reaper_preserves_scratch_when_ownership_check_fails(
     tmp_path, monkeypatch, failure
 ):
@@ -201,21 +205,15 @@ def test_reaper_preserves_scratch_when_ownership_check_fails(
     root.mkdir(mode=0o700)
     attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
     attempt.mkdir()
-    marker = attempt / scratch._NATIVE_LAUNCH_PENDING.format(1)
-    if failure == "marker_scan":
-        marker.touch()
     output = attempt / "synthetic-output"
     output.touch()
     scratch.prepare_scratch_leases(attempt)
-    real_iterdir = Path.iterdir
 
-    def fail_attempt_scan(path):
-        if path == attempt:
-            raise PermissionError("synthetic marker scan failure")
-        return real_iterdir(path)
+    def fail_broker_read(lease):
+        raise PermissionError("synthetic broker state failure")
 
-    if failure == "marker_scan":
-        monkeypatch.setattr(Path, "iterdir", fail_attempt_scan)
+    if failure == "broker_read":
+        monkeypatch.setattr(scratch, "_read_broker_state", fail_broker_read)
     else:
         guard = scratch._scratch_lease_path(attempt, "completion")
         real_lstat = Path.lstat
@@ -230,7 +228,26 @@ def test_reaper_preserves_scratch_when_ownership_check_fails(
     assert output.is_file()
 
 
-@pytest.mark.parametrize("failure", ["guard", "marker"])
+@pytest.mark.skipif(os.name == "nt", reason="POSIX allows unlinking a held lease")
+def test_reaper_preserves_scratch_after_temp_cleaner_unlinks_held_lease(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
+    attempt.mkdir()
+    output = attempt / "synthetic-output"
+    output.touch()
+    scratch.prepare_scratch_leases(attempt)
+    held = scratch.try_scratch_lease(attempt, "broker")
+    assert held is not None
+    with held:
+        scratch._scratch_lease_path(attempt, "broker").unlink()
+        assert scratch.retire_embedded_scratch(root)
+        assert output.is_file()
+
+
+@pytest.mark.parametrize("failure", ["guard", "invalid_state"])
 def test_known_prelaunch_rejection_releases_native_admission(
     tmp_path, monkeypatch, failure
 ):
@@ -244,7 +261,7 @@ def test_known_prelaunch_rejection_releases_native_admission(
     if failure == "guard":
         scratch._scratch_lease_path(attempt, "broker").unlink()
     else:
-        (attempt / scratch._NATIVE_LAUNCH_PENDING.format(1)).touch()
+        scratch._scratch_lease_path(attempt, "broker").write_bytes(b"?")
 
     task = _native_cli._NativeTask(release=lambda: None)
     try:

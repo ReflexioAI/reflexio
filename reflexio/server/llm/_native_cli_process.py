@@ -25,7 +25,8 @@ logger = logging.getLogger(__name__)
 
 
 NATIVE_SCRATCH_PREFIX = "reflexio-native-cli-"
-_NATIVE_LAUNCH_PENDING = "native-launch-{}.pending"
+_BROKER_RETIRED = b"R"
+_BROKER_UNCONFIRMED = b"U"
 PRELAUNCH_REJECTED = 75
 
 
@@ -49,7 +50,22 @@ def _scratch_lease_path(attempt: Path, role: str) -> Path:
 
 def prepare_scratch_leases(attempt: Path) -> None:
     for role in ("completion", "broker"):
-        _scratch_lease_path(attempt, role).touch(mode=0o600, exist_ok=False)
+        path = _scratch_lease_path(attempt, role)
+        with path.open("xb") as lease:
+            path.chmod(0o600)
+            if role == "broker":
+                lease.write(_BROKER_RETIRED)
+
+
+def _read_broker_state(lease: BinaryIO) -> bytes:
+    lease.seek(0)
+    return lease.read(1)
+
+
+def _write_broker_state(lease: BinaryIO, state: bytes) -> None:
+    lease.seek(0)
+    lease.write(state)
+    lease.flush()
 
 
 def try_scratch_lease(attempt: Path, role: str) -> BinaryIO | None:
@@ -105,26 +121,24 @@ def retire_embedded_scratch(root: Path) -> bool:
             try:
                 with ExitStack() as leases:
                     for role in ("completion", "broker"):
-                        # A listener can die while preparing an attempt. Neither
-                        # role may create a guard once that listener is gone.
+                        # A missing lease could still be locked on an unlinked inode.
                         if not _scratch_entry_exists(
                             _scratch_lease_path(attempt, role)
                         ):
-                            continue
+                            retained = True
+                            break
                         lease = try_scratch_lease(attempt, role)
                         if lease is None:
                             retry = True
                             break
                         leases.enter_context(lease)
-                    else:
-                        if any(
-                            fnmatchcase(entry.name, _NATIVE_LAUNCH_PENDING.format("*"))
-                            for entry in attempt.iterdir()
+                        if (
+                            role == "broker"
+                            and _read_broker_state(lease) != _BROKER_RETIRED
                         ):
-                            # With both available leases held and the listener
-                            # gone, no remaining owner can confirm this launch.
                             retained = True
-                            continue
+                            break
+                    else:
                         if not os.path.samestat(identity, private_scratch_root(root)):
                             return False
                         shutil.rmtree(attempt)
@@ -248,18 +262,26 @@ def native_cli_main(
         if lease is None:
             return PRELAUNCH_REJECTED
         with lease:
-            # Cleanup may have won admission while this helper was starting.
-            return _execute_cli_request(directory, counter, deadline, supervised=True)
-    return _execute_cli_request(directory, counter, deadline, supervised=False)
+            return _execute_cli_request(
+                directory, counter, deadline, broker_lease=lease
+            )
+    return _execute_cli_request(directory, counter, deadline)
 
 
 def _execute_cli_request(
-    directory: Path, counter: int, deadline: float, *, supervised: bool
+    directory: Path,
+    counter: int,
+    deadline: float,
+    *,
+    broker_lease: BinaryIO | None = None,
 ) -> int | None:
-    uncertain = directory / _NATIVE_LAUNCH_PENDING.format(counter)
-    if supervised:
+    previous = None
+    if broker_lease is not None:
         try:
-            uncertain.touch(exist_ok=False)
+            previous = _read_broker_state(broker_lease)
+            if previous not in (_BROKER_RETIRED, _BROKER_UNCONFIRMED):
+                return PRELAUNCH_REJECTED
+            _write_broker_state(broker_lease, _BROKER_UNCONFIRMED)
         except OSError:
             return PRELAUNCH_REJECTED
     execution = _NativeExecution()
@@ -283,8 +305,9 @@ def _execute_cli_request(
         threading.Event().wait()
         return None
     _publish(directory / f"retired-{counter}.pickle", (counter, status, result))
-    if supervised:
-        uncertain.unlink()
+    # A later call cannot confirm the retirement of an earlier uncertain launch.
+    if broker_lease is not None and previous == _BROKER_RETIRED:
+        _write_broker_state(broker_lease, _BROKER_RETIRED)
     return None
 
 
