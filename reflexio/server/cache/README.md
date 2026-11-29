@@ -17,8 +17,11 @@ have no organization revision. Cross-request reuse still requires a matching
 version. Cached contexts share immutable prompt assets and account for the
 estimated bytes of their retained configurations, including the current
 project overlay. Each admission or weight update uses observed spare host
-and cgroup memory as its retention budget. Eviction releases the cache's
-reference and preserves active borrowers. Diagnostics report entry count,
+and cgroup memory as its retention budget. File-backed SQLite also reserves
+descriptor headroom based on the process soft limit and live descriptor use.
+A database opened in WAL mode can retain the main, WAL and shared-memory
+files. Under descriptor pressure, the process collects unreachable SQLite
+connections after eviction. Eviction releases the cache's reference and preserves active borrowers. Diagnostics report entry count,
 retained bytes and the turnover bound. Remove the retired
 `REFLEXIO_CACHE_MAX_SIZE` variable from startup configuration.
 

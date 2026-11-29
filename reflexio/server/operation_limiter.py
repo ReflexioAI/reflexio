@@ -324,6 +324,24 @@ def available_memory_for_optional_work() -> int | None:
     return min((value for value in (host, cgroup) if value is not None), default=None)
 
 
+def available_file_descriptors() -> int | None:
+    """Measure spare descriptors on systems with a process soft limit."""
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    import psutil
+
+    try:
+        bound, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if bound == resource.RLIM_INFINITY:
+            return None
+        return max(0, bound - psutil.Process().num_fds())
+    except (OSError, ValueError, AttributeError, psutil.Error):
+        return 0
+
+
 def _cgroup_pids_limit() -> int | None:
     v2_limit = _positive_int_from_text(_read_first_cgroup_value("unified", "pids.max"))
     if v2_limit is not None:

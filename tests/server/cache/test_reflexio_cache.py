@@ -568,6 +568,69 @@ def test_stalled_overlay_sizing_does_not_hold_cache_lock_or_replace_new_weight(
     assert get_reflexio("org") is instance
 
 
+def test_retention_refresh_uses_one_expiry_snapshot(monkeypatch):
+    from weakref import ref
+
+    from cachetools import TLRUCache
+
+    from reflexio.server.cache import reflexio_cache as cache
+
+    times = iter((0, 9, 11))
+    store: TLRUCache[cache.CacheKey, cache._CacheEntry] = TLRUCache(
+        maxsize=100_000,
+        ttu=lambda _key, item, _now: item.expires_at,
+        timer=lambda: next(times, 11),
+        getsizeof=lambda item: item.retained_bytes,
+    )
+    monkeypatch.setattr(cache, "_reflexio_cache", store)
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
+    key = ("expiry", None)
+    instance = _stub_reflexio(("db", 1))
+    instance.request_context.configurator.retained_configurations.return_value = ()
+    entry = cache._CacheEntry(instance, ("db", 1), expires_at=10)
+    store[key] = entry  # t=0
+
+    cache._refresh_entry_retention(key, ref(entry))  # Freeze t=9 through removal.
+    assert key not in store  # t=11, original expiry remains in effect.
+
+
+def test_file_backed_sqlite_retention_preserves_descriptor_headroom(monkeypatch):
+    from reflexio.server.cache import reflexio_cache as cache
+
+    capacity = [15]
+    monkeypatch.setattr(cache, "available_file_descriptors", lambda: capacity[0])
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
+
+    def create(*, org_id, **_kwargs):
+        instance = _stub_reflexio(("db", 1))
+        instance.request_context.configurator.retained_configurations.return_value = ()
+        if org_id != "cloud":
+            # A storage stand-in declares a file-backed SQLite context.
+            storage = MagicMock(spec=SQLiteStorage)
+            storage.db_path = "test.db"
+            storage.conn = MagicMock()
+            instance.request_context.storage = storage
+        return instance
+
+    monkeypatch.setattr(cache, "Reflexio", create)
+    cloud = get_reflexio("cloud")
+    borrowed = get_reflexio("first")
+    assert get_reflexio("first") is borrowed
+    get_reflexio("second")
+    assert get_cache_stats()["current_size"] == 3
+
+    capacity[0] = 3
+    get_reflexio("third")
+    assert get_cache_stats()["current_size"] == 2
+    assert get_reflexio("cloud") is cloud
+    cast(MagicMock, borrowed.request_context.storage).conn.close.assert_not_called()
+
+    capacity[0] = 0
+    get_reflexio("fourth")
+    assert get_cache_stats()["current_size"] == 1
+    assert get_reflexio("cloud") is cloud
+
+
 # =============================================================================
 # get_cached_request_context Tests
 # =============================================================================
