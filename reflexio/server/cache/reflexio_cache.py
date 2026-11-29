@@ -230,7 +230,7 @@ def _entry_weight(
 def _sqlite_retention_slots(entry: _CacheEntry) -> int | None:
     if not entry.file_backed_sqlite:
         return None
-    free_fds = available_file_descriptors()
+    free_fds = available_file_descriptors(for_retention=True)
     # A SQLite WAL context can hold the database, WAL and shared-memory file.
     return free_fds // SQLITE_WAL_FILE_COUNT if free_fds is not None else None
 

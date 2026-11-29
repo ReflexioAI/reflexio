@@ -317,6 +317,7 @@ def test_descriptor_pressure_distinguishes_refusal_from_missing_telemetry(monkey
 
     monkeypatch.setattr(psutil.Process, "num_fds", denied, raising=False)
     assert operation_limiter_module.available_file_descriptors() is None
+    assert operation_limiter_module.available_file_descriptors(for_retention=True) == 0
 
     def exhausted(_process):
         raise OSError(errno.EMFILE, "descriptor audit could not open its directory")
