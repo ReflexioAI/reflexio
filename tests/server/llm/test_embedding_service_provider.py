@@ -524,7 +524,10 @@ def test_size_refusal_never_dispatches_a_child_after_the_batch_deadline(
     assert attempts == 1
 
 
-def test_split_worker_budget_uses_time_after_admission(monkeypatch):
+@pytest.mark.parametrize("client_wait", [0.0, 0.25, 1.0])
+def test_split_worker_budget_uses_time_after_admission_and_client_lookup(
+    monkeypatch, client_wait
+):
     from reflexio.server.llm import compute_admission
 
     now = 100.0
@@ -550,8 +553,28 @@ def test_split_worker_budget_uses_time_after_admission(monkeypatch):
 
     monkeypatch.setattr(compute_admission, "admit_external_compute", admit)
     with httpx.Client(transport=httpx.MockTransport(receive)) as client:
-        monkeypatch.setattr(provider, "_http_client", lambda: client)
-        assert get_service_embeddings(
-            ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
-        ) == [[1.0], [1.0]]
-    assert budgets == [(2000, 2.0), (1000, 1.0), (750, 0.75)]
+
+        def get_client():
+            nonlocal now
+            if budgets:
+                now += client_wait
+            return client
+
+        monkeypatch.setattr(provider, "_http_client", get_client)
+        if client_wait == 1.0:
+            with pytest.raises(
+                EmbeddingUnavailableError, match="split deadline exceeded"
+            ):
+                get_service_embeddings(
+                    ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+                )
+            assert budgets == [(2000, 2.0)]
+        else:
+            assert get_service_embeddings(
+                ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+            ) == [[1.0], [1.0]]
+            remaining = (1.0 - client_wait, 0.75 - 2 * client_wait)
+            assert budgets == [
+                (2000, 2.0),
+                *((int(left * 1000), left) for left in remaining),
+            ]

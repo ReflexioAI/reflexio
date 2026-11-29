@@ -777,9 +777,10 @@ def _request_embedding_vectors(
             )
 
             admit_external_compute()
+            client = _http_client()
             left = time_left(timeout)
             payload["timeout_ms"] = max(1, min(600_000, int(left * 1000)))
-            response = _http_client().post(url, json=payload, timeout=left)
+            response = client.post(url, json=payload, timeout=left)
             time_left(timeout)
             response.raise_for_status()
             record_compute_result()
