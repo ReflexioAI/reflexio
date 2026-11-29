@@ -443,8 +443,10 @@ def reject_removed_env(
 
 def warn_retired_cache_capacity(env: Mapping[str, object]) -> None:
     """Accept old launch files while ignoring their obsolete entry-count policy."""
-    if "REFLEXIO_CACHE_MAX_SIZE" in env:
-        logging.getLogger(__name__).warning(
-            "REFLEXIO_CACHE_MAX_SIZE is retired. Cache retention uses available "
-            "memory. Remove the old assignment."
-        )
+    for name in ("REFLEXIO_CACHE_MAX_SIZE", "REFLEXIO_QUERY_EMBEDDING_CACHE_MAX_SIZE"):
+        if name in env:
+            logging.getLogger(__name__).warning(
+                "%s is retired. Cache retention uses available memory. "
+                "Remove the old assignment.",
+                name,
+            )

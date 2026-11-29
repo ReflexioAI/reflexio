@@ -31,9 +31,11 @@ def embed(storage, query):
 
 @pytest.fixture(autouse=True)
 def isolated_cache(monkeypatch):
-    monkeypatch.setattr(search, "_embedding_cache", search.OrderedDict())
+    search._embedding_cache.clear()
     monkeypatch.setattr(search, "_EMBEDDING_CACHE_TTL_SECONDS", 300)
-    monkeypatch.setattr(search, "_EMBEDDING_CACHE_MAX_SIZE", 1024)
+    monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: 1_000_000)
+    yield
+    search._embedding_cache.clear()
 
 
 def test_storage_instances_with_same_model_and_org_do_not_share_vectors():
@@ -105,11 +107,12 @@ def test_expiry_and_disabled_reuse_still_follow_operator_policy(monkeypatch):
     assert len(storage.calls) == 4
 
 
-def test_lru_capacity_is_shared_across_storage_owners(monkeypatch):
-    monkeypatch.setattr(search, "_EMBEDDING_CACHE_MAX_SIZE", 2)
+def test_byte_budget_preserves_lru_order_across_storage_owners(monkeypatch):
     first = RecordingStorage([1.0, 0.0])
     second = RecordingStorage([0.0, 1.0])
     embed(first, "a")
+    room = search._embedding_cache.currsize * 2
+    monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: room)
     embed(second, "b")
     embed(first, "a")  # b is now least recently used.
     embed(second, "c")
@@ -118,6 +121,27 @@ def test_lru_capacity_is_shared_across_storage_owners(monkeypatch):
     assert len(first.calls) == 1
     embed(second, "b")
     assert len(second.calls) == 3
+
+
+def test_pressure_releases_cached_vectors_and_serves_uncached(monkeypatch):
+    owner = RecordingStorage([1.0, 0.0])
+    assert embed(owner, "warm") == [1.0, 0.0]
+    monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: 0)
+    assert embed(owner, "cold") == [1.0, 0.0]
+    assert not search._embedding_cache
+    assert embed(owner, "warm") == [1.0, 0.0]
+    assert owner.calls == [("warm", "query"), ("cold", "query"), ("warm", "query")]
+
+
+def test_oversize_vector_does_not_evict_a_useful_entry(monkeypatch):
+    small = RecordingStorage([1.0, 0.0])
+    large = RecordingStorage([0.0] * 512)
+    embed(small, "warm")
+    room = search._embedding_cache.currsize
+    monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: room)
+    assert embed(large, "cold") == [0.0] * 512
+    assert embed(small, "warm") == [1.0, 0.0]
+    assert small.calls == [("warm", "query")]
 
 
 def test_sqlite_adapters_use_their_own_embedding_client(tmp_path, monkeypatch):
