@@ -188,6 +188,7 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
     monkeypatch, web_concurrency, supervised
 ):
     from reflexio.server import _embedded
+    from reflexio.server.llm import _litellm_text_generation
 
     if web_concurrency is None:
         monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
@@ -199,9 +200,9 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
     monkeypatch.setattr("sys.argv", arguments)
     selected = []
     monkeypatch.setattr(
-        _embedded.multiprocessing,
-        "set_start_method",
-        lambda method, *, force: selected.append((method, force)),
+        _litellm_text_generation,
+        "configure_embedded_completion_workers",
+        lambda: selected.append(True),
     )
     monkeypatch.setattr(_embedded, "initialize_server_runtime", lambda: None)
     monkeypatch.setattr(
@@ -217,7 +218,7 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
         _embedded.main()
 
     assert exc.value.code == 1
-    assert selected == ([("spawn", True)] if supervised else [])
+    assert selected == ([True] if supervised else [])
 
 
 def test_embedded_shutdown_reports_responsive_drain(monkeypatch):

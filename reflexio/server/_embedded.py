@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import contextlib
-import multiprocessing
 import os
 import socket
 import time
@@ -75,13 +74,15 @@ def main() -> None:
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
-    if args.supervisor_heartbeat is not None:
-        # A forked completion can survive the listener and inherit its socket.
-        # Start clean workers inside this dedicated, replaceable process.
-        multiprocessing.set_start_method("spawn", force=True)
     initialize_server_runtime()
     reject_removed_env(os.environ, canonical="services start")
     _prepare_local_backend(args.host, args.port, require_sqlite=True)
+    if args.supervisor_heartbeat is not None:
+        from reflexio.server.llm._litellm_text_generation import (
+            configure_embedded_completion_workers,
+        )
+
+        configure_embedded_completion_workers()
     config = uvicorn.Config(
         "reflexio.server.api:app",
         host=args.host,

@@ -31,6 +31,15 @@ by a remote provider, or that it terminates arbitrary descendant processes.
 No configuration input is removed by this repair. Tests use synthetic providers
 and processes; no paid provider or deployed qualification is implied.
 
+## Embedded listener loss
+
+The replaceable embedded listener starts completion workers with a clean spawn
+context so they cannot retain its listening socket. Each worker observes that
+exact listener's multiprocessing sentinel until it exits, including while its
+queue feeder finishes writing a result. If the listener dies, the worker exits
+without waiting on a reader that no longer exists. Other callers use their
+ordinary process context and retirement path.
+
 ## Immediate native CLI ownership
 
 Claude, Codex and OpenClaw launch commands through `run_native_cli` in
