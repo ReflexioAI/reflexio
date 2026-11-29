@@ -90,11 +90,12 @@ def fanout_scheduler(monkeypatch):
     )
     monkeypatch.setattr(gc_scheduler, "_ORG_SWEEP_TIMEOUT_SECONDS", 0.2)
 
-    def _build(org_ids: list[str], factory=_ctx) -> LineageGCScheduler:
+    def _build(org_ids: list[str], factory=_ctx, **kwargs) -> LineageGCScheduler:
         scheduler = LineageGCScheduler(
             request_context_factory=factory,  # type: ignore[arg-type]
             bootstrap_org_id="org-boot",
             org_id_provider=lambda: list(org_ids),
+            **kwargs,
         )
         scheduler._org_fanout_workers = lambda _ctx: 2  # type: ignore[method-assign]
         return scheduler
@@ -297,8 +298,9 @@ def test_continuation_failure_reports_the_next_real_retry(
         assert reported[-1] == scope
 
 
+@pytest.mark.parametrize("targeted", [False, True])
 def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
-    fanout_scheduler, monkeypatch
+    fanout_scheduler, monkeypatch, targeted
 ):
     orgs = ["48", "49"]
     opened = []
@@ -308,7 +310,21 @@ def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
         opened.append(org_id)
         return _ctx(org_id)
 
-    scheduler = build(orgs, factory=context)
+    def eligible_continuation_orgs(pending):
+        assert pending == {"48", "49"}
+        return pending.intersection(orgs)
+
+    scheduler = build(
+        orgs,
+        factory=context,
+        eligible_continuation_orgs=eligible_continuation_orgs if targeted else None,
+    )
+    if targeted:
+
+        def unexpected_fleet_read():
+            pytest.fail("continuation expanded to the entire fleet")
+
+        scheduler.org_id_provider = unexpected_fleet_read
     monkeypatch.setattr(gc_scheduler, "_project_id_provider_hook", lambda _: ["kept"])
     scheduler._record_evidence_result("48", "project", True)
     scheduler._record_evidence_result("49", "removed", True)
@@ -318,6 +334,31 @@ def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
 
     assert not opened
     assert scheduler._evidence_wait(_DAY) == _DAY
+
+
+def test_startup_captures_one_roster_registration(monkeypatch):
+    def fleet():
+        return ["48"]
+
+    def eligible(pending):
+        return pending & {"48"}
+
+    def context(org_id):
+        gc_scheduler.set_org_id_provider(
+            lambda: ["49"], eligible_continuation_orgs=lambda ids: ids & {"49"}
+        )
+        return _ctx(org_id)
+
+    gc_scheduler.set_org_id_provider(fleet, eligible_continuation_orgs=eligible)
+    monkeypatch.setattr(LineageGCScheduler, "start", lambda _: None)
+    scheduler = gc_scheduler.maybe_start_lineage_gc(
+        context,  # type: ignore[arg-type]
+        bootstrap_org_id="48",
+    )
+
+    assert scheduler is not None
+    assert scheduler.org_id_provider is fleet
+    assert scheduler._eligible_continuation_orgs is eligible
 
 
 def test_a_straggler_failing_late_does_not_fail_the_next_tick(fanout_scheduler):

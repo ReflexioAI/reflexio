@@ -106,10 +106,16 @@ _CLASS_B_SWEEPS: tuple[tuple[str, int, int], ...] = (
 # provider here at startup so the single OSS-started scheduler sweeps ALL tenant
 # orgs. maybe_start_lineage_gc reads this when no explicit provider is passed.
 # None (OSS default) keeps behavior byte-for-byte identical to before.
-_org_id_provider_hook: Callable[[], list[str]] | None = None
+_org_id_provider_hook: (
+    tuple[Callable[[], list[str]], Callable[[set[str]], set[str]] | None] | None
+) = None
 
 
-def set_org_id_provider(provider: Callable[[], list[str]] | None) -> None:
+def set_org_id_provider(
+    provider: Callable[[], list[str]] | None,
+    *,
+    eligible_continuation_orgs: Callable[[set[str]], set[str]] | None = None,
+) -> None:
     """Register the org-id provider consulted by ``maybe_start_lineage_gc``.
 
     Managed multi-tenant deployments call this at app-construction time so the
@@ -120,9 +126,13 @@ def set_org_id_provider(provider: Callable[[], list[str]] | None) -> None:
     Args:
         provider (Callable[[], list[str]] | None): Callable returning the tenant
             org ids to sweep, or ``None`` to clear.
+        eligible_continuation_orgs: Optional targeted check against the same
+            authoritative roster for organizations with pending evidence work.
     """
     global _org_id_provider_hook  # noqa: PLW0603
-    _org_id_provider_hook = provider
+    _org_id_provider_hook = (
+        (provider, eligible_continuation_orgs) if provider is not None else None
+    )
 
 
 # Injection seam: a deployment with projects registers a per-org project
@@ -295,6 +305,7 @@ class LineageGCScheduler(ThreadedScheduler):
         request_context_factory: Callable[[str], RequestContext],
         bootstrap_org_id: str,
         org_id_provider: Callable[[], list[str]] | None = None,
+        eligible_continuation_orgs: Callable[[set[str]], set[str]] | None = None,
         leader_gate: LeaderGate | None = None,
         schedule: MaintenanceSchedule | None = None,
     ) -> None:
@@ -316,6 +327,7 @@ class LineageGCScheduler(ThreadedScheduler):
         # raises NotImplementedError on Supabase. When None (OSS default),
         # discovery falls back to storage.list_org_ids() exactly as before.
         self.org_id_provider = org_id_provider
+        self._eligible_continuation_orgs = eligible_continuation_orgs
         # Orgs that timed out on the PREVIOUS tick; a repeat escalates.
         self._prior_timeout_orgs: set[str] = set()
         self._fanout_owner: OrgFanout | None = None
@@ -994,13 +1006,16 @@ class LineageGCScheduler(ThreadedScheduler):
                 self._evidence_attempts.pop(key, None)
 
     def _continue_evidence_tick(self, pending: dict[str, set[str | None]]) -> None:
-        if self.org_id_provider is not None:
-            # Use the current authoritative roster, before opening tenant
-            # storage. If discovery raises, the bounded retry owns recovery.
+        # Recheck against the current roster before opening tenant storage.
+        # If discovery raises, the bounded retry owns recovery.
+        eligible = set(pending)
+        if self._eligible_continuation_orgs is not None:
+            eligible = self._eligible_continuation_orgs(set(pending))
+        elif self.org_id_provider is not None:
             eligible = set(self.org_id_provider())
-            for org_id in pending.keys() - eligible:
-                for project_id in pending.pop(org_id):
-                    self._record_evidence_result(org_id, project_id, False)
+        for org_id in pending.keys() - eligible:
+            for project_id in pending.pop(org_id):
+                self._record_evidence_result(org_id, project_id, False)
         self._gc_tick(
             list(pending),
             max_workers=self._sweep_workers,
@@ -1180,8 +1195,10 @@ def maybe_start_lineage_gc(
         condition holds (see the startup criteria above).
     """
     schedule = _maintenance_schedule_hook or MaintenanceSchedule.from_env()
-    effective_org_id_provider = (
-        org_id_provider if org_id_provider is not None else _org_id_provider_hook
+    effective_org_id_provider, eligible_continuation_orgs = (
+        (org_id_provider, None)
+        if org_id_provider is not None
+        else _org_id_provider_hook or (None, None)
     )
 
     # Registered sweeps carry their own per-org gates, so they must start the
@@ -1286,6 +1303,7 @@ def maybe_start_lineage_gc(
         request_context_factory=request_context_factory,
         bootstrap_org_id=bootstrap_org_id,
         org_id_provider=effective_org_id_provider,
+        eligible_continuation_orgs=eligible_continuation_orgs,
         leader_gate=leader_gate,
         schedule=schedule,
     )
