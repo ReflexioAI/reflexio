@@ -34,7 +34,7 @@ def isolated_cache(monkeypatch):
     search._embedding_cache.clear()
     monkeypatch.setattr(search, "_embedding_cache_next_pressure_check", 0.0)
     monkeypatch.setattr(search, "_embedding_cache_check_running", False)
-    monkeypatch.setattr(search, "_embedding_cache_admission_revision", 0)
+    monkeypatch.setattr(search, "_embedding_cache_applied_observation", 0)
     monkeypatch.setattr(search, "_EMBEDDING_CACHE_TTL_SECONDS", 300)
     monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: 1_000_000)
     yield
@@ -107,7 +107,9 @@ def test_cache_does_not_retain_the_callers_raw_query():
     assert len(search._embedding_cache) == 1
 
 
-def test_expiry_and_disabled_reuse_still_follow_operator_policy(monkeypatch):
+def test_expiry_and_disabled_reuse_still_follow_operator_policy(
+    monkeypatch, pressure_checked
+):
     from types import SimpleNamespace
 
     clock = [0.0]
@@ -117,6 +119,7 @@ def test_expiry_and_disabled_reuse_still_follow_operator_policy(monkeypatch):
     embed(storage, "query")
     clock[0] = 7.0
     embed(storage, "query")
+    assert pressure_checked.wait(2)
     assert len(storage.calls) == 1
     clock[0] = 9.0
     embed(storage, "query")
@@ -280,6 +283,53 @@ def test_delayed_worker_samples_after_a_concurrent_admission(
     finally:
         release.set()
     assert pressure_checked.wait(2.0)
+    assert not search._embedding_cache
+
+
+@pytest.mark.parametrize("pressure_finishes_first", [False, True])
+def test_later_memory_observation_wins_regardless_of_completion_order(
+    monkeypatch, pressure_checked, pressure_finishes_first
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    old_started, new_started = Event(), Event()
+    release_old, release_new = Event(), Event()
+    storage = RecordingStorage([1.0, 0.0])
+    monkeypatch.setattr(search, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    assert embed(storage, "warm") == [1.0, 0.0]
+    clock[0] = 2.0
+
+    def sample():
+        if not old_started.is_set():
+            old_started.set()
+            assert release_old.wait(3)
+            return 1_000_000
+        new_started.set()
+        assert release_new.wait(3)
+        return 0
+
+    monkeypatch.setattr(search, "available_memory_for_optional_work", sample)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        admission = executor.submit(embed, storage, "miss")
+        try:
+            assert old_started.wait(2)
+            assert embed(storage, "warm") == [1.0, 0.0]
+            assert new_started.wait(2)
+            if pressure_finishes_first:
+                release_new.set()
+                assert pressure_checked.wait(2)
+                assert not search._embedding_cache
+            else:
+                release_old.set()
+                assert admission.result(timeout=2) == [1.0, 0.0]
+        finally:
+            release_old.set()
+            release_new.set()
+        assert admission.result(timeout=2) == [1.0, 0.0]
+    assert pressure_checked.wait(2)
     assert not search._embedding_cache
 
 
