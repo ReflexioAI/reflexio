@@ -33,10 +33,29 @@ def embed(storage, query):
 def isolated_cache(monkeypatch):
     search._embedding_cache.clear()
     monkeypatch.setattr(search, "_embedding_cache_next_pressure_check", 0.0)
+    monkeypatch.setattr(search, "_embedding_cache_check_running", False)
+    monkeypatch.setattr(search, "_embedding_cache_admission_revision", 0)
     monkeypatch.setattr(search, "_EMBEDDING_CACHE_TTL_SECONDS", 300)
     monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: 1_000_000)
     yield
     search._embedding_cache.clear()
+
+
+@pytest.fixture
+def pressure_checked(monkeypatch):
+    from threading import Event
+
+    done = Event()
+    owner = search._check_query_cache_pressure
+
+    def check():
+        try:
+            owner()
+        finally:
+            done.set()
+
+    monkeypatch.setattr(search, "_check_query_cache_pressure", check)
+    return done
 
 
 def test_storage_instances_with_same_model_and_org_do_not_share_vectors():
@@ -151,7 +170,9 @@ def test_pressure_releases_cached_vectors_and_serves_uncached(monkeypatch):
 
 
 @pytest.mark.parametrize("response", ["hit", "empty"])
-def test_pressure_reclaims_without_successful_admission(monkeypatch, response):
+def test_pressure_reclaims_without_successful_admission(
+    monkeypatch, response, pressure_checked
+):
     from types import SimpleNamespace
 
     clock = [0.0]
@@ -178,38 +199,87 @@ def test_pressure_reclaims_without_successful_admission(monkeypatch, response):
         assert storage.calls == [("warm", "query")]
     else:
         assert embed(storage, "missing") == []
+    assert pressure_checked.wait(2.0)
     assert not search._embedding_cache
     assert samples == [0.0, 2.0]
 
 
-def test_cache_hit_can_finish_while_pressure_sample_is_waiting(monkeypatch):
+@pytest.mark.parametrize("concurrent_admission", [False, True])
+def test_initiating_hit_does_not_wait_for_or_apply_superseded_pressure(
+    monkeypatch, concurrent_admission, pressure_checked
+):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from types import SimpleNamespace
 
     clock = [0.0]
-    sample_started, release_sample = Event(), Event()
+    started, release = Event(), Event()
+    warm = RecordingStorage([1.0, 0.0])
     monkeypatch.setattr(search, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    storage = RecordingStorage([1.0, 0.0])
-    assert embed(storage, "warm") == [1.0, 0.0]
+    assert embed(warm, "warm") == [1.0, 0.0]
     clock[0] = 2.0
+    samples = []
 
     def sample():
-        sample_started.set()
-        assert release_sample.wait(2.0)
-        return 0
+        samples.append(clock[0])
+        if len(samples) == 1:
+            started.set()
+            assert release.wait(5)
+            return 0
+        return 1_000_000
 
     monkeypatch.setattr(search, "available_memory_for_optional_work", sample)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(embed, storage, "warm")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        trigger = executor.submit(embed, warm, "warm")
         try:
-            assert sample_started.wait(2.0)
-            second = executor.submit(embed, storage, "warm")
-            assert second.result(timeout=2.0) == [1.0, 0.0]
+            assert started.wait(2)
+            assert trigger.result(timeout=1) == [1.0, 0.0]
+            clock[0] = 4.0
+            assert embed(warm, "warm") == [1.0, 0.0]
+            assert samples == [2.0]
+            if concurrent_admission:
+                assert embed(warm, "newly admitted") == [1.0, 0.0]
+                assert samples == [2.0, 4.0]
         finally:
-            release_sample.set()
-        assert first.result(timeout=2.0) == [1.0, 0.0]
-    assert storage.calls == [("warm", "query")]
+            release.set()
+
+    assert pressure_checked.wait(2)
+    assert len(search._embedding_cache) == (2 if concurrent_admission else 0)
+    if concurrent_admission:
+        assert embed(warm, "newly admitted") == [1.0, 0.0]
+        assert warm.calls == [("warm", "query"), ("newly admitted", "query")]
+
+
+def test_delayed_worker_samples_after_a_concurrent_admission(
+    monkeypatch, pressure_checked
+):
+    from threading import Event
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    parked, release = Event(), Event()
+    room = [1_000_000]
+    monkeypatch.setattr(search, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: room[0])
+    storage = RecordingStorage([1.0, 0.0])
+    assert embed(storage, "warm") == [1.0, 0.0]
+    owner = search._check_query_cache_pressure
+
+    def delayed_check():
+        parked.set()
+        assert release.wait(2.0)
+        owner()
+
+    monkeypatch.setattr(search, "_check_query_cache_pressure", delayed_check)
+    clock[0] = 2.0
+    assert embed(storage, "warm") == [1.0, 0.0]
+    try:
+        assert parked.wait(2.0)
+        assert embed(storage, "admission") == [1.0, 0.0]
+        room[0] = 0
+    finally:
+        release.set()
+    assert pressure_checked.wait(2.0)
     assert not search._embedding_cache
 
 

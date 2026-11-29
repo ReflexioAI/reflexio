@@ -185,6 +185,8 @@ _VECTOR_VALUE_BYTES = calcsize("d")
 # already take a fresh sample and do not rely on the periodic check.
 _QUERY_CACHE_PRESSURE_CHECK_SECONDS = 1.0
 _embedding_cache_next_pressure_check = 0.0
+_embedding_cache_check_running = False
+_embedding_cache_admission_revision = 0
 _embedding_cache_lock = threading.Lock()
 _embedding_cache: TLRUCache[_QueryVectorKey, _QueryVector] = TLRUCache(
     maxsize=inf,
@@ -1567,21 +1569,49 @@ def _trim_query_cache(remaining: int) -> None:
         _embedding_cache.popitem()
 
 
-def _reclaim_query_cache_under_pressure() -> None:
-    """Refresh pressure on hit-only traffic or when the encoder returns no vector."""
-    global _embedding_cache_next_pressure_check
+def _check_query_cache_pressure() -> None:
+    global _embedding_cache_check_running
+
+    try:
+        with _embedding_cache_lock:
+            admission_revision = _embedding_cache_admission_revision
+        room = available_memory_for_optional_work() or 0
+        with _embedding_cache_lock, _embedding_cache.timer:
+            if admission_revision == _embedding_cache_admission_revision:
+                _trim_query_cache(room)
+    finally:
+        with _embedding_cache_lock:
+            _embedding_cache_check_running = False
+
+
+def _schedule_query_cache_pressure_check() -> None:
+    """Schedule at most one optional pressure read without waiting on the request."""
+    global _embedding_cache_next_pressure_check, _embedding_cache_check_running
 
     if time.monotonic() < _embedding_cache_next_pressure_check:
         return
     with _embedding_cache_lock, _embedding_cache.timer as now:
-        if now < _embedding_cache_next_pressure_check or not _embedding_cache:
+        if (
+            _embedding_cache_check_running
+            or now < _embedding_cache_next_pressure_check
+            or not _embedding_cache
+        ):
             return
+        _embedding_cache_check_running = True
         _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
-    # Reading host/cgroup counters can block. Never lock out concurrent hits
-    # behind that read, and never admit new data from this sampled budget.
-    room = available_memory_for_optional_work() or 0
-    with _embedding_cache_lock, _embedding_cache.timer:
-        _trim_query_cache(room)
+
+    try:
+        threading.Thread(
+            target=_check_query_cache_pressure,
+            name="reflexio-query-cache-pressure",
+            daemon=True,
+        ).start()
+    except RuntimeError:
+        with _embedding_cache_lock:
+            _embedding_cache_check_running = False
+        logger.debug(
+            "Could not schedule optional query cache pressure check", exc_info=True
+        )
 
 
 def _get_cached_query_embedding(
@@ -1589,7 +1619,7 @@ def _get_cached_query_embedding(
     query: str,
 ) -> list[float]:
     """Return a cached query embedding when available."""
-    global _embedding_cache_next_pressure_check
+    global _embedding_cache_next_pressure_check, _embedding_cache_admission_revision
 
     if _EMBEDDING_CACHE_TTL_SECONDS == 0:
         return storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
@@ -1612,12 +1642,12 @@ def _get_cached_query_embedding(
         pressure_check_due = now >= _embedding_cache_next_pressure_check
     if cached is not None:
         if pressure_check_due:
-            _reclaim_query_cache_under_pressure()
+            _schedule_query_cache_pressure_check()
         return list(memoryview(cached.payload).cast("d"))
 
     embedding = storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
     if not embedding:
-        _reclaim_query_cache_under_pressure()
+        _schedule_query_cache_pressure_check()
         return embedding
 
     room = available_memory_for_optional_work() or 0
@@ -1629,6 +1659,7 @@ def _get_cached_query_embedding(
     )
     with _embedding_cache_lock, _embedding_cache.timer as now:
         keep = cost <= room and now < expires_at and key not in _embedding_cache
+        _embedding_cache_admission_revision += 1
         _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
         _trim_query_cache(room - cost if keep else room)
         if keep:
