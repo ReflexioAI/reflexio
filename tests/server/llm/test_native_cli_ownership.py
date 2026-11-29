@@ -274,26 +274,38 @@ def test_known_prelaunch_rejection_releases_native_admission(
         owner.worker_exited()
 
 
-def test_scratch_allocation_retries_if_temp_cleaner_wins(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cleanup_phase", ["root", "attempt"])
+def test_scratch_allocation_retries_if_temp_cleaner_wins(
+    tmp_path, monkeypatch, cleanup_phase
+):
     from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
 
     root = tmp_path / "reclaimed-generation"
     monkeypatch.setattr(_native_cli, "_embedded_scratch_root", root)
-    validate = _native_cli.private_scratch_root
-    validations = 0
+    mkdir = Path.mkdir
+    cleaner_ran = False
 
-    def validate_scratch(path):
-        nonlocal validations
-        validations += 1
-        if validations == 1:
-            path.rmdir()
-        return validate(path)
+    def mkdir_with_cleanup(path, *args, **kwargs):
+        nonlocal cleaner_ran
+        if path.parent == root:
+            # Both guards must exist before the attempt can become visible.
+            for role in ("completion", "broker"):
+                assert scratch._scratch_lease_path(path, role).is_file()
+            assert not path.exists()
+        mkdir(path, *args, **kwargs)
+        if not cleaner_ran and (
+            path == root if cleanup_phase == "root" else path.parent == root
+        ):
+            cleaner_ran = True
+            scratch.shutil.rmtree(path)
 
-    monkeypatch.setattr(_native_cli, "private_scratch_root", validate_scratch)
+    monkeypatch.setattr(Path, "mkdir", mkdir_with_cleanup)
     owner = _native_cli.NativeCLIOwner(time.monotonic() + 5)
     try:
-        assert validations == 2
-        assert Path(owner.context.directory).parent == root
+        attempt = Path(owner.context.directory)
+        assert cleaner_ran
+        assert attempt.parent == root and attempt.is_dir()
     finally:
         owner.close()
         owner.worker_exited()

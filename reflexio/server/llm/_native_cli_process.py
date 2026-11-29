@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, BinaryIO
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,45 @@ def _scratch_entry_exists(path: Path) -> bool:
     except FileNotFoundError:
         return False
     return True
+
+
+def prepare_embedded_scratch(root: Path) -> Path:
+    """Publish an attempt only after its complete retirement record exists."""
+    root.mkdir(mode=0o700, exist_ok=True)
+    identity = private_scratch_root(root)
+    attempt = root / f"{NATIVE_SCRATCH_PREFIX}{uuid4().hex}"
+    published = False
+    try:
+        prepare_scratch_leases(attempt)
+        attempt.mkdir(mode=0o700)
+        published = True
+        if not os.path.samestat(identity, private_scratch_root(root)):
+            raise FileNotFoundError("Embedded native scratch generation changed")
+        for role in ("completion", "broker"):
+            _scratch_lease_path(attempt, role).lstat()
+        if not stat.S_ISDIR(attempt.lstat().st_mode) or attempt.is_junction():
+            raise PermissionError("Embedded native attempt is not private")
+    except FileExistsError:
+        # Do not remove a pre-existing entry on a name collision.
+        raise
+    except BaseException:
+        try:
+            if os.path.samestat(identity, private_scratch_root(root)):
+                if published:
+                    remove_embedded_scratch(attempt)
+                else:
+                    remove_scratch_leases(attempt)
+        except OSError:
+            # The original error still determines the setup retry.
+            pass
+        raise
+    return attempt
+
+
+def remove_embedded_scratch(attempt: Path) -> None:
+    if _scratch_entry_exists(attempt):
+        shutil.rmtree(attempt)
+    remove_scratch_leases(attempt)
 
 
 def retire_embedded_scratch(root: Path) -> bool:

@@ -30,9 +30,8 @@ from reflexio.server.llm._native_cli_process import (
     NATIVE_SCRATCH_PREFIX,
     PRELAUNCH_REJECTED,
     _publish,
-    prepare_scratch_leases,
-    private_scratch_root,
-    remove_scratch_leases,
+    prepare_embedded_scratch,
+    remove_embedded_scratch,
 )
 from reflexio.server.llm._provider_concurrency import retain_current_provider_slot
 
@@ -233,34 +232,23 @@ class NativeCLIOwner:
     def __init__(self, deadline: float):
         self.deadline = deadline
         root = _embedded_scratch_root
-        supervised = root is not None
-        for can_retry in (True, False):
+        if root is None:
+            scratch = tempfile.TemporaryDirectory(prefix=NATIVE_SCRATCH_PREFIX)
+            attempt = Path(scratch.name)
+            self._remove_scratch = scratch.cleanup
+        else:
             try:
-                if root is not None:
-                    # Periodic temp cleaners may reclaim an idle, empty generation.
-                    # Only the live listener can create it, before admitting a call.
-                    root.mkdir(mode=0o700, exist_ok=True)
-                    private_scratch_root(root)
-                self._scratch = tempfile.TemporaryDirectory(
-                    prefix=NATIVE_SCRATCH_PREFIX, dir=root, delete=not supervised
-                )
+                attempt = prepare_embedded_scratch(root)
             except FileNotFoundError:
-                if root is None or not can_retry:
-                    raise
                 remaining_native_time(deadline)
-            else:
-                break
-        attempt = Path(self._scratch.name)
+                attempt = prepare_embedded_scratch(root)
+            self._remove_scratch = lambda: remove_embedded_scratch(attempt)
         try:
-            if supervised:
-                prepare_scratch_leases(attempt)
             self._sender, receiver = socket.socketpair()
         except BaseException:
-            self._scratch.cleanup()
-            if supervised:
-                remove_scratch_leases(attempt)
+            self._remove_scratch()
             raise
-        self.context = NativeCLIContext(self._scratch.name, receiver, supervised)
+        self.context = NativeCLIContext(str(attempt), receiver, root is not None)
         self._lock = threading.Lock()
         self._closed = False
         self._worker_exited = False
@@ -347,9 +335,7 @@ class NativeCLIOwner:
             self._sender.close()
             self.context.response_socket.close()
             try:
-                self._scratch.cleanup()
-                if self.context.supervised:
-                    remove_scratch_leases(Path(self.context.directory))
+                self._remove_scratch()
             except OSError:
                 logger.exception("Native CLI scratch cleanup failed; owner retained")
             else:

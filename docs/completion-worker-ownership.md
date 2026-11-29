@@ -42,7 +42,8 @@ ordinary process context and retirement path.
 
 The launcher assigns each listener generation a private temporary scratch
 root. A live listener re-establishes its empty root if a system cleaner
-removed it and can retry a disappearing directory within the attempt deadline.
+removed it and can retry interrupted scratch setup within the attempt deadline.
+Both leases are created before the attempt directory is published.
 A completion and its native broker each hold their own guard while using the
 attempt directory. After the exact listener exits, the launcher removes an
 attempt when both guards are available and the broker has confirmed native
