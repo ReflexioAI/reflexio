@@ -780,7 +780,16 @@ def _request_embedding_vectors(
             client = _http_client()
             left = time_left(timeout)
             payload["timeout_ms"] = max(1, min(600_000, int(left * 1000)))
-            response = client.post(url, json=payload, timeout=left)
+            if split_deadline is None:
+                response = client.post(url, json=payload, timeout=left)
+            else:
+                request = client.build_request("POST", url, json=payload, timeout=left)
+                # HTTPX serializes JSON when building the request. Account for
+                # that work before entering the transport with a split child.
+                request.extensions["timeout"] = httpx.Timeout(
+                    time_left(timeout)
+                ).as_dict()
+                response = client.send(request)
             time_left(timeout)
             response.raise_for_status()
             record_compute_result()

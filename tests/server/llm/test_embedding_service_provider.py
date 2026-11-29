@@ -578,3 +578,33 @@ def test_split_worker_budget_uses_time_after_admission_and_client_lookup(
                 (2000, 2.0),
                 *((int(left * 1000), left) for left in remaining),
             ]
+
+
+def test_serializing_a_split_child_can_exhaust_its_deadline(monkeypatch):
+    now = 100.0
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_BULK_TIMEOUT_MS", "2000")
+    monkeypatch.setattr(provider, "monotonic", lambda: now)
+    sent = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["input"])
+        return httpx.Response(413)
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        build_request = client.build_request
+
+        def build(*args, **kwargs):
+            nonlocal now
+            request = build_request(*args, **kwargs)
+            if sent:
+                now = 103.0
+            return request
+
+        monkeypatch.setattr(client, "build_request", build)
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        with pytest.raises(EmbeddingUnavailableError, match="split deadline exceeded"):
+            get_service_embeddings(["first", "second"], model=CUSTOM_EMBEDDING_MODEL)
+    assert sent == [["first", "second"]]
