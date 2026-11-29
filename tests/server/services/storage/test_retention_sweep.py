@@ -132,6 +132,21 @@ def test_evidence_continuation_does_not_run_other_retention_work(
     storage.count_retention_target_rows.assert_not_called()
 
 
+@pytest.mark.parametrize("locked", [False, True])
+def test_unfinished_evidence_scan_stays_pending_on_transient_failure(
+    storage, granted_lock, monkeypatch, locked
+):
+    granted_lock.return_value.acquire_simple_lock.return_value = locked
+    reclaim = MagicMock(side_effect=RuntimeError("temporary scan failure"))
+    monkeypatch.setattr(
+        type(storage), "reclaim_orphaned_retrieval_logs", reclaim, raising=False
+    )
+    assert sweep_retention_caps(
+        _ORG, storage, evidence_only=True
+    ) == retention_sweep.RetentionSweepResult(0, failed=locked, evidence_pending=True)
+    assert reclaim.call_count == int(locked)
+
+
 def test_a_count_below_the_limit_deletes_nothing(storage, granted_lock, anomalies):
     storage.count_retention_target_rows.return_value = 100
 

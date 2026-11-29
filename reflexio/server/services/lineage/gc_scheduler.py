@@ -731,7 +731,7 @@ class LineageGCScheduler(ThreadedScheduler):
         *,
         max_workers: int = 1,
         sweep_org: Callable[[str], None] | None = None,
-    ) -> None:
+    ) -> list[str]:
         """Run one GC pass across the given org IDs.
 
         Factored out of ``_run_loop`` so tests can exercise it without threads.
@@ -742,6 +742,9 @@ class LineageGCScheduler(ThreadedScheduler):
             org_ids (list[str]): Org IDs to process in this tick.
             max_workers (int): Bounded fan-out width (1 = serial).
             sweep_org: Targeted continuation in place of the full org sweep.
+
+        Returns:
+            Org IDs whose work timed out.
         """
         generation = self._tick_generation
 
@@ -777,6 +780,7 @@ class LineageGCScheduler(ThreadedScheduler):
             for org_id in set(timed_out) & self._prior_timeout_orgs:
                 capture_anomaly("lineage.gc.org_sweep_timeout_repeat", org_id=org_id)
             self._prior_timeout_orgs = set(timed_out)
+        return timed_out
 
     def _org_fanout_workers(self, bootstrap_ctx: RequestContext) -> int:
         """Resolve the fan-out width: SQLite pins to 1; else env (default 8).
@@ -992,6 +996,8 @@ class LineageGCScheduler(ThreadedScheduler):
                 org_id,
                 exc_info=exc,
             )
+            for project_id in projects:
+                self._record_evidence_pending(org_id, project_id)
             return
         if ctx.storage is None:
             return
@@ -1030,7 +1036,7 @@ class LineageGCScheduler(ThreadedScheduler):
         full_due = self._next_full_sweep
         if pending and full_due is not None and time.monotonic() < full_due:
             try:
-                self._gc_tick(
+                timed_out = self._gc_tick(
                     list(pending),
                     max_workers=self._sweep_workers,
                     sweep_org=lambda org_id: self._continue_evidence(
@@ -1039,6 +1045,10 @@ class LineageGCScheduler(ThreadedScheduler):
                 )
             except Exception:
                 logger.exception("event=lineage_gc_retrieval_evidence_tick_failed")
+                timed_out = list(pending)
+            for org_id in timed_out:
+                for project_id in pending[org_id]:
+                    self._record_evidence_pending(org_id, project_id)
             return self._evidence_wait(max(0.0, full_due - time.monotonic()))
         self._run_always_global_sweeps()
         poll_interval = self._schedule.interval_seconds

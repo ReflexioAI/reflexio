@@ -258,7 +258,7 @@ def sweep_retention_caps(
     age_seconds = 0.0
     age_failed = False
     evidence_failed = False
-    evidence_pending = False
+    evidence_pending = evidence_only
     try:
         project_id = current_project_id()
 
@@ -299,7 +299,7 @@ def sweep_retention_caps(
             "storage_table_cleanup",  # type: ignore[reportArgumentType]
         )
         if not mgr.acquire_simple_lock(stale_seconds=CLEANUP_STALE_LOCK_SECONDS):
-            return RetentionSweepResult(0)
+            return RetentionSweepResult(0, evidence_pending=evidence_only)
         try:
             if policy.age_days is not None:
                 age_started = time.monotonic()
@@ -307,7 +307,7 @@ def sweep_retention_caps(
                 deleted_total += age_deleted
                 age_seconds = time.monotonic() - age_started
             if callable(reclaim_evidence):
-                reclaimed = (0, False)
+                reclaimed = (0, evidence_only)
                 try:
                     reclaimed = reclaim_evidence(storage, limit=AGE_ROWS_PER_TARGET)
                 except Exception:  # noqa: BLE001 - keep other retention work independent
@@ -324,6 +324,8 @@ def sweep_retention_caps(
                     limits.pop(RETRIEVAL_LOG_FALLBACK.name, None)
                     deleted, evidence_pending = reclaimed
                     deleted_total += deleted
+                else:
+                    evidence_pending = False
             if evidence_only:
                 return RetentionSweepResult(
                     deleted_total, evidence_failed, evidence_pending

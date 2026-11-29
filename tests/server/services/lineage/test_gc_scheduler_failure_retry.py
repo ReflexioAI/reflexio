@@ -150,6 +150,12 @@ def test_evidence_follow_up_only_revisits_pending_projects(
     monkeypatch.setattr(gc_scheduler, "time", clock)
     full_sweeps = set()
     followed = []
+    sweep_outcomes = iter(
+        (
+            RetentionSweepResult(0, failed=True, evidence_pending=True),
+            RetentionSweepResult(deleted=1),
+        )
+    )
     global_sweeps = []
 
     def full_sweep(org_id):
@@ -166,7 +172,7 @@ def test_evidence_follow_up_only_revisits_pending_projects(
         assert org_id == "48"
         assert storage is not None
         assert evidence_only
-        return RetentionSweepResult(deleted=1)
+        return next(sweep_outcomes)
 
     monkeypatch.setattr(scheduler, "_sweep_org", full_sweep)
     monkeypatch.setattr(
@@ -181,8 +187,11 @@ def test_evidence_follow_up_only_revisits_pending_projects(
     assert not followed
     full_sweeps.clear()
     now += retry
-    assert scheduler._run_once() == _DAY - retry
+    assert scheduler._run_once() == retry
     assert followed == [("48", "project-1")]
+    now += retry
+    assert scheduler._run_once() == _DAY - retry * 2
+    assert followed == [("48", "project-1"), ("48", "project-1")]
     assert not full_sweeps
     assert global_sweeps == [0.0]
 
