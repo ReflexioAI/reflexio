@@ -735,15 +735,14 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
     """Own physical execution until receipt or the single attempt deadline."""
     provider_timeout = params.get("timeout")
     hard_timeout = deadline - time.monotonic()
+    payload = None
     if _embedded_completion_workers:
         from reflexio.server.llm._embedded_completion import capture_embedded_call
 
         process_context = multiprocessing.get_context("spawn")
         payload = capture_embedded_call(params, deadline)
         native_owner = NativeCLIOwner(deadline)
-        process, result_queue = native_owner.create_embedded_worker(
-            process_context, payload
-        )
+        process, result_queue = native_owner.create_embedded_worker(process_context)
     else:
         process_context = multiprocessing.get_context()
         native_owner = NativeCLIOwner(deadline)
@@ -755,6 +754,8 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
             raise LLMHardTimeoutError("LLM request deadline expired before startup")
         start_completion_worker(process)
         native_owner.worker_started()
+        if payload is not None:
+            native_owner.send_embedded_input(payload)
         # Drain the result queue BEFORE joining the child. A large completion
         # payload overflows the OS pipe buffer, so the child's queue-feeder
         # thread blocks on ``put`` until a reader drains it — and the child

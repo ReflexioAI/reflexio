@@ -47,7 +47,10 @@ LiteLLM preserves separately from runtime model registrations. The child
 restores the listener’s accepted catalog through the installed implementation
 without revalidating its normalized rows as a new fetch. Provider memberships
 include removals from the bundled catalog. A refresh observed during capture
-causes a retry within the same completion deadline. The child reuses the configured tracing
+causes a retry within the same completion deadline. The process-start
+handshake carries ownership handles. The listener sends bulk input over
+the existing private socket after it can retire the child, under the same
+attempt deadline. The child reuses the configured tracing
 policy and qualified capability fallback before dispatch. Private calls
 continue to suppress provider observability. This adds no caller setting.
 

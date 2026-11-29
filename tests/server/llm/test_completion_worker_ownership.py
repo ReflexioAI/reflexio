@@ -130,12 +130,13 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
     memberships = {"open_ai_chat_completion_models": set()}
     providers = {"anthropic": {"gpt-4o"}}
     result_queue = object()
+    expected_deadline = time.monotonic() + 5
     caller, worker = socket.socketpair()
     with caller, worker:
 
         def verify_dispatch(request, result, deadline, native_context):
             assert request == params
-            assert result is result_queue and deadline == 123.0
+            assert result is result_queue and deadline == expected_deadline
             assert native_context.directory == str(tmp_path)
             assert native_context.response_socket is worker
             assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "false"
@@ -145,12 +146,12 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
             assert process.litellm.models_by_provider == providers
 
         monkeypatch.setattr(process, "_litellm_completion_worker", verify_dispatch)
+        payload = pickle.dumps(
+            (params, loaded, snapshot, rules, memberships, providers)
+        )
+        caller.sendall(len(payload).to_bytes(8, "big") + payload)
         embedded.run_embedded_completion(
-            pickle.dumps((params, loaded, snapshot, rules, memberships, providers)),
-            result_queue,
-            123.0,
-            str(tmp_path),
-            worker,
+            str(tmp_path), result_queue, expected_deadline, worker
         )
     adopt_model_cost_map.assert_called_once_with(snapshot)
     if native_catalog:
@@ -182,6 +183,10 @@ def test_embedded_catalog_preserves_provider_rows_and_rules(monkeypatch):
     )
     monkeypatch.setattr(generation, "_embedded_completion_workers", True)
     native = Mock()
+    from reflexio.server.llm import _embedded_completion as embedded
+
+    capture = Mock(wraps=embedded.capture_embedded_call)
+    monkeypatch.setattr(embedded, "capture_embedded_call", capture)
     native.create_embedded_worker.side_effect = RuntimeError("capture transport")
     monkeypatch.setattr(generation, "NativeCLIOwner", Mock(return_value=native))
 
@@ -189,7 +194,8 @@ def test_embedded_catalog_preserves_provider_rows_and_rules(monkeypatch):
     with pytest.raises(RuntimeError, match="capture transport"):
         _run_isolated_completion(params, time.monotonic() + 5)
 
-    context, payload = native.create_embedded_worker.call_args.args
+    (context,) = native.create_embedded_worker.call_args.args
+    payload = capture(params, time.monotonic() + 5)
     assert context.get_start_method() == "spawn"
     restored = pickle.loads(payload)  # noqa: S301 — captured test transport
     assert restored[:4] == (params, loaded, {provider_key: live_record}, rules)
@@ -267,6 +273,25 @@ def test_embedded_catalog_capture_respects_the_attempt_deadline(monkeypatch):
     )
     with pytest.raises(LLMHardTimeoutError, match="capturing its catalog"):
         embedded.capture_embedded_call({"model": "gpt-4o"}, 5.0)
+
+
+def test_spawn_handshake_carries_only_completion_ownership_handles():
+    from reflexio.server.llm._native_cli import NativeCLIOwner
+
+    native = NativeCLIOwner(time.monotonic() + 5)
+    context = Mock()
+    try:
+        native.create_embedded_worker(context)
+        args = context.Process.call_args.kwargs["args"]
+        assert args == (
+            native.context.directory,
+            context.Queue.return_value,
+            native.deadline,
+            native.context.response_socket,
+        )
+    finally:
+        native.close()
+        native.worker_exited()
 
 
 @pytest.fixture

@@ -88,14 +88,30 @@ def capture_embedded_call(params: dict[str, Any], deadline: float) -> bytes:
     )
 
 
+def _receive_exact(transport: socket.socket, size: int, deadline: float) -> bytearray:
+    result = bytearray(size)
+    remaining_data = memoryview(result)
+    while remaining_data:
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0:
+            raise TimeoutError("Embedded completion input expired")
+        transport.settimeout(remaining_time)
+        received = transport.recv_into(remaining_data)
+        if not received:
+            raise EOFError("Embedded completion listener closed its input")
+        remaining_data = remaining_data[received:]
+    return result
+
+
 def run_embedded_completion(
-    payload: bytes,
+    directory: str,
     result_queue: Any,
     deadline: float,
-    directory: str,
     response_socket: socket.socket,
 ) -> None:
     watch_embedded_listener()
+    size = int.from_bytes(_receive_exact(response_socket, 8, deadline), "big")
+    payload = _receive_exact(response_socket, size, deadline)
     # The listener owns the live catalog. Import the bundled map in this
     # worker so a metadata download cannot consume the provider deadline.
     catalog_setting = "LITELLM_LOCAL_MODEL_COST_MAP"
@@ -124,7 +140,7 @@ def run_embedded_completion(
             os.environ[catalog_setting] = prior_setting
 
     # The Python and native LiteLLM catalogs use different installation APIs.
-    params, loaded, active, rules, memberships, providers = pickle.loads(payload)  # noqa: S301 — owned spawn transport
+    params, loaded, active, rules, memberships, providers = pickle.loads(payload)  # noqa: S301 — private worker channel
     native_catalog = getattr(catalog, "NativeModelCostMap", None)
     if native_catalog is None:
         catalog.GetModelCostMap._snapshot_loaded_catalog(loaded)
