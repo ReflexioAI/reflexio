@@ -1072,7 +1072,9 @@ Projects with a retrieval-evidence collector reclaim orphaned retrieval logs
 under this same lease. A ready collector owns the lifetime of retrieval logs,
 including during a transient scan failure. Older adapters and databases waiting
 on the cursor index inherit `REFLEXIO_OPERATIONAL_ROW_LIMIT`. Unfinished scans
-resume for affected projects between full sweeps. Remove explicit values of
+resume for affected projects between full sweeps. After the maintenance retry
+budget is spent without scan progress, the project waits for the next full sweep.
+Remove explicit values of
 `REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS` from launch environments. The
 blank shipped in older environment files is treated as unset.
 

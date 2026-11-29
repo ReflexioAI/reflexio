@@ -152,12 +152,13 @@ class RetentionSweepResult:
             But EVERY target failing is a different animal -- that is the shape a
             backend-wide transient takes, and absorbing it target by target would
             hand the scheduler a clean-looking tick.
-        evidence_pending: A continuation can resume at the saved cursor.
+        evidence_pending: True when there is a saved cursor to resume, False
+            when the scan finished or is unavailable, None when unconfirmed.
     """
 
     deleted: int
     failed: bool = False
-    evidence_pending: bool = False
+    evidence_pending: bool | None = None
 
 
 #: Minimum gap between embedded-library sweeps for one org.
@@ -258,7 +259,7 @@ def sweep_retention_caps(
     age_seconds = 0.0
     age_failed = False
     evidence_failed = False
-    evidence_pending = evidence_only
+    evidence_pending: bool | None = None
     try:
         project_id = current_project_id()
 
@@ -290,8 +291,9 @@ def sweep_retention_caps(
         reclaim_evidence = getattr(
             type(storage), "reclaim_orphaned_retrieval_logs", None
         )
-        if not limits and policy.age_days is None and not callable(reclaim_evidence):
-            return RetentionSweepResult(0)
+        evidence_pending = None if callable(reclaim_evidence) else False
+        if not limits and policy.age_days is None and evidence_pending is False:
+            return RetentionSweepResult(0, evidence_pending=False)
 
         mgr = OperationStateManager(
             storage,  # type: ignore[reportArgumentType]
@@ -299,7 +301,7 @@ def sweep_retention_caps(
             "storage_table_cleanup",  # type: ignore[reportArgumentType]
         )
         if not mgr.acquire_simple_lock(stale_seconds=CLEANUP_STALE_LOCK_SECONDS):
-            return RetentionSweepResult(0, evidence_pending=evidence_only)
+            return RetentionSweepResult(0)
         try:
             if policy.age_days is not None:
                 age_started = time.monotonic()
@@ -307,7 +309,7 @@ def sweep_retention_caps(
                 deleted_total += age_deleted
                 age_seconds = time.monotonic() - age_started
             if callable(reclaim_evidence):
-                reclaimed = (0, evidence_only)
+                reclaimed: tuple[int, bool | None] | None = (0, None)
                 try:
                     reclaimed = reclaim_evidence(storage, limit=AGE_ROWS_PER_TARGET)
                 except Exception:  # noqa: BLE001 - keep other retention work independent

@@ -333,7 +333,8 @@ class LineageGCScheduler(ThreadedScheduler):
         self._consecutive_failed_ticks = 0
         self._next_full_sweep: float | None = None
         self._sweep_workers = 1
-        self._evidence_pending: dict[str, set[str | None]] = {}
+        # Charge retries even when the shared fan-out cannot start the work.
+        self._evidence_attempts: dict[tuple[str, str | None], int] = {}
 
     def _on_started(self) -> None:
         logger.info("event=lineage_gc_scheduler_started")
@@ -720,8 +721,7 @@ class LineageGCScheduler(ThreadedScheduler):
         # `sweep_retention_caps` absorbs its own errors and emits its own
         # `retention.sweep.failed` anomaly, so there is no generic backstop here.
         result: RetentionSweepResult = sweep_retention_caps(org_id, storage)
-        if result.evidence_pending:
-            self._record_evidence_pending(org_id, project_id)
+        self._record_evidence_result(org_id, project_id, result.evidence_pending)
         if result.failed:
             self._record_tick_failure()
 
@@ -731,7 +731,7 @@ class LineageGCScheduler(ThreadedScheduler):
         *,
         max_workers: int = 1,
         sweep_org: Callable[[str], None] | None = None,
-    ) -> list[str]:
+    ) -> None:
         """Run one GC pass across the given org IDs.
 
         Factored out of ``_run_loop`` so tests can exercise it without threads.
@@ -742,9 +742,6 @@ class LineageGCScheduler(ThreadedScheduler):
             org_ids (list[str]): Org IDs to process in this tick.
             max_workers (int): Bounded fan-out width (1 = serial).
             sweep_org: Targeted continuation in place of the full org sweep.
-
-        Returns:
-            Org IDs whose work timed out.
         """
         generation = self._tick_generation
 
@@ -780,7 +777,6 @@ class LineageGCScheduler(ThreadedScheduler):
             for org_id in set(timed_out) & self._prior_timeout_orgs:
                 capture_anomaly("lineage.gc.org_sweep_timeout_repeat", org_id=org_id)
             self._prior_timeout_orgs = set(timed_out)
-        return timed_out
 
     def _org_fanout_workers(self, bootstrap_ctx: RequestContext) -> int:
         """Resolve the fan-out width: SQLite pins to 1; else env (default 8).
@@ -981,11 +977,20 @@ class LineageGCScheduler(ThreadedScheduler):
         )
         return max(fast, _MIN_POLL_SECONDS)
 
-    def _record_evidence_pending(self, org_id: str, project_id: str | None) -> None:
+    def _record_evidence_result(
+        self, org_id: str, project_id: str | None, evidence_pending: bool | None
+    ) -> None:
+        if evidence_pending is None:
+            return
         generation = getattr(self._worker_generation, "value", None)
         with self._failure_lock:
-            if generation is None or generation == self._tick_generation:
-                self._evidence_pending.setdefault(org_id, set()).add(project_id)
+            if generation is not None and generation != self._tick_generation:
+                return
+            key = (org_id, project_id)
+            if evidence_pending:
+                self._evidence_attempts[key] = 0
+            else:
+                self._evidence_attempts.pop(key, None)
 
     def _continue_evidence(self, org_id: str, projects: set[str | None]) -> None:
         try:
@@ -996,10 +1001,10 @@ class LineageGCScheduler(ThreadedScheduler):
                 org_id,
                 exc_info=exc,
             )
-            for project_id in projects:
-                self._record_evidence_pending(org_id, project_id)
             return
         if ctx.storage is None:
+            for project_id in projects:
+                self._record_evidence_result(org_id, project_id, False)
             return
         for project_id in projects:
             scope = (
@@ -1019,24 +1024,36 @@ class LineageGCScheduler(ThreadedScheduler):
                     project_id,
                 )
                 continue
-            if result.evidence_pending:
-                self._record_evidence_pending(org_id, project_id)
+            self._record_evidence_result(org_id, project_id, result.evidence_pending)
 
     def _evidence_wait(self, until_full: float) -> float:
         with self._failure_lock:
-            if self._evidence_pending:
+            if any(
+                attempts < _MAX_CONSECUTIVE_FAST_RETRIES
+                for attempts in self._evidence_attempts.values()
+            ):
                 return min(until_full, _FAILED_TICK_RETRY_SECONDS)
         return until_full
 
     def _run_once(self) -> float:
+        full_due = self._next_full_sweep
+        pending: dict[str, set[str | None]] = {}
         with self._failure_lock:
             self._tick_generation += 1
             self._tick_had_failure = False
-            pending, self._evidence_pending = self._evidence_pending, {}
-        full_due = self._next_full_sweep
-        if pending and full_due is not None and time.monotonic() < full_due:
+            if full_due is not None and time.monotonic() < full_due:
+                for key, attempts in self._evidence_attempts.items():
+                    if attempts < _MAX_CONSECUTIVE_FAST_RETRIES:
+                        org_id, project_id = key
+                        pending.setdefault(org_id, set()).add(project_id)
+                        self._evidence_attempts[key] = attempts + 1
+            else:
+                self._evidence_attempts.update(
+                    dict.fromkeys(self._evidence_attempts, 0)
+                )
+        if pending and full_due is not None:
             try:
-                timed_out = self._gc_tick(
+                self._gc_tick(
                     list(pending),
                     max_workers=self._sweep_workers,
                     sweep_org=lambda org_id: self._continue_evidence(
@@ -1045,10 +1062,6 @@ class LineageGCScheduler(ThreadedScheduler):
                 )
             except Exception:
                 logger.exception("event=lineage_gc_retrieval_evidence_tick_failed")
-                timed_out = list(pending)
-            for org_id in timed_out:
-                for project_id in pending[org_id]:
-                    self._record_evidence_pending(org_id, project_id)
             return self._evidence_wait(max(0.0, full_due - time.monotonic()))
         self._run_always_global_sweeps()
         poll_interval = self._schedule.interval_seconds

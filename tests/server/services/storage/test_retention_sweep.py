@@ -114,7 +114,9 @@ def test_retrieval_evidence_falls_back_only_when_index_is_pending(
         assert result.deleted == 0
         storage.delete_oldest_retention_target_rows.assert_not_called()
     assert result.failed is isinstance(outcome, Exception)
-    assert result.evidence_pending is isinstance(outcome, tuple)
+    assert result.evidence_pending is (
+        True if isinstance(outcome, tuple) else None if result.failed else False
+    )
 
 
 def test_evidence_continuation_does_not_run_other_retention_work(
@@ -127,13 +129,13 @@ def test_evidence_continuation_does_not_run_other_retention_work(
     with patch.object(retention_sweep, "get_row_retention_limits") as limits:
         result = sweep_retention_caps(_ORG, storage, evidence_only=True)
     reclaim.assert_called_once_with(storage, limit=retention_sweep.AGE_ROWS_PER_TARGET)
-    assert result == retention_sweep.RetentionSweepResult(2)
+    assert result == retention_sweep.RetentionSweepResult(2, evidence_pending=False)
     limits.assert_not_called()
     storage.count_retention_target_rows.assert_not_called()
 
 
 @pytest.mark.parametrize("locked", [False, True])
-def test_unfinished_evidence_scan_stays_pending_on_transient_failure(
+def test_transient_failure_leaves_evidence_progress_unconfirmed(
     storage, granted_lock, monkeypatch, locked
 ):
     granted_lock.return_value.acquire_simple_lock.return_value = locked
@@ -143,7 +145,7 @@ def test_unfinished_evidence_scan_stays_pending_on_transient_failure(
     )
     assert sweep_retention_caps(
         _ORG, storage, evidence_only=True
-    ) == retention_sweep.RetentionSweepResult(0, failed=locked, evidence_pending=True)
+    ) == retention_sweep.RetentionSweepResult(0, failed=locked)
     assert reclaim.call_count == int(locked)
 
 
