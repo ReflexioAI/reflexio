@@ -106,8 +106,9 @@ _CLASS_B_SWEEPS: tuple[tuple[str, int, int], ...] = (
 # provider here at startup so the single OSS-started scheduler sweeps ALL tenant
 # orgs. maybe_start_lineage_gc reads this when no explicit provider is passed.
 # None (OSS default) keeps behavior byte-for-byte identical to before.
-_org_id_provider_hook: Callable[[], list[str]] | None = None
-_eligible_continuation_orgs_hook: Callable[[set[str]], set[str]] | None = None
+_org_id_provider_hook: (
+    tuple[Callable[[], list[str]], Callable[[set[str]], set[str]] | None] | None
+) = None
 
 
 def set_org_id_provider(
@@ -128,9 +129,10 @@ def set_org_id_provider(
         eligible_continuation_orgs: Optional targeted check against the same
             authoritative roster for organizations with pending evidence work.
     """
-    global _org_id_provider_hook, _eligible_continuation_orgs_hook  # noqa: PLW0603
-    _org_id_provider_hook = provider
-    _eligible_continuation_orgs_hook = eligible_continuation_orgs
+    global _org_id_provider_hook  # noqa: PLW0603
+    _org_id_provider_hook = (
+        (provider, eligible_continuation_orgs) if provider is not None else None
+    )
 
 
 # Injection seam: a deployment with projects registers a per-org project
@@ -1193,8 +1195,10 @@ def maybe_start_lineage_gc(
         condition holds (see the startup criteria above).
     """
     schedule = _maintenance_schedule_hook or MaintenanceSchedule.from_env()
-    effective_org_id_provider = (
-        org_id_provider if org_id_provider is not None else _org_id_provider_hook
+    effective_org_id_provider, eligible_continuation_orgs = (
+        (org_id_provider, None)
+        if org_id_provider is not None
+        else _org_id_provider_hook or (None, None)
     )
 
     # Registered sweeps carry their own per-org gates, so they must start the
@@ -1299,9 +1303,7 @@ def maybe_start_lineage_gc(
         request_context_factory=request_context_factory,
         bootstrap_org_id=bootstrap_org_id,
         org_id_provider=effective_org_id_provider,
-        eligible_continuation_orgs=(
-            _eligible_continuation_orgs_hook if org_id_provider is None else None
-        ),
+        eligible_continuation_orgs=eligible_continuation_orgs,
         leader_gate=leader_gate,
         schedule=schedule,
     )

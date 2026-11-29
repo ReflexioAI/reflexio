@@ -336,6 +336,31 @@ def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
     assert scheduler._evidence_wait(_DAY) == _DAY
 
 
+def test_startup_captures_one_roster_registration(monkeypatch):
+    def fleet():
+        return ["48"]
+
+    def eligible(pending):
+        return pending & {"48"}
+
+    def context(org_id):
+        gc_scheduler.set_org_id_provider(
+            lambda: ["49"], eligible_continuation_orgs=lambda ids: ids & {"49"}
+        )
+        return _ctx(org_id)
+
+    gc_scheduler.set_org_id_provider(fleet, eligible_continuation_orgs=eligible)
+    monkeypatch.setattr(LineageGCScheduler, "start", lambda _: None)
+    scheduler = gc_scheduler.maybe_start_lineage_gc(
+        context,  # type: ignore[arg-type]
+        bootstrap_org_id="48",
+    )
+
+    assert scheduler is not None
+    assert scheduler.org_id_provider is fleet
+    assert scheduler._eligible_continuation_orgs is eligible
+
+
 def test_a_straggler_failing_late_does_not_fail_the_next_tick(fanout_scheduler):
     build, _ = fanout_scheduler
     scheduler = build(["48"])
