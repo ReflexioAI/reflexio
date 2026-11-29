@@ -738,13 +738,17 @@ def test_embedded_output_resumes_after_a_nonblocking_pipe_fills(monkeypatch):
         os.close(writer)
 
 
-def test_embedded_output_uses_the_raw_console_adapter(monkeypatch):
+@pytest.mark.parametrize("buffered", [True, False])
+def test_embedded_output_uses_the_raw_console_adapter(monkeypatch, buffered):
+    raw = io.BytesIO()
+
     class Buffer:
-        raw = io.BytesIO()
+        def __init__(self):
+            self.raw = raw
 
     class Console:
         encoding = "utf-8"
-        buffer = Buffer()
+        buffer = Buffer() if buffered else raw
 
         def isatty(self):
             return True
@@ -759,7 +763,7 @@ def test_embedded_output_uses_the_raw_console_adapter(monkeypatch):
         output.submit("Ready — 日本語")
     finally:
         output.close()
-    assert sink.buffer.raw.getvalue().decode("utf-8") == "Ready — 日本語\n"
+    assert raw.getvalue().decode("utf-8") == "Ready — 日本語\n"
 
 
 def test_embedded_output_keeps_complete_long_records(monkeypatch):
@@ -813,6 +817,11 @@ def test_listener_progress_ignores_other_generations_and_tolerates_pauses(monkey
             assert not listener.poll()
         clock[0] += 0.5
         report(listener.generation + utils.EMBEDDED_BACKEND_PROGRESS)
+        assert not listener.poll()
+        for _ in range(3):
+            clock[0] += 0.5
+            assert not listener.poll()
+        clock[0] += 0.5
         assert listener.poll()
 
 

@@ -371,8 +371,11 @@ stall after bind. The direct application process reports progress over a
 private nonblocking loopback socket for its own launch. An independent,
 bounded output queue keeps the embedded supervisor and its child output
 readers moving if the log sink stops accepting lines. Excess queued logs
-can be dropped during backpressure. Initial SQLite recovery has a separate
-startup path, and deliberate shutdown follows the normal stop handling.
+can be dropped during backpressure. The supervised listener starts clean
+completion workers so a worker cannot hold its listening socket across
+replacement. Initial SQLite recovery has a separate startup path, and
+responsive draining or explicit supervisor stop follows normal shutdown
+handling.
 
 Fresh SQLite databases declare the current columns directly in their creation
 DDL, avoiding additive column upgrades during initialization. Existing migration

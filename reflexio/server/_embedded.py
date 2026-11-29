@@ -1,7 +1,9 @@
 """Internal process entry point for the embedded Reflexio application."""
 
 import argparse
+import asyncio
 import contextlib
+import multiprocessing
 import os
 import socket
 import time
@@ -41,9 +43,24 @@ class _EmbeddedServer(uvicorn.Server):
         return should_exit
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        if self.report_progress is not None:
-            self.report_progress(EMBEDDED_BACKEND_DRAINING)
-        await super().shutdown(sockets=sockets)
+        reporter = self.report_progress
+        if reporter is None:
+            await super().shutdown(sockets=sockets)
+            return
+
+        async def monitor_drain() -> None:
+            while True:
+                await asyncio.sleep(1.0)
+                reporter(EMBEDDED_BACKEND_PROGRESS)
+
+        reporter(EMBEDDED_BACKEND_DRAINING)
+        progress = asyncio.create_task(monitor_drain())
+        try:
+            await super().shutdown(sockets=sockets)
+        finally:
+            progress.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await progress
 
 
 def main() -> None:
@@ -58,6 +75,10 @@ def main() -> None:
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
+    if args.supervisor_heartbeat is not None:
+        # A forked completion can survive the listener and inherit its socket.
+        # Start clean workers inside this dedicated, replaceable process.
+        multiprocessing.set_start_method("spawn", force=True)
     initialize_server_runtime()
     reject_removed_env(os.environ, canonical="services start")
     _prepare_local_backend(args.host, args.port, require_sqlite=True)

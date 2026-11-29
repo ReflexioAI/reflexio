@@ -421,18 +421,19 @@ class _ListenerLiveness:
                     self.last_poll = now
             elif packet == self.generation + EMBEDDED_BACKEND_PROGRESS:
                 progressed = True
-        if progressed and not self.draining:
-            if (
-                self.first_progress is None
-                or self.latest_progress is None
-                or now - self.latest_progress >= _SERVICE_HEALTHY_WINDOW_SECS
-            ):
-                self.first_progress = now
-            self.latest_progress = now
-            self.stable_progress |= (
-                now - self.first_progress >= _SERVICE_HEALTHY_WINDOW_SECS
-            )
+        if progressed:
             self.observed_silence = 0.0
+            if not self.draining:
+                if (
+                    self.first_progress is None
+                    or self.latest_progress is None
+                    or now - self.latest_progress >= _SERVICE_HEALTHY_WINDOW_SECS
+                ):
+                    self.first_progress = now
+                self.latest_progress = now
+                self.stable_progress |= (
+                    now - self.first_progress >= _SERVICE_HEALTHY_WINDOW_SECS
+                )
         elif self.last_poll is not None:
             # Time asleep or blocked is not continuous observation of the child.
             self.observed_silence += min(
@@ -457,11 +458,8 @@ class _EmbeddedServiceOutput:
         self.encoding = getattr(self.stream, "encoding", None) or "utf-8"
         # Avoid Python's buffered stdout lock in the daemon. Keep the raw
         # console adapter when present, including Windows Unicode output.
-        self.console = (
-            getattr(getattr(self.stream, "buffer", None), "raw", None)
-            if self.stream.isatty()
-            else None
-        )
+        buffer = getattr(self.stream, "buffer", None) if self.stream.isatty() else None
+        self.console = getattr(buffer, "raw", buffer)
         self.fd: int | None = None
         if self.console is None:
             with contextlib.suppress(AttributeError, OSError):
