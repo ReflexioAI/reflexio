@@ -83,7 +83,6 @@ def rejected_embedding_input_limit(body: str, sent_count: int) -> int | None:
         echoed_input = issue.get("input")
         if (
             field_type != "Value"
-            or len(detail) != 1
             or not isinstance(echoed_input, list)
             or len(echoed_input) != sent_count
         ):

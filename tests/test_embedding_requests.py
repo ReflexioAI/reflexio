@@ -148,6 +148,17 @@ def test_accepts_only_the_expected_string_or_list_validation_alternatives(
         "ctx": {**issue["ctx"], "field_type": "Value"},
     }
     assert rejected_embedding_input_limit(json.dumps({"detail": [field]}), 3) == 2
+    union_value = {**field, "loc": ["body", "input", "sequence-validator"]}
+    assert (
+        rejected_embedding_input_limit(json.dumps({"detail": [union_value, scalar]}), 3)
+        == 2
+    )
+    assert (
+        rejected_embedding_input_limit(
+            json.dumps({"detail": [{**union_value, "input": ["a"]}, scalar]}), 3
+        )
+        is None
+    )
     assert (
         rejected_embedding_input_limit(
             json.dumps({"detail": [{**field, "input": "abc"}]}), 3
