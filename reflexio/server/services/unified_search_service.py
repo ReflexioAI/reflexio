@@ -181,6 +181,10 @@ class _QueryVector:
 
 _QUERY_VECTOR_OVERHEAD = getsizeof(_QueryVector(b"", 0, 0)) + getsizeof(b"")
 _VECTOR_VALUE_BYTES = calcsize("d")
+# Amortize pressure reads on traffic that does not admit a vector. Admissions
+# already take a fresh sample and do not rely on the periodic check.
+_QUERY_CACHE_PRESSURE_CHECK_SECONDS = 1.0
+_embedding_cache_next_pressure_check = 0.0
 _embedding_cache_lock = threading.Lock()
 _embedding_cache: TLRUCache[_QueryVectorKey, _QueryVector] = TLRUCache(
     maxsize=inf,
@@ -1557,11 +1561,36 @@ def _suppress_source_user_playbooks(
     return filtered
 
 
+def _trim_query_cache(remaining: int) -> None:
+    """Evict LRU entries while holding the cache lock."""
+    while _embedding_cache.currsize > remaining:
+        _embedding_cache.popitem()
+
+
+def _reclaim_query_cache_under_pressure() -> None:
+    """Refresh pressure on hit-only traffic or when the encoder returns no vector."""
+    global _embedding_cache_next_pressure_check
+
+    if time.monotonic() < _embedding_cache_next_pressure_check:
+        return
+    with _embedding_cache_lock, _embedding_cache.timer as now:
+        if now < _embedding_cache_next_pressure_check or not _embedding_cache:
+            return
+        _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
+    # Reading host/cgroup counters can block. Never lock out concurrent hits
+    # behind that read, and never admit new data from this sampled budget.
+    room = available_memory_for_optional_work() or 0
+    with _embedding_cache_lock, _embedding_cache.timer:
+        _trim_query_cache(room)
+
+
 def _get_cached_query_embedding(
     storage: BaseStorage,
     query: str,
 ) -> list[float]:
     """Return a cached query embedding when available."""
+    global _embedding_cache_next_pressure_check
+
     if _EMBEDDING_CACHE_TTL_SECONDS == 0:
         return storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
 
@@ -1577,14 +1606,18 @@ def _get_cached_query_embedding(
         input_digest,
     )
     expires_at = time.monotonic() + _EMBEDDING_CACHE_TTL_SECONDS
-    with _embedding_cache_lock, _embedding_cache.timer:
+    with _embedding_cache_lock, _embedding_cache.timer as now:
         _embedding_cache.expire()
         cached = _embedding_cache.get(key)
+        pressure_check_due = now >= _embedding_cache_next_pressure_check
     if cached is not None:
+        if pressure_check_due:
+            _reclaim_query_cache_under_pressure()
         return list(memoryview(cached.payload).cast("d"))
 
     embedding = storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
     if not embedding:
+        _reclaim_query_cache_under_pressure()
         return embedding
 
     room = available_memory_for_optional_work() or 0
@@ -1596,9 +1629,8 @@ def _get_cached_query_embedding(
     )
     with _embedding_cache_lock, _embedding_cache.timer as now:
         keep = cost <= room and now < expires_at and key not in _embedding_cache
-        remaining = room - cost if keep else room
-        while _embedding_cache.currsize > remaining:
-            _embedding_cache.popitem()
+        _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
+        _trim_query_cache(room - cost if keep else room)
         if keep:
             _embedding_cache[key] = _QueryVector(
                 array("d", embedding).tobytes(), expires_at, cost
