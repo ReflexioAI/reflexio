@@ -26,6 +26,10 @@ from reflexio.server.services.configurator.config_storage import (
     CONFIG_VERSION_PROBE_FAILED as _PROBE_FAILED,
 )
 from reflexio.server.services.configurator.config_storage import ConfigVersionProbe
+from reflexio.server.services.configurator.configurator import (
+    DefaultConfigurator,
+    get_configurator_class,
+)
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 from reflexio.server.tracing import profile_step
 
@@ -111,6 +115,8 @@ _reflexio_cache: TLRUCache[CacheKey, _CacheEntry] = TLRUCache(
     getsizeof=lambda entry: entry.retained_bytes,
 )
 _reflexio_cache_lock = threading.Lock()
+_sqlite_construction_room = threading.Condition()
+_sqlite_constructions = 0
 # Managed processes without any file-backed context need no descriptor probe.
 _seen_file_backed_sqlite = False
 _SQLITE_WAL_FILE_COUNT = 3
@@ -251,17 +257,46 @@ def _cached_sqlite_files() -> list[tuple[float, CacheKey]]:
     ]
 
 
-def _reclaim_sqlite_descriptors_before_construction() -> None:
-    if not _seen_file_backed_sqlite:
-        return
-    free_fds = available_file_descriptors()
-    slots = free_fds // _SQLITE_WAL_FILE_COUNT if free_fds is not None else None
-    if slots is None or slots > 2:
-        return
+def _reclaim_sqlite_descriptors_before_construction(slots: int) -> None:
     with _reflexio_cache_lock, _reflexio_cache.timer:
+        _reflexio_cache.expire()
         for _, key in _cached_sqlite_files():
             del _reflexio_cache[key]
     _collect_released_sqlite_connections(slots)
+
+
+@contextmanager
+def _sqlite_construction_guard() -> Iterator[None]:
+    """Reserve room for concurrent WAL opens, reclaiming idle holders under pressure."""
+    global _sqlite_constructions  # noqa: PLW0603 - reservations protected by the condition
+    if not _seen_file_backed_sqlite and not issubclass(
+        get_configurator_class(), DefaultConfigurator
+    ):
+        yield
+        return
+
+    from reflexio.server import search_runtime
+
+    with _sqlite_construction_room:
+        while True:
+            free_fds = available_file_descriptors()
+            if free_fds is None:
+                break
+            unreserved = free_fds // _SQLITE_WAL_FILE_COUNT - _sqlite_constructions
+            if unreserved > 2:
+                break
+            if _sqlite_constructions == 0:
+                _reclaim_sqlite_descriptors_before_construction(unreserved)
+                break
+            _sqlite_construction_room.wait(timeout=search_runtime.remaining(0.1))
+        _sqlite_constructions += 1
+    try:
+        search_runtime.checkpoint()
+        yield
+    finally:
+        with _sqlite_construction_room:
+            _sqlite_constructions -= 1
+            _sqlite_construction_room.notify_all()
 
 
 def _retain_entry(
@@ -380,8 +415,7 @@ def get_reflexio(org_id: str, storage_base_dir: str | None = None) -> Reflexio:
             org_id,
             storage_base_dir,
         )
-        with profile_step("reflexio.cache.construct"):
-            _reclaim_sqlite_descriptors_before_construction()
+        with profile_step("reflexio.cache.construct"), _sqlite_construction_guard():
             reflexio = Reflexio(org_id=org_id, storage_base_dir=storage_base_dir)
         with profile_step("reflexio.cache.version_probe", cache_state="miss") as span:
             new_version = reflexio.loaded_config_version()

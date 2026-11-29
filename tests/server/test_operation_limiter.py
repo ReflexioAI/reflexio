@@ -290,6 +290,12 @@ def test_optional_memory_uses_tightest_visible_scope_and_host(monkeypatch, tmp_p
     assert available_memory_for_optional_work() == 1
     assert publish_hardware_capacity_snapshot()["available_memory_bytes"] == 1
 
+    (container / "memory.stat").write_text("active_file 80\ninactive_file 64\n")
+    (worker / "memory.stat").write_text("inactive_file 10\n")
+    assert available_memory_for_optional_work() == 28
+    (container / "memory.stat").write_text("inactive_file invalid\n")
+    assert available_memory_for_optional_work() == 1
+
     (container / "memory.current").write_text("250")
     host_available[0] = 4
     assert available_memory_for_optional_work() == 4

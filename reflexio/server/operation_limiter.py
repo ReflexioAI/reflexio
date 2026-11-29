@@ -284,9 +284,14 @@ def _cgroup_memory_current_bytes() -> int | None:
 def _cgroup_memory_headroom_bytes() -> int | None:
     """Find the tightest paired usage and limit across visible cgroup scopes."""
     remaining: list[int] = []
-    for controller, maximum, current in (
-        ("unified", "memory.max", "memory.current"),
-        ("memory", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+    for controller, maximum, current, inactive_file_field in (
+        ("unified", "memory.max", "memory.current", "inactive_file"),
+        (
+            "memory",
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            "total_inactive_file",
+        ),
     ):
         scopes: set[Path] = set()
         for candidate in _cgroup_candidate_paths(controller, maximum):
@@ -304,11 +309,19 @@ def _cgroup_memory_headroom_bytes() -> int | None:
             if limit is None or not limit.isdecimal():
                 continue
             usage = _read_path_text(scope / current)
-            remaining.append(
-                max(0, int(limit) - int(usage))
-                if usage is not None and usage.isdecimal()
-                else 0
-            )
+            if usage is None or not usage.isdecimal():
+                remaining.append(0)
+                continue
+            # Charged inactive file pages can be reclaimed by the kernel.
+            # Use the statistic from the same scope as the usage and limit.
+            reclaimable = 0
+            stats = _read_path_text(scope / "memory.stat") or ""
+            for line in stats.splitlines():
+                field, _, value = line.partition(" ")
+                if field == inactive_file_field and value.isdecimal():
+                    reclaimable = min(int(usage), int(value))
+                    break
+            remaining.append(max(0, int(limit) - int(usage) + reclaimable))
     return min(remaining, default=None)
 
 

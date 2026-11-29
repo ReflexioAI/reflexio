@@ -594,6 +594,79 @@ def test_retention_refresh_uses_one_expiry_snapshot(monkeypatch):
     assert key not in store  # t=11, original expiry remains in effect.
 
 
+def test_sqlite_preflight_releases_expired_holders(monkeypatch):
+    from weakref import ref
+
+    from cachetools import TLRUCache
+
+    from reflexio.server.cache import reflexio_cache as cache
+
+    now = [0]
+    store: TLRUCache[cache.CacheKey, cache._CacheEntry] = TLRUCache(
+        maxsize=100_000,
+        ttu=lambda _key, item, _now: item.expires_at,
+        timer=lambda: now[0],
+    )
+    monkeypatch.setattr(cache, "_reflexio_cache", store)
+    monkeypatch.setattr(cache, "_seen_file_backed_sqlite", True)
+    monkeypatch.setattr(cache, "available_file_descriptors", lambda: 2)
+    entry = cache._CacheEntry(
+        _stub_reflexio(("db", 1)),
+        ("db", 1),
+        expires_at=10,
+        file_backed_sqlite=True,
+    )
+    holder = ref(entry)
+    store[("expired", None)] = entry
+    del entry
+    now[0] = 11
+    assert store.get(("expired", None)) is None
+    assert holder() is not None
+
+    with cache._sqlite_construction_guard():
+        assert holder() is None
+
+
+def test_distinct_sqlite_cold_opens_share_one_descriptor_preflight(monkeypatch):
+    from reflexio.server.cache import reflexio_cache as cache
+
+    monkeypatch.setattr(
+        cache, "get_configurator_class", lambda: cache.DefaultConfigurator
+    )
+    first_started = threading.Event()
+    second_waiting = threading.Event()
+    allow_first_open = threading.Event()
+
+    def free_descriptors():
+        if first_started.is_set():
+            second_waiting.set()
+        return 7
+
+    def construct(*, org_id, **_kwargs):
+        if org_id == "first":
+            first_started.set()
+            assert allow_first_open.wait(5)
+        else:
+            assert allow_first_open.is_set()
+        return _stub_reflexio(None)
+
+    monkeypatch.setattr(cache, "available_file_descriptors", free_descriptors)
+    monkeypatch.setattr(cache, "Reflexio", construct)
+    stripes = {"first": threading.Lock(), "second": threading.Lock()}
+    monkeypatch.setattr(cache, "_get_construction_lock", lambda key: stripes[key[0]])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(get_reflexio, "first")
+        try:
+            assert first_started.wait(5)
+            second = pool.submit(get_reflexio, "second")
+            assert second_waiting.wait(5)
+            assert not second.done()
+        finally:
+            allow_first_open.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+
+
 def test_file_backed_sqlite_retention_preserves_descriptor_headroom(monkeypatch):
     from reflexio.server.cache import reflexio_cache as cache
 
