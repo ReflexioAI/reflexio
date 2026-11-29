@@ -742,6 +742,14 @@ are unchanged. This needs no additional worker or load balancer. Deploy the
 updated worker before the API, and verify full-search latency under competing
 interactive and bulk work before production promotion.
 
+### HTTP embedding size refusals
+
+When the service permanently rejects a multi-input batch with HTTP 413,
+the SDK splits only the refused batch. The smaller requests retain the
+original priority and share that batch's deadline, including any tighter
+caller deadline. Single-input refusals, a 413 with `Retry-After`, and temporary
+queue failures are returned as errors.
+
 ### Optional reserved search reranking
 
 `create_embedding_app(workload="search", ...)` keeps query-only embedding

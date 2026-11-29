@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import Any
@@ -428,3 +429,80 @@ def test_capability_http_timeout_uses_budget_remaining_after_lock(
         assert client.get.call_args.kwargs["timeout"] == pytest.approx(0.04)
     finally:
         search_runtime._scope.reset(token)
+
+
+@pytest.mark.parametrize(
+    "status,retry_after", [(413, None), (413, "15"), (422, None), (503, None)]
+)
+def test_only_permanent_size_refusal_splits_the_unaccepted_batch(
+    monkeypatch, status, retry_after
+):
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", "3")
+    texts = ["first", "second", "third", "query: fourth", "fifth", "sixth"]
+    attempts = []
+    accepted = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        chunk = payload["input"]
+        attempts.append(chunk)
+        assert payload["priority"] == "bulk"
+        assert payload["dimensions"] == 2
+        if chunk == texts[3:]:
+            headers = {"Retry-After": retry_after} if retry_after else None
+            return httpx.Response(
+                status, headers=headers, json={"error": "fixture refusal"}
+            )
+        accepted.extend(chunk)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(texts.index(text)), 0.0]}
+                    for index, text in reversed(list(enumerate(chunk)))
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        if status == 413 and retry_after is None:
+            assert get_service_embeddings(
+                texts, model=CUSTOM_EMBEDDING_MODEL, dimensions=2
+            ) == [[float(index), 0.0] for index in range(6)]
+            assert attempts == [texts[:3], texts[3:], texts[3:4], texts[4:]]
+            assert accepted == texts
+        else:
+            with pytest.raises(EmbeddingUnavailableError, match="fixture refusal"):
+                get_service_embeddings(
+                    texts, model=CUSTOM_EMBEDDING_MODEL, dimensions=2
+                )
+            assert attempts == [texts[:3], texts[3:]]
+            assert accepted == texts[:3]
+
+
+def test_size_refusal_never_dispatches_a_child_after_the_batch_deadline(monkeypatch):
+    from reflexio.server.llm import call_deadline
+
+    now = 100.0
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_BULK_TIMEOUT_MS", "2000")
+    monkeypatch.setattr(provider, "monotonic", lambda: now)
+    monkeypatch.setattr(call_deadline, "monotonic", lambda: now)
+    attempts = 0
+
+    def receive(_request: httpx.Request) -> httpx.Response:
+        nonlocal now, attempts
+        attempts += 1
+        now = 103.0
+        return httpx.Response(413)
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        with pytest.raises(call_deadline.CallDeadlineExceededError):
+            get_service_embeddings(["first", "second"], model=CUSTOM_EMBEDDING_MODEL)
+    assert attempts == 1
