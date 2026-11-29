@@ -19,6 +19,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from reflexio.models.api_schema.retriever_schema import (
@@ -1019,9 +1020,22 @@ def _run_phase_b(
                     return profiles, agent_playbooks, user_playbooks
                 span.set_data("single_rpc_fallback", True)
             search_runtime.increment("retrieval.fanout_attempts")
+            from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+
+            # SQLite already serializes SQL on a local connection. A bounded
+            # request can use its worker and release the connection between
+            # SQL reads, including during Python ranking.
+            submit_arm = (
+                _complete_search_inline
+                if scope is not None
+                and scope.deadline is not None
+                and isinstance(storage, SQLiteStorage)
+                else partial(
+                    _submit_with_current_context, _SEARCH_FANOUT_EXECUTOR.submit
+                )
+            )
             profiles_future = (
-                _submit_with_current_context(
-                    _SEARCH_FANOUT_EXECUTOR.submit,
+                submit_arm(
                     _search_profiles_via_storage,
                     storage,
                     query,
@@ -1039,8 +1053,7 @@ def _run_phase_b(
                 else None
             )
             agent_playbooks_future = (
-                _submit_with_current_context(
-                    _SEARCH_FANOUT_EXECUTOR.submit,
+                submit_arm(
                     _search_agent_playbooks_via_storage,
                     storage,
                     query,
@@ -1073,8 +1086,7 @@ def _run_phase_b(
                     start_time=start_time,
                     end_time=end_time,
                 )
-                user_playbooks_future = _submit_with_current_context(
-                    _SEARCH_FANOUT_EXECUTOR.submit,
+                user_playbooks_future = submit_arm(
                     _search_user_playbooks_via_storage,
                     storage,
                     rf_request,
@@ -1680,6 +1692,8 @@ def _search_profiles_via_storage(
             )
             span.set_data("result_count", len(profiles))
             return profiles
+        except search_runtime.SearchDeadlineError:
+            raise
         except Exception as e:
             span.set_data("result_count", 0)
             logger.error("Profile search failed: %s", e)
@@ -1699,6 +1713,18 @@ def _search_user_playbooks_via_storage(
         user_playbooks = storage.search_user_playbooks(request, options)
         span.set_data("result_count", len(user_playbooks))
         return user_playbooks
+
+
+def _complete_search_inline(
+    fn: Callable[..., object], *args: object, **kwargs: object
+) -> Future[Any]:
+    search_runtime.checkpoint()
+    result: Future[Any] = Future()
+    try:
+        result.set_result(contextvars.copy_context().run(fn, *args, **kwargs))
+    except Exception as error:
+        result.set_exception(error)
+    return result
 
 
 def _submit_with_current_context[T: (Future[Any], Future[Any] | None)](

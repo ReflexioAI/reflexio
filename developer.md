@@ -1237,6 +1237,12 @@ embedded SDK search methods still acquire neither HTTP scope nor admission.
 Retiring the independent queue policy removes one supported environment input.
 No fixed queue timeout replaces it.
 
+Scoped SQLite unified search runs its entity reads on the existing request
+worker. A read waiting for the connection uses the remaining request budget.
+SQLite releases the connection after fetching rows so writes can proceed during
+Python ranking. Unscoped SDK calls and remote stores still use the fanout
+executor.
+
 ### Mutation testing
 
 The enterprise weekly workflow runs the locked mutmut version on self-hosted

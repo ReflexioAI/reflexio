@@ -127,6 +127,10 @@ class VecAwareConnection(sqlite3.Connection):
         return result
 
 
+class _ReadAdmissionExpired(search_runtime.SearchDeadlineError):
+    """A read left the connection queue before executing any SQL."""
+
+
 class SQLiteConnectionMixin:
     """Connection ownership, the commit scope and low-level query helpers."""
 
@@ -145,6 +149,8 @@ class SQLiteConnectionMixin:
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
                 return func(*args, **kwargs)
+            except _ReadAdmissionExpired:
+                raise
             except Exception as e:
                 args[0]._rollback_owned_transaction()
                 # The request's own search deadline is not a storage fault:
@@ -326,14 +332,36 @@ class SQLiteConnectionMixin:
                 self._rollback_owned_transaction()
                 raise
 
+    @contextlib.contextmanager
+    def _read_connection(self) -> Generator[None, None, None]:
+        scope = search_runtime.current()
+        if scope is None or scope.deadline is None:
+            with self._lock:
+                yield
+            return
+        try:
+            remaining = scope.remaining(float("inf"))
+        except search_runtime.SearchDeadlineError as error:
+            raise _ReadAdmissionExpired() from error
+        if not self._lock.acquire(timeout=remaining):
+            raise _ReadAdmissionExpired()
+        try:
+            try:
+                scope.remaining(float("inf"))
+            except search_runtime.SearchDeadlineError as error:
+                raise _ReadAdmissionExpired() from error
+            yield
+        finally:
+            self._lock.release()
+
     def _fetchone(
         self, sql: str, params: tuple[Any, ...] | list[Any] = ()
     ) -> sqlite3.Row | None:
-        with self._lock:
+        with self._read_connection():
             return self.conn.execute(sql, params).fetchone()
 
     def _fetchall(
         self, sql: str, params: tuple[Any, ...] | list[Any] = ()
     ) -> list[sqlite3.Row]:
-        with self._lock:
+        with self._read_connection():
             return self.conn.execute(sql, params).fetchall()

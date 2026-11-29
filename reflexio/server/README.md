@@ -856,10 +856,12 @@ Remove the retired `REFLEXIO_SEARCH_RECENCY_ENABLED` assignment; see the
 
 **File**: `services/unified_search_service.py` - `run_unified_search()`
 
-Searches across all entity types (profiles, agent_playbooks, user_playbooks) in parallel via a two-phase approach:
+Search runs in two phases across profiles, agent playbooks, and user playbooks.
 
-- **Phase A**: Query rewriting + embedding generation (parallel via ThreadPoolExecutor)
-- **Phase B**: Entity searches across all types (parallel via ThreadPoolExecutor, 3 workers)
+- **Phase A** rewrites the query when requested and generates the embedding.
+- **Phase B** retrieves the requested entities. Bounded SQLite requests use the
+  request worker and serialize the SQL at the connection. Other callers can use
+  the combined storage operation or the search executor.
 
 Pre-computed embeddings passed to storage methods via `query_embedding` parameter to avoid redundant embedding calls.
 
