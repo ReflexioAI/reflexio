@@ -8,9 +8,9 @@ either changes a persisted digest.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from collections.abc import Mapping
+from json.encoder import encode_basestring
 
 
 def canonical_json_bytes(payload: object) -> bytes:
@@ -27,7 +27,7 @@ def _canonical_json(value: object) -> str:
         return "false"
     if isinstance(value, str):
         _reject_surrogates(value)
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return encode_basestring(value)
     if isinstance(value, int):
         if not -(2**53) < value < 2**53:
             raise ValueError(
