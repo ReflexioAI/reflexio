@@ -355,6 +355,40 @@ def test_shutdown_does_not_reap_scratch_when_listener_kill_fails(tmp_path, monke
     reaper.assert_not_called()
 
 
+def test_force_killed_listener_does_not_hold_shutdown_open(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    reaper = Mock()
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", reaper)
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.required_service = "listener"
+    listener = Mock(spec=subprocess.Popen)
+    listener.poll.return_value = None
+    supervisor.processes["listener"] = listener
+    liveness = utils._ListenerLiveness.open()
+    liveness.scratch_root = tmp_path / "still-owned"
+    supervisor.listener_liveness = liveness
+    now = 0.0
+
+    def wait(timeout=None):
+        nonlocal now
+        assert timeout is not None, "A killed child can remain stuck in kernel I/O"
+        now += timeout
+        raise subprocess.TimeoutExpired("listener", timeout)
+
+    listener.wait.side_effect = wait
+    monkeypatch.setattr(utils.time, "monotonic", lambda: now)
+
+    supervisor.stop_started_services()
+
+    listener.terminate.assert_called_once()
+    listener.kill.assert_called_once()
+    assert listener.wait.call_count == 2
+    assert now == pytest.approx(3.0)
+    assert not supervisor.retired_scratch
+    reaper.assert_not_called()
+
+
 def test_shutdown_reaps_new_root_after_previous_pass_finishes(tmp_path, monkeypatch):
     from reflexio.server.llm import _native_cli_process as scratch
 
@@ -452,8 +486,9 @@ def test_forced_listener_stop_reserves_time_to_reap_scratch(tmp_path, monkeypatc
 
     def wait(timeout=None):
         nonlocal current
-        if timeout is not None:
-            waits.append(timeout)
+        assert timeout is not None
+        waits.append(timeout)
+        if len(waits) == 1:
             current += timeout
             raise subprocess.TimeoutExpired("listener", timeout)
         return -9
@@ -471,7 +506,8 @@ def test_forced_listener_stop_reserves_time_to_reap_scratch(tmp_path, monkeypatc
     with lease:
         supervisor.stop_started_services()
 
-    assert len(waits) == 1 and 0 < waits[0] < 3
+    assert len(waits) == 2 and all(wait > 0 for wait in waits)
+    assert sum(waits) == pytest.approx(3.0)
     listener.kill.assert_called_once()
     assert not root.exists()
 
