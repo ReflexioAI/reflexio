@@ -45,6 +45,7 @@ from reflexio.server.auth import DEFAULT_ORG_ID
 from reflexio.server.background_work import (
     report_background_failure,
     report_background_success,
+    report_failure_at_interval,
 )
 from reflexio.server.env_utils import env_str
 from reflexio.server.error_reporting import capture_anomaly
@@ -1078,8 +1079,18 @@ class LineageGCScheduler(ThreadedScheduler):
         if pending and full_due is not None:
             try:
                 self._continue_evidence_tick(pending)
-            except Exception:
-                logger.exception("event=lineage_gc_retrieval_evidence_tick_failed")
+            except Exception as exc:
+                until_full = max(0.0, full_due - time.monotonic())
+                wait = self._evidence_wait(until_full)
+                report_failure_at_interval(
+                    logger,
+                    "lineage_gc_retrieval_evidence_tick_failed",
+                    exc,
+                    scope="lineage-gc-retrieval-evidence-tick",
+                    interval_seconds=wait if wait < until_full else None,
+                )
+                return wait
+            report_background_success("lineage-gc-retrieval-evidence-tick")
             return self._evidence_wait(max(0.0, full_due - time.monotonic()))
         self._run_always_global_sweeps()
         poll_interval = self._schedule.interval_seconds

@@ -242,6 +242,61 @@ def test_unconfirmed_evidence_survives_a_full_tick_with_bounded_retries(
     assert continuations == [["48"]] * (budget + 1)
 
 
+@pytest.mark.parametrize(
+    ("retry_left", "full_due"), [(True, _DAY), (False, _DAY), (True, 600)]
+)
+def test_continuation_failure_reports_the_next_real_retry(
+    fanout_scheduler, monkeypatch, retry_left, full_due
+):
+    build, _ = fanout_scheduler
+    scheduler = build(["48"])
+    monkeypatch.setattr(
+        gc_scheduler,
+        "time",
+        SimpleNamespace(monotonic=lambda: 300.0, time=lambda: 300.0),
+    )
+    scheduler._next_full_sweep = full_due
+    scheduler._record_evidence_result("48", "project-1", True)
+    if not retry_left:
+        scheduler._evidence_attempts[("48", "project-1")] = (
+            gc_scheduler._MAX_CONSECUTIVE_FAST_RETRIES - 1
+        )
+    failure = RuntimeError("temporary maintenance failure")
+    reported = []
+
+    def fail_once(_pending):
+        if not reported:
+            raise failure
+
+    monkeypatch.setattr(scheduler, "_continue_evidence_tick", fail_once)
+    monkeypatch.setattr(
+        gc_scheduler,
+        "report_failure_at_interval",
+        lambda _logger, event, exc, *, scope, interval_seconds: reported.append(
+            (event, exc, scope, interval_seconds)
+        ),
+    )
+    monkeypatch.setattr(gc_scheduler, "report_background_success", reported.append)
+
+    fast = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    until_full = full_due - 300
+    continuation = retry_left and fast < until_full
+    wait = fast if continuation else until_full
+    scope = "lineage-gc-retrieval-evidence-tick"
+    assert scheduler._run_once() == wait
+    assert reported == [
+        (
+            "lineage_gc_retrieval_evidence_tick_failed",
+            failure,
+            scope,
+            wait if continuation else None,
+        ),
+    ]
+    if continuation:
+        assert scheduler._run_once() == wait
+        assert reported[-1] == scope
+
+
 def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
     fanout_scheduler, monkeypatch
 ):
