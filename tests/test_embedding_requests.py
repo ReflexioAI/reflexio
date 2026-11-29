@@ -63,3 +63,105 @@ def test_sdk_http_caller_uses_the_shared_capacity(monkeypatch):
         )
     assert result == [[float(i)] for i in range(5)]
     assert [len(batch) for batch in batches] == [2, 2, 1]
+
+
+@pytest.mark.parametrize(
+    "location,kind,ctx,expected",
+    [
+        (
+            ["body", "input"],
+            "too_long",
+            {"field_type": "List", "max_length": 2, "actual_length": 3},
+            2,
+        ),
+        (
+            ["body", "input", 0],
+            "too_long",
+            {"field_type": "String", "max_length": 2, "actual_length": 3},
+            None,
+        ),
+        (["body", "input"], "string_type", {}, None),
+        (
+            ["body", "input"],
+            "too_long",
+            {"field_type": "List", "max_length": True, "actual_length": 3},
+            None,
+        ),
+        (
+            ["body", "input"],
+            "too_long",
+            {"field_type": "List", "max_length": 2, "actual_length": 4},
+            None,
+        ),
+    ],
+)
+def test_recognizes_only_a_matching_input_list_length_rejection(
+    location, kind, ctx, expected
+):
+    import json
+
+    from reflexio.embedding_requests import rejected_embedding_input_limit
+
+    issue = {"type": kind, "loc": location, "ctx": ctx}
+    assert (
+        rejected_embedding_input_limit(json.dumps({"detail": [issue]}), 3) == expected
+    )
+    assert (
+        rejected_embedding_input_limit(json.dumps({"detail": [issue, issue]}), 3)
+        is None
+    )
+
+
+@pytest.mark.parametrize("list_node", ["list[str]", "list[constrained-str]"])
+@pytest.mark.parametrize("string_node", ["str", "constrained-str"])
+def test_accepts_only_the_expected_string_or_list_validation_alternatives(
+    list_node, string_node
+):
+    import json
+
+    from reflexio.embedding_requests import rejected_embedding_input_limit
+
+    inputs = ["a", "b", "c"]
+    issue = {
+        "type": "too_long",
+        "loc": ["body", "input", list_node],
+        "ctx": {"field_type": "List", "max_length": 2, "actual_length": 3},
+    }
+    scalar = {"type": "string_type", "loc": ["body", "input", string_node]}
+    for detail in ([scalar, issue], [issue, scalar]):
+        assert rejected_embedding_input_limit(json.dumps({"detail": detail}), 3) == 2
+    item_issue = {**issue, "loc": [*issue["loc"], 0]}
+    assert (
+        rejected_embedding_input_limit(json.dumps({"detail": [scalar, item_issue]}), 3)
+        is None
+    )
+    unrelated = {"type": "string_type", "loc": ["body", "model"]}
+    assert (
+        rejected_embedding_input_limit(json.dumps({"detail": [issue, unrelated]}), 3)
+        is None
+    )
+
+    field = {
+        **issue,
+        "loc": ["body", "input"],
+        "input": inputs,
+        "ctx": {**issue["ctx"], "field_type": "Value"},
+    }
+    assert rejected_embedding_input_limit(json.dumps({"detail": [field]}), 3) == 2
+    union_value = {**field, "loc": ["body", "input", "sequence-validator"]}
+    assert (
+        rejected_embedding_input_limit(json.dumps({"detail": [union_value, scalar]}), 3)
+        == 2
+    )
+    assert (
+        rejected_embedding_input_limit(
+            json.dumps({"detail": [{**union_value, "input": ["a"]}, scalar]}), 3
+        )
+        is None
+    )
+    assert (
+        rejected_embedding_input_limit(
+            json.dumps({"detail": [{**field, "input": "abc"}]}), 3
+        )
+        is None
+    )

@@ -203,3 +203,45 @@ def test_default_health_omits_unavailable_batch_guidance(monkeypatch):
         response = client.get("/health")
     response.raise_for_status()
     assert "preferred_embedding_batch_sizes" not in response.json()
+
+
+@pytest.mark.parametrize(
+    "workload,purpose,priority,expected",
+    [
+        ("shared", "document", "bulk", "34"),
+        ("shared", "document", "interactive", "16"),
+        ("shared", "query", "bulk", "16"),
+        ("query", "query", "bulk", "1"),
+    ],
+)
+def test_successful_embedding_advertises_receiver_size_for_actual_priority(
+    monkeypatch, workload, purpose, priority, expected
+):
+    from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
+
+    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    model = "custom/fixture"
+    app = create_embedding_app(
+        allowed_models={model},
+        model_encoders={model: lambda texts: [[1.0] for _ in texts]},
+        workload=workload,
+        preferred_embedding_batch_sizes={"bulk": 34, "interactive": 16},
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/embeddings",
+            json={
+                "model": model,
+                "input": ["text"],
+                "purpose": purpose,
+                "priority": priority,
+            },
+        )
+        response.raise_for_status()
+        assert response.headers[PREFERRED_EMBEDDING_BATCH_SIZE_HEADER] == expected
+        invalid = client.post(
+            "/v1/embeddings",
+            json={"model": "bad", "input": ["text"], "purpose": purpose},
+        )
+        assert invalid.status_code == 400
+        assert PREFERRED_EMBEDDING_BATCH_SIZE_HEADER not in invalid.headers

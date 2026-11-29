@@ -239,6 +239,16 @@ def test_embedding_request_sizes_use_the_cached_receiver_contract(
     assert posted == expected
 
 
+def test_cached_capability_keeps_independent_immutable_batch_guidance():
+    hinted = {"bulk": 34}
+    capabilities = provider.InferenceServiceCapabilities(
+        "custom", None, False, False, preferred_embedding_batch_sizes=hinted
+    )
+    hinted["bulk"] = 2
+    assert capabilities.preferred_embedding_batch_sizes == {"bulk": 34}
+    assert isinstance(hash(capabilities), int)
+
+
 def test_health_cache_is_scoped_by_service_url(monkeypatch) -> None:
     calls: list[str] = []
 
@@ -496,10 +506,18 @@ def test_capability_http_timeout_uses_budget_remaining_after_lock(
 
 
 @pytest.mark.parametrize(
-    "status,retry_after", [(413, None), (413, "15"), (422, None), (503, None)]
+    "status,retry_after,count_error",
+    [
+        (413, None, False),
+        (413, "15", False),
+        (422, None, False),
+        (503, None, False),
+        (422, None, True),
+        (422, "15", True),
+    ],
 )
 def test_only_permanent_size_refusal_splits_the_unaccepted_batch(
-    monkeypatch, status, retry_after
+    monkeypatch, status, retry_after, count_error
 ):
     monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
     monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
@@ -516,9 +534,20 @@ def test_only_permanent_size_refusal_splits_the_unaccepted_batch(
         assert payload["dimensions"] == 2
         if chunk == texts[3:]:
             headers = {"Retry-After": retry_after} if retry_after else None
-            return httpx.Response(
-                status, headers=headers, json={"error": "fixture refusal"}
-            )
+            error: dict[str, Any] = {"error": "fixture refusal"}
+            if count_error:
+                error["detail"] = [
+                    {
+                        "type": "too_long",
+                        "loc": ["body", "input"],
+                        "ctx": {
+                            "field_type": "List",
+                            "max_length": 2,
+                            "actual_length": 3,
+                        },
+                    }
+                ]
+            return httpx.Response(status, headers=headers, json=error)
         accepted.extend(chunk)
         return httpx.Response(
             200,
@@ -532,11 +561,12 @@ def test_only_permanent_size_refusal_splits_the_unaccepted_batch(
 
     with httpx.Client(transport=httpx.MockTransport(receive)) as client:
         monkeypatch.setattr(provider, "_http_client", lambda: client)
-        if status == 413 and retry_after is None:
+        if retry_after is None and (status == 413 or count_error):
             assert get_service_embeddings(
                 texts, model=CUSTOM_EMBEDDING_MODEL, dimensions=2
             ) == [[float(index), 0.0] for index in range(6)]
-            assert attempts == [texts[:3], texts[3:], texts[3:4], texts[4:]]
+            split = 5 if count_error else 4
+            assert attempts == [texts[:3], texts[3:], texts[3:split], texts[split:]]
             assert accepted == texts
         else:
             with pytest.raises(EmbeddingUnavailableError, match="fixture refusal"):
