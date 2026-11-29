@@ -88,6 +88,34 @@ def test_a_disabled_limit_issues_no_probe(storage, granted_lock, anomalies):
     assert anomalies == []
 
 
+@pytest.mark.parametrize("outcome", [0, None, RuntimeError("scan failed")])
+def test_retrieval_evidence_falls_back_only_when_index_is_pending(
+    storage, granted_lock, monkeypatch, outcome
+):
+    reclaim = (
+        MagicMock(side_effect=outcome)
+        if isinstance(outcome, Exception)
+        else MagicMock(return_value=outcome)
+    )
+    monkeypatch.setattr(
+        type(storage), "reclaim_orphaned_retrieval_logs", reclaim, raising=False
+    )
+    storage.count_retention_target_rows.return_value = 20
+    storage.delete_oldest_retention_target_rows.return_value = 4
+    with _limits(playbook_retrieval_logs=20):
+        result = sweep_retention_caps(_ORG, storage)
+    reclaim.assert_called_once_with(storage, limit=retention_sweep.AGE_ROWS_PER_TARGET)
+    if outcome is None:
+        assert result.deleted == 4
+        storage.delete_oldest_retention_target_rows.assert_called_once_with(
+            "playbook_retrieval_logs", 4
+        )
+    else:
+        assert result.deleted == 0
+        storage.delete_oldest_retention_target_rows.assert_not_called()
+    assert result.failed is isinstance(outcome, Exception)
+
+
 def test_a_count_below_the_limit_deletes_nothing(storage, granted_lock, anomalies):
     storage.count_retention_target_rows.return_value = 100
 

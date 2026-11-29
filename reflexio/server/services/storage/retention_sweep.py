@@ -70,6 +70,7 @@ from reflexio.server.services.storage.retention import (
     DEFAULT_RETENTION_POLICY,
     FAIL_SAFE_RETENTION_POLICY,
     RETENTION_TARGETS_BY_NAME,
+    RETRIEVAL_LOG_FALLBACK,
     RetentionPolicy,
     delete_count_for_retention,
     get_row_retention_limits,
@@ -251,6 +252,7 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
     # kept out of the slow-sweep measure, which exists to catch slow probes.
     age_seconds = 0.0
     age_failed = False
+    evidence_failed = False
     try:
         project_id = current_project_id()
 
@@ -275,7 +277,10 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
 
         policy = _resolve_policy(org_id, project_id)
         limits = _effective_limits(policy)
-        if not limits and policy.age_days is None:
+        reclaim_evidence = getattr(
+            type(storage), "reclaim_orphaned_retrieval_logs", None
+        )
+        if not limits and policy.age_days is None and not callable(reclaim_evidence):
             return RetentionSweepResult(0)
 
         mgr = OperationStateManager(
@@ -291,6 +296,23 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
                 age_deleted, age_failed = _age_pass(org_id, project_id, storage, policy)
                 deleted_total += age_deleted
                 age_seconds = time.monotonic() - age_started
+            if callable(reclaim_evidence):
+                reclaimed = 0
+                try:
+                    reclaimed = reclaim_evidence(storage, limit=AGE_ROWS_PER_TARGET)
+                except Exception:  # noqa: BLE001 - keep other retention work independent
+                    evidence_failed = True
+                    capture_anomaly(
+                        "retention.retrieval_evidence.failed",
+                        org_id=org_id,
+                        project_id=project_id or UNBOUND_PROJECT_TAG,
+                    )
+                    logger.exception("Failed to reclaim orphaned retrieval evidence")
+                # Only an explicitly unavailable rollout dependency falls
+                # back. A failed active scan must never evict live evidence.
+                if reclaimed is not None:
+                    limits.pop(RETRIEVAL_LOG_FALLBACK.name, None)
+                    deleted_total += reclaimed
             approaching_before = _load_approaching(storage, org_id, project_id)
             approaching_now: set[str] = set()
             probe_started = time.monotonic()
@@ -379,7 +401,7 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
     # table is isolated and usually permanent, but a backend-wide transient
     # (the PGRST002 that prompted the retry cadence) lands on all of them and
     # would otherwise be absorbed target by target into a clean-looking tick.
-    if age_failed:
+    if age_failed or evidence_failed:
         # Every age target raised or was blocked: the shape a backend-wide or
         # archive-wide transient takes. Report it so the scheduler takes its
         # bounded fast retry rather than waiting a full poll interval.
