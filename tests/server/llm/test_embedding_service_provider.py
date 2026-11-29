@@ -181,6 +181,7 @@ def test_one_health_request_caches_both_models(monkeypatch) -> None:
         ({"bulk": 34, "interactive": 16}, None, "passage: ", [34, 6]),
         ({"bulk": 34, "interactive": 16}, "", "query: ", [16, 16, 8]),
         ({"bulk": 8, "interactive": 16}, None, "query: ", [16, 16, 8]),
+        ({"bulk": 34, "interactive": 16}, None, ("query: ", "passage: "), [32, 8]),
         ({"bulk": 34, "interactive": 16}, "10", "passage: ", [10] * 4),
         ({"bulk": True, "interactive": "16"}, None, "passage: ", [32, 8]),
         (None, None, "passage: ", [32, 8]),
@@ -199,6 +200,10 @@ def test_embedding_request_sizes_use_the_cached_receiver_contract(
     else:
         monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", override)
     posted = []
+    texts = [
+        f"{prefix if isinstance(prefix, str) else prefix[i >= 32]}{i}"
+        for i in range(40)
+    ]
 
     def receive(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -212,12 +217,14 @@ def test_embedding_request_sizes_use_the_cached_receiver_contract(
         payload = json.loads(request.content)
         chunk = payload["input"]
         posted.append(len(chunk))
-        assert payload["priority"] == ("interactive" if prefix == "query: " else "bulk")
+        assert payload["priority"] == (
+            "interactive" if chunk[0].startswith("query: ") else "bulk"
+        )
         return httpx.Response(
             200,
             json={
                 "data": [
-                    {"index": i, "embedding": [float(text.removeprefix(prefix))]}
+                    {"index": i, "embedding": [float(text.split()[-1])]}
                     for i, text in enumerate(chunk)
                 ]
             },
@@ -226,9 +233,9 @@ def test_embedding_request_sizes_use_the_cached_receiver_contract(
     with httpx.Client(transport=httpx.MockTransport(receive)) as client:
         monkeypatch.setattr(provider, "_http_client", lambda: client)
         resolve_inference_service_capabilities()
-        assert get_service_embeddings(
-            [f"{prefix}{i}" for i in range(40)], model=CUSTOM_EMBEDDING_MODEL
-        ) == [[float(i)] for i in range(40)]
+        assert get_service_embeddings(texts, model=CUSTOM_EMBEDDING_MODEL) == [
+            [float(i)] for i in range(40)
+        ]
     assert posted == expected
 
 
