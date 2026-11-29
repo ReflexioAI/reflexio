@@ -97,13 +97,20 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
         side_effect=lambda snapshot: setattr(process.litellm, "model_cost", snapshot)
     )
     monkeypatch.setattr(catalog, "adopt_model_cost_map", adopt_model_cost_map)
-    install_document = Mock(return_value=Mock(spec=catalog.ModelCostMapReloaded))
+    transfer = Mock()
+    catalog_inputs = Mock()
+
+    class NativeRejected:
+        pass
+
     if native_catalog:
-        monkeypatch.setattr(
-            catalog, "install_model_cost_map", install_document, raising=False
-        )
+        native = Mock()
+        native.bundled.return_value = transfer
+        monkeypatch.setattr(catalog, "NativeModelCostMap", native, raising=False)
+        monkeypatch.setattr(catalog, "NativeRejected", NativeRejected, raising=False)
+        monkeypatch.setattr(catalog, "model_cost_inputs", catalog_inputs, raising=False)
     else:
-        monkeypatch.delattr(catalog, "install_model_cost_map", raising=False)
+        monkeypatch.delattr(catalog, "NativeModelCostMap", raising=False)
     snapshot_loaded = Mock()
     monkeypatch.setattr(
         catalog.GetModelCostMap,
@@ -147,11 +154,13 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
         )
     adopt_model_cost_map.assert_called_once_with(snapshot)
     if native_catalog:
-        install_document.assert_called_once()
+        native.bundled.assert_called_once_with(min_model_count=0, max_shrink_ratio=0.0)
+        transfer.install.assert_called_once()
+        catalog_inputs.restore.assert_called_once_with(transfer.snapshot.return_value)
         snapshot_loaded.assert_not_called()
     else:
         snapshot_loaded.assert_called_once_with(loaded)
-        install_document.assert_not_called()
+        transfer.install.assert_not_called()
     install_rules.assert_called_once_with(rules)
 
 
@@ -189,6 +198,7 @@ def test_embedded_catalog_preserves_provider_rows_and_rules(monkeypatch):
         == litellm.open_ai_chat_completion_models
     )
     assert restored[5] == litellm.models_by_provider
+    assert restored[4]["model_list_set"] == litellm.model_list_set
 
 
 @pytest.fixture

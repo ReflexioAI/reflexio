@@ -46,7 +46,8 @@ def capture_embedded_call(params: dict[str, Any]) -> bytes:
     memberships = {
         name: models.copy()
         for name, models in vars(litellm).items()
-        if name.endswith("_models") and isinstance(models, set)
+        if isinstance(models, set)
+        and (name.endswith("_models") or name == "model_list_set")
     }
     return bytes(
         ForkingPickler.dumps(
@@ -99,16 +100,21 @@ def run_embedded_completion(
 
     # The Python and native LiteLLM catalogs use different installation APIs.
     params, loaded, active, rules, memberships, providers = pickle.loads(payload)  # noqa: S301 — owned spawn transport
-    install_document = getattr(catalog, "install_model_cost_map", None)
-    if install_document is None:
+    native_catalog = getattr(catalog, "NativeModelCostMap", None)
+    if native_catalog is None:
         catalog.GetModelCostMap._snapshot_loaded_catalog(loaded)
     else:
         document = {**loaded, "fallback_generalizations": {"rules": rules}}
-        result = install_document(json.dumps(document).encode())
-        if not isinstance(result, catalog.ModelCostMapReloaded):
+        # The listener already admitted this document (or selected the bundled
+        # fallback). Restore it without reapplying fetch validation to the
+        # expanded rows. The installed catalog keeps its own admission policy.
+        transfer = native_catalog.bundled(min_model_count=0, max_shrink_ratio=0.0)
+        result = transfer.install(json.dumps(document).encode())
+        if isinstance(result, catalog.NativeRejected):  # pyright: ignore[reportAttributeAccessIssue]
             raise RuntimeError(
-                "Embedded completion could not install its listener catalog"
+                "Embedded completion could not restore its listener catalog"
             )
+        catalog.model_cost_inputs.restore(transfer.snapshot())  # pyright: ignore[reportAttributeAccessIssue]
     set_fallback_generalizations(rules)
     catalog.adopt_model_cost_map(active)
     # Adoption adds model memberships. Replace them with the listener's sets
