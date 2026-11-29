@@ -242,6 +242,41 @@ def test_unconfirmed_evidence_survives_a_full_tick_with_bounded_retries(
     assert continuations == [["48"]] * (budget + 1)
 
 
+def test_continuation_failure_uses_separate_background_scope(
+    fanout_scheduler, monkeypatch
+):
+    build, _ = fanout_scheduler
+    scheduler = build(["48"])
+    monkeypatch.setattr(
+        gc_scheduler, "time", SimpleNamespace(monotonic=lambda: 0.0, time=lambda: 0.0)
+    )
+    scheduler._next_full_sweep = _DAY
+    scheduler._record_evidence_result("48", "project-1", True)
+    failure = RuntimeError("temporary maintenance failure")
+    reported = []
+
+    def fail_once(_pending):
+        if not reported:
+            raise failure
+
+    monkeypatch.setattr(scheduler, "_continue_evidence_tick", fail_once)
+    monkeypatch.setattr(
+        gc_scheduler,
+        "report_background_failure",
+        lambda _logger, event, exc, *, scope: reported.append((event, exc, scope)),
+    )
+    monkeypatch.setattr(gc_scheduler, "report_background_success", reported.append)
+
+    retry = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    scope = "lineage-gc-retrieval-evidence-tick"
+    assert scheduler._run_once() == retry
+    assert scheduler._run_once() == retry
+    assert reported == [
+        ("lineage_gc_retrieval_evidence_tick_failed", failure, scope),
+        scope,
+    ]
+
+
 def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
     fanout_scheduler, monkeypatch
 ):

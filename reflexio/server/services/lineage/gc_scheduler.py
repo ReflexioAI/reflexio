@@ -1078,8 +1078,16 @@ class LineageGCScheduler(ThreadedScheduler):
         if pending and full_due is not None:
             try:
                 self._continue_evidence_tick(pending)
-            except Exception:
-                logger.exception("event=lineage_gc_retrieval_evidence_tick_failed")
+            except Exception as exc:
+                report_background_failure(
+                    logger,
+                    "lineage_gc_retrieval_evidence_tick_failed",
+                    exc,
+                    scope="lineage-gc-retrieval-evidence-tick",
+                )
+                self._record_tick_failure()
+            else:
+                report_background_success("lineage-gc-retrieval-evidence-tick")
             return self._evidence_wait(max(0.0, full_due - time.monotonic()))
         self._run_always_global_sweeps()
         poll_interval = self._schedule.interval_seconds
