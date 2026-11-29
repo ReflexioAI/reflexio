@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import subprocess
@@ -349,28 +350,12 @@ class _ListenerStartup:
     ready: threading.Event = dataclasses.field(default_factory=threading.Event)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     migration_started: float | None = None
-    last_poll: float | None = None
-    observed_silence: float = 0.0
-    first_progress: float | None = None
-    stable_progress: bool = False
-    draining: bool = False
 
     def observe(self, line: str, *, ready: bool = False) -> None:
         with self.lock:
             if ready:
                 self.ready.set()
-            if line == EMBEDDED_BACKEND_PROGRESS:
-                now = time.monotonic()
-                if self.first_progress is None:
-                    self.first_progress = now
-                self.stable_progress = (
-                    now - self.first_progress >= _SERVICE_HEALTHY_WINDOW_SECS
-                )
-                self.observed_silence = 0.0
-                self.last_poll = now
-            elif line == EMBEDDED_BACKEND_DRAINING:
-                self.draining = True
-            elif line == SQLITE_MIGRATION_STARTED and self.migration_started is None:
+            if line == SQLITE_MIGRATION_STARTED and self.migration_started is None:
                 self.migration_started = time.monotonic()
             elif (
                 line == SQLITE_MIGRATION_FINISHED and self.migration_started is not None
@@ -386,19 +371,72 @@ class _ListenerStartup:
                 and time.monotonic() >= self.deadline
             )
 
-    def liveness_expired(self, *, output_blocked: bool) -> bool:
-        with self.lock:
-            if self.draining:
-                return False
-            now = time.monotonic()
-            # Count only while sampled. After machine sleep or log
-            # backpressure, let the child deliver progress before judging it.
-            if self.last_poll is not None and not output_blocked:
-                self.observed_silence += min(
-                    now - self.last_poll, _SERVICE_MONITOR_POLL_INTERVAL_SECS
-                )
-            self.last_poll = now
-            return self.observed_silence >= _SERVICE_HEALTHY_WINDOW_SECS
+
+@dataclasses.dataclass
+class _ListenerLiveness:
+    transport: socket.socket
+    generation: bytes
+    last_poll: float | None = None
+    observed_silence: float = 0.0
+    first_progress: float | None = None
+    latest_progress: float | None = None
+    stable_progress: bool = False
+    draining: bool = False
+    kill_requested: bool = False
+
+    @classmethod
+    def open(cls) -> _ListenerLiveness:
+        transport = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            transport.bind(("127.0.0.1", 0))
+            transport.setblocking(False)
+            return cls(transport, secrets.token_bytes(16))
+        except BaseException:
+            transport.close()
+            raise
+
+    def arguments(self) -> list[str]:
+        return [
+            "--supervisor-heartbeat",
+            str(self.transport.getsockname()[1]),
+            self.generation.hex(),
+        ]
+
+    def poll(self) -> bool:
+        """Drain a bounded batch and count only silence observed by the supervisor."""
+        now = time.monotonic()
+        progressed = False
+        for _ in range(32):
+            try:
+                # An oversized datagram must also be readable on Windows.
+                packet = self.transport.recv(65535)
+            except BlockingIOError:
+                break
+            if packet == self.generation + EMBEDDED_BACKEND_DRAINING:
+                self.draining = True
+            elif packet == self.generation + EMBEDDED_BACKEND_PROGRESS:
+                progressed = True
+        if progressed:
+            if (
+                self.first_progress is None
+                or self.latest_progress is None
+                or now - self.latest_progress >= _SERVICE_HEALTHY_WINDOW_SECS
+            ):
+                self.first_progress = now
+            self.latest_progress = now
+            self.stable_progress |= (
+                now - self.first_progress >= _SERVICE_HEALTHY_WINDOW_SECS
+            )
+            self.observed_silence = 0.0
+        elif self.last_poll is not None:
+            # Time asleep or blocked is not continuous observation of the child.
+            self.observed_silence += min(
+                now - self.last_poll, _SERVICE_MONITOR_POLL_INTERVAL_SECS
+            )
+        self.last_poll = now
+        return (
+            not self.draining and self.observed_silence >= _SERVICE_HEALTHY_WINDOW_SECS
+        )
 
 
 def _stream_output(
@@ -428,8 +466,6 @@ def _stream_output(
         ready = any(marker in line for marker in ready_patterns)
         if listener_startup is not None:
             listener_startup.observe(line, ready=ready)
-            if line in (EMBEDDED_BACKEND_PROGRESS, EMBEDDED_BACKEND_DRAINING):
-                continue
         elif ready:
             ready_event.set()
         formatted = format_service_line(service_name, line)
@@ -482,6 +518,7 @@ class _ServiceSupervisor:
     required_service_stalls: int = 0
     required_service_starting: bool = False
     listener_startup: _ListenerStartup | None = None
+    listener_liveness: _ListenerLiveness | None = None
 
     def report_starting(self, starting: bool) -> None:
         if self.required_service_starting == starting:
@@ -513,14 +550,22 @@ class _ServiceSupervisor:
             merged_env = native_compute_env(merged_env)
         action = "Respawning" if respawn else "Starting"
         self.write_output(f"{action} {svc.name}...")
-        proc = subprocess.Popen(
-            svc.command,
-            cwd=svc.cwd,
-            env=merged_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+        liveness = (
+            _ListenerLiveness.open()
+            if svc.name == self.required_service and svc.watch_listener_startup
+            else None
         )
+        proc = None
         try:
+            proc = subprocess.Popen(
+                [*svc.command, *liveness.arguments()]
+                if liveness is not None
+                else svc.command,
+                cwd=svc.cwd,
+                env=merged_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
             self.processes[svc.name] = proc
             ready_event = threading.Event()
             self.ready_events[svc.name] = ready_event
@@ -533,6 +578,7 @@ class _ServiceSupervisor:
             )
             if svc.name == self.required_service:
                 self.listener_startup = startup
+                self.listener_liveness = liveness
             assert proc.stdout is not None  # noqa: S101
             thread = threading.Thread(
                 target=_stream_output,
@@ -551,8 +597,12 @@ class _ServiceSupervisor:
         except (OSError, RuntimeError):
             self.processes.pop(svc.name, None)
             self.ready_events.pop(svc.name, None)
-            with contextlib.suppress(OSError):
-                proc.terminate()
+            if liveness is not None:
+                liveness.transport.close()
+                self.listener_liveness = None
+            if proc is not None:
+                with contextlib.suppress(OSError):
+                    proc.terminate()
             raise
         self.write_output(f"  {svc.name} started (PID {proc.pid})")
         if svc.name == self.required_service:
@@ -567,15 +617,19 @@ class _ServiceSupervisor:
             return
         listener = self.listener_startup
         if not self.required_service_starting:
+            liveness = self.listener_liveness
             if (
-                listener is not None
-                and not self.stop_request_paths[name].exists()
-                and listener.liveness_expired(output_blocked=self.output_lock.locked())
+                liveness is None
+                or liveness.kill_requested
+                or self.stop_request_paths[name].exists()
             ):
-                # A replacement that stalls at its first tick outlives the
-                # rapid-crash window. Carry its fault budget across launches.
-                if listener.stable_progress:
-                    self.required_service_stalls = 0
+                return
+            stalled = liveness.poll()
+            if liveness.stable_progress:
+                self.required_service_stalls = 0
+            if stalled:
+                # Charge this child once, even if it stays in poll after kill().
+                liveness.kill_requested = True
                 self.required_service_stalls += 1
                 if self.required_service_stalls >= _SERVICE_MAX_RAPID_FAILURES:
                     self.write_output(
@@ -601,6 +655,9 @@ class _ServiceSupervisor:
             self.record_terminal_exit(name)
 
     def stop_started_services(self) -> None:
+        if self.listener_liveness is not None:
+            self.listener_liveness.transport.close()
+            self.listener_liveness = None
         for proc in self.processes.values():
             with contextlib.suppress(OSError):
                 proc.terminate()
@@ -629,6 +686,14 @@ class _ServiceSupervisor:
             remove_pidfile(path)
 
     def handle_service_exit(self, name: str, ret: int) -> None:
+        if name == self.required_service and self.listener_liveness is not None:
+            liveness = self.listener_liveness
+            if not liveness.kill_requested and self.ready_events[name].is_set():
+                liveness.poll()
+                if liveness.stable_progress:
+                    self.required_service_stalls = 0
+            liveness.transport.close()
+            self.listener_liveness = None
         self.write_output(format_service_line(name, f"exited with code {ret}"))
         del self.processes[name]
         self.threads.pop(name, None)

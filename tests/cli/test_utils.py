@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import select
 import shutil
 import signal
 import socket
@@ -548,9 +549,9 @@ def test_embedded_readiness_requires_the_listener(message, should_be_ready) -> N
     assert ready.is_set() is should_be_ready
 
 
-@pytest.mark.parametrize("all_replacements_stall", [False, True])
+@pytest.mark.parametrize("scenario", ["single", "exhausted", "healthy_exit"])
 def test_ready_embedded_child_without_event_loop_progress_is_replaced(
-    monkeypatch, tmp_path, all_replacements_stall
+    monkeypatch, tmp_path, scenario
 ):
     pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
     monkeypatch.setattr(utils, "_SERVICE_HEALTHY_WINDOW_SECS", 2.0)
@@ -569,18 +570,45 @@ def test_ready_embedded_child_without_event_loop_progress_is_replaced(
 
     monkeypatch.setattr(utils.threading, "Thread", InlineReader)
 
+    channels = []
+    open_channel = utils._ListenerLiveness.open
+
+    def record_channel():
+        channel = open_channel()
+        channels.append(channel)
+        return channel
+
+    monkeypatch.setattr(utils._ListenerLiveness, "open", record_channel)
+
     class Listener(_FakeProcess):
+        generation: bytes
+        endpoint: tuple[str, int]
+        spawned_at: float
+        receiver: socket.socket
+
         def kill(self) -> None:
+            assert not self.terminated, "the same listener was killed twice"
             self._returncode = -1
-            self._polls_to_exit = 0
+            self._polls_to_exit = self._poll_count + 9
             super().kill()
 
-    def fake_popen(_command, **_kwargs):
+        def report_progress(self):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(
+                    self.generation + utils.EMBEDDED_BACKEND_PROGRESS, self.endpoint
+                )
+            assert select.select([self.receiver], [], [], 1)[0]
+
+    def fake_popen(command, **_kwargs):
+        assert command[1] == "--supervisor-heartbeat"
         process = Listener(pid=1000 + len(attempts), polls_to_exit=None)
-        process.stdout = io.BytesIO(
-            b"Uvicorn running on\nEmbedded backend event loop progressed\n"
-        )
+        process.endpoint = ("127.0.0.1", int(command[2]))
+        process.generation = bytes.fromhex(command[3])
+        process.receiver = channels[-1].transport
+        process.spawned_at = utils.time.monotonic()
+        process.stdout = io.BytesIO(b"Uvicorn running on\n")
         attempts.append(process)
+        process.report_progress()
         return process
 
     monkeypatch.setattr(utils.subprocess, "Popen", fake_popen)
@@ -588,10 +616,18 @@ def test_ready_embedded_child_without_event_loop_progress_is_replaced(
 
     def limit_test(seconds):
         real_sleep(seconds)
-        if not all_replacements_stall and len(attempts) == 2:
+        if scenario == "healthy_exit" and len(attempts) == 5:
+            child = attempts[-1]
+            if child._polls_to_exit is None:
+                elapsed = utils.time.monotonic() - child.spawned_at
+                child.report_progress()
+                if elapsed > 3:
+                    child._returncode = 1
+                    child._polls_to_exit = 0
+        if (scenario, len(attempts)) in {("single", 2), ("healthy_exit", 7)}:
             (tmp_path / "backend_8071.stop").touch()
-        if utils.time.monotonic() > 24:
-            pytest.fail("watchdog never replaced the unresponsive listener")
+        if utils.time.monotonic() > 70:
+            pytest.fail("watchdog never completed recovery")
 
     monkeypatch.setattr(utils.time, "sleep", limit_test)
 
@@ -609,42 +645,48 @@ def test_ready_embedded_child_without_event_loop_progress_is_replaced(
             required_service="backend",
         )
 
-    if all_replacements_stall:
+    if scenario == "exhausted":
         with pytest.raises(RuntimeError, match="Required service backend stopped"):
             supervise()
         assert len(attempts) == utils._SERVICE_MAX_RAPID_FAILURES
     else:
         supervise()
-        assert len(attempts) == 2
+        assert len(attempts) == (2 if scenario == "single" else 7)
     assert attempts[0].terminated
     assert not pidfile.exists()
 
 
-def test_listener_progress_tolerates_delayed_sampling_and_drain(monkeypatch):
+def test_listener_progress_ignores_other_generations_and_tolerates_pauses(monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(utils.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(utils, "_SERVICE_HEALTHY_WINDOW_SECS", 2.0)
-    listener = utils._ListenerStartup(deadline=0.0)
-    listener.observe(utils.EMBEDDED_BACKEND_PROGRESS, ready=True)
-    assert not listener.stable_progress
+    listener = utils._ListenerLiveness.open()
+    with listener.transport, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        endpoint = listener.transport.getsockname()
 
-    clock[0] += 600.0
-    assert not listener.liveness_expired(output_blocked=False)
-    for _ in range(10):
-        clock[0] += 0.5
-        assert not listener.liveness_expired(output_blocked=True)
-    for _ in range(2):
-        clock[0] += 0.5
-        assert not listener.liveness_expired(output_blocked=False)
-    listener.observe(utils.EMBEDDED_BACKEND_PROGRESS)
-    assert listener.stable_progress
-    for _ in range(3):
-        clock[0] += 0.5
-        assert not listener.liveness_expired(output_blocked=False)
-    listener.observe(utils.EMBEDDED_BACKEND_DRAINING)
-    for _ in range(10):
-        clock[0] += 0.5
-        assert not listener.liveness_expired(output_blocked=False)
+        def report(packet):
+            sender.sendto(packet, endpoint)
+            assert select.select([listener.transport], [], [], 1)[0]
+
+        report(listener.generation + utils.EMBEDDED_BACKEND_PROGRESS)
+        assert not listener.poll()
+        clock[0] += 600
+        assert not listener.poll()
+        for _ in range(3):
+            clock[0] += 0.5
+            report(b"previous-child" + utils.EMBEDDED_BACKEND_DRAINING)
+            expired = listener.poll()
+        assert expired and not listener.stable_progress
+
+        for _ in range(5):
+            clock[0] += 0.5
+            report(listener.generation + utils.EMBEDDED_BACKEND_PROGRESS)
+            assert not listener.poll()
+        assert listener.stable_progress
+        report(listener.generation + utils.EMBEDDED_BACKEND_DRAINING)
+        for _ in range(10):
+            clock[0] += 0.5
+            assert not listener.poll()
 
 
 def test_supervisor_reaps_children_if_startup_observer_raises(monkeypatch, tmp_path):

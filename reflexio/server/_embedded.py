@@ -1,9 +1,11 @@
 """Internal process entry point for the embedded Reflexio application."""
 
 import argparse
+import contextlib
 import os
 import socket
 import time
+from collections.abc import Callable
 
 import uvicorn
 
@@ -20,6 +22,7 @@ from reflexio.startup_signals import (
 
 class _EmbeddedServer(uvicorn.Server):
     _last_progress_report = float("-inf")
+    report_progress: Callable[[bytes], None] | None = None
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         with report_sqlite_startup():
@@ -28,13 +31,18 @@ class _EmbeddedServer(uvicorn.Server):
     async def on_tick(self, counter: int) -> bool:
         should_exit = await super().on_tick(counter)
         now = time.monotonic()
-        if not should_exit and now - self._last_progress_report >= 1.0:
+        if (
+            self.report_progress is not None
+            and not should_exit
+            and now - self._last_progress_report >= 1.0
+        ):
             self._last_progress_report = now
-            print(EMBEDDED_BACKEND_PROGRESS, flush=True)
+            self.report_progress(EMBEDDED_BACKEND_PROGRESS)
         return should_exit
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        print(EMBEDDED_BACKEND_DRAINING, flush=True)
+        if self.report_progress is not None:
+            self.report_progress(EMBEDDED_BACKEND_DRAINING)
         await super().shutdown(sockets=sockets)
 
 
@@ -43,6 +51,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="reflexio.server._embedded")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument(
+        "--supervisor-heartbeat",
+        nargs=2,
+        metavar=("PORT", "TOKEN"),
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
     initialize_server_runtime()
     reject_removed_env(os.environ, canonical="services start")
@@ -56,7 +70,22 @@ def main() -> None:
         proxy_headers=False,
     )
     server = _EmbeddedServer(config)
-    server.run()
+    with contextlib.ExitStack() as stack:
+        if args.supervisor_heartbeat is not None:
+            port, token = args.supervisor_heartbeat
+            endpoint = ("127.0.0.1", int(port))
+            generation = bytes.fromhex(token)
+            transport = stack.enter_context(
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            )
+            transport.setblocking(False)
+
+            def report_progress(event: bytes) -> None:
+                with contextlib.suppress(OSError):
+                    transport.sendto(generation + event, endpoint)
+
+            server.report_progress = report_progress
+        server.run()
     if not server.started:
         raise SystemExit(1)
 
