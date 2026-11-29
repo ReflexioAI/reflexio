@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import threading
@@ -351,8 +352,13 @@ def available_file_descriptors() -> int | None:
         if bound == resource.RLIM_INFINITY:
             return None
         return max(0, bound - psutil.Process().num_fds())
-    except (OSError, ValueError, AttributeError, psutil.Error):
-        return 0
+    except OSError as error:
+        # A descriptor-exhausted process may be unable to open its own
+        # descriptor directory to count what remains.
+        return 0 if error.errno in {errno.EMFILE, errno.ENFILE} else None
+    except (ValueError, AttributeError, psutil.Error):
+        # Unavailable telemetry leaves the actual open to the kernel.
+        return None
 
 
 def _cgroup_pids_limit() -> int | None:
