@@ -29,7 +29,7 @@ import os
 import pickle
 import threading
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime
 from multiprocessing.process import BaseProcess
@@ -52,6 +52,7 @@ from reflexio.server.llm._native_cli import (
     NativeCLIOwner,
     native_cli_worker,
 )
+from reflexio.server.llm._native_cli_process import try_scratch_lease
 from reflexio.server.llm._native_model_ref import (
     authorize_native_model,
     native_request_authority,
@@ -423,7 +424,15 @@ def _litellm_completion_worker(
     native_context: NativeCLIContext | None = None,
 ) -> None:
     _reset_llm_client_state_after_fork()
-    with native_request_authority() as authority:
+    with native_request_authority() as authority, ExitStack() as leases:
+        if native_context is not None and native_context.supervised:
+            attempt = Path(native_context.directory)
+            lease = try_scratch_lease(attempt, "completion")
+            if lease is None:
+                return
+            leases.enter_context(lease)
+            if not attempt.is_dir():
+                return
         try:
             if deadline <= time.monotonic():
                 raise LLMHardTimeoutError(

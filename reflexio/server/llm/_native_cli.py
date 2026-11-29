@@ -26,12 +26,24 @@ from pathlib import Path
 from typing import Any
 
 from reflexio.server.llm._litellm_types import LLMHardTimeoutError
-from reflexio.server.llm._native_cli_process import _publish
+from reflexio.server.llm._native_cli_process import (
+    NATIVE_SCRATCH_PREFIX,
+    _publish,
+    prepare_scratch_leases,
+    private_scratch_root,
+    remove_scratch_leases,
+)
 from reflexio.server.llm._provider_concurrency import retain_current_provider_slot
 
 logger = logging.getLogger(__name__)
 NATIVE_CLI_REQUEST = "native_cli"
 _NATIVE_OWNER_SCRIPT = Path(__file__).with_name("_native_cli_process.py")
+_embedded_scratch_root: Path | None = None
+
+
+def use_embedded_scratch(root: Path) -> None:
+    global _embedded_scratch_root
+    _embedded_scratch_root = root
 
 
 def native_owner_identity() -> dict[str, str]:
@@ -43,6 +55,7 @@ def native_owner_identity() -> dict[str, str]:
 class NativeCLIContext:
     directory: str
     response_socket: socket.socket
+    supervised: bool = False
 
 
 @dataclass
@@ -218,9 +231,29 @@ class NativeCLIOwner:
 
     def __init__(self, deadline: float):
         self.deadline = deadline
-        self._scratch = tempfile.TemporaryDirectory(prefix="reflexio-native-cli-")
-        self._sender, receiver = socket.socketpair()
-        self.context = NativeCLIContext(self._scratch.name, receiver)
+        root = _embedded_scratch_root
+        supervised = root is not None
+        if root is not None:
+            # Periodic temp cleaners may reclaim an idle, empty generation.
+            # Only the live listener can create it, before admitting a call.
+            root.mkdir(mode=0o700, exist_ok=True)
+            private_scratch_root(root)
+        self._scratch = tempfile.TemporaryDirectory(
+            prefix=NATIVE_SCRATCH_PREFIX,
+            dir=root,
+            delete=not supervised,
+        )
+        attempt = Path(self._scratch.name)
+        try:
+            if supervised:
+                prepare_scratch_leases(attempt)
+            self._sender, receiver = socket.socketpair()
+        except BaseException:
+            self._scratch.cleanup()
+            if supervised:
+                remove_scratch_leases(attempt)
+            raise
+        self.context = NativeCLIContext(self._scratch.name, receiver, supervised)
         self._lock = threading.Lock()
         self._closed = False
         self._worker_exited = False
@@ -238,6 +271,7 @@ class NativeCLIOwner:
             run_embedded_completion,
             self.context.directory,
             self.context.response_socket,
+            self.context.supervised,
         )
 
     def send_embedded_input(self, payload: bytes) -> None:
@@ -307,6 +341,8 @@ class NativeCLIOwner:
             self.context.response_socket.close()
             try:
                 self._scratch.cleanup()
+                if self.context.supervised:
+                    remove_scratch_leases(Path(self.context.directory))
             except OSError:
                 logger.exception("Native CLI scratch cleanup failed; owner retained")
             else:
@@ -390,16 +426,19 @@ class NativeCLIOwner:
             # The helper needs only stdlib: use the underlying interpreter, not
             # a venv redirector, and never re-execute an embedding app's main.
             python = vars(sys).get("_base_executable") or sys.executable
+            command = [
+                python,
+                "-I",
+                "-S",
+                str(_NATIVE_OWNER_SCRIPT),
+                self.context.directory,
+                str(counter),
+                repr(self.deadline),
+            ]
+            if self.context.supervised:
+                command.append("supervised")
             broker = subprocess.Popen(  # noqa: S603 — owned stdlib-only helper
-                [
-                    python,
-                    "-I",
-                    "-S",
-                    str(_NATIVE_OWNER_SCRIPT),
-                    self.context.directory,
-                    str(counter),
-                    repr(self.deadline),
-                ],
+                command,
                 stdin=subprocess.DEVNULL,
                 close_fds=True,
             )

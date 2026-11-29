@@ -109,6 +109,7 @@ def run_embedded_completion(
     result_queue: Any,
     deadline: float,
     response_socket: socket.socket,
+    supervised: bool,
 ) -> None:
     watch_embedded_listener()
     try:
@@ -176,5 +177,8 @@ def run_embedded_completion(
     if not params.get("reflexio_private_provider_io"):
         enable_configured_braintrust()
     _litellm_completion_worker(
-        params, result_queue, deadline, NativeCLIContext(directory, response_socket)
+        params,
+        result_queue,
+        deadline,
+        NativeCLIContext(directory, response_socket, supervised),
     )

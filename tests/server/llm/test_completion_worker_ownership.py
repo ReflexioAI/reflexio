@@ -140,6 +140,7 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
             assert result is result_queue and deadline == expected_deadline
             assert native_context.directory == str(tmp_path)
             assert native_context.response_socket is worker
+            assert native_context.supervised
             assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "false"
             assert process.litellm.callbacks == ([] if private else ["braintrust"])
             assert "openai/gpt-4o" not in process.litellm.model_cost
@@ -152,7 +153,7 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
         )
         caller.sendall(len(payload).to_bytes(8, "big") + payload)
         embedded.run_embedded_completion(
-            str(tmp_path), result_queue, expected_deadline, worker
+            str(tmp_path), result_queue, expected_deadline, worker, True
         )
     adopt_model_cost_map.assert_called_once_with(snapshot)
     if native_catalog:
@@ -184,7 +185,7 @@ def test_embedded_input_expiry_reports_hard_timeout(monkeypatch, tmp_path):
         sender, receiver = socket.socketpair()
         with sender, receiver:
             embedded.run_embedded_completion(
-                str(tmp_path), results, time.monotonic() - 1, receiver
+                str(tmp_path), results, time.monotonic() - 1, receiver, False
             )
 
     native.send_embedded_input.side_effect = expire_input
@@ -335,6 +336,7 @@ def test_spawn_handshake_carries_only_completion_ownership_handles():
             context.Queue.return_value,
             native.deadline,
             native.context.response_socket,
+            native.context.supervised,
         )
     finally:
         native.close()

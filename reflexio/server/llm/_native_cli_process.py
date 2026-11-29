@@ -9,15 +9,137 @@ from __future__ import annotations
 import logging
 import os
 import pickle
+import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 logger = logging.getLogger(__name__)
+
+
+NATIVE_SCRATCH_PREFIX = "reflexio-native-cli-"
+_NATIVE_LAUNCH_PENDING = "native-launch-{}.pending"
+
+
+def private_scratch_root(root: Path) -> os.stat_result:
+    metadata = root.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or root.is_junction()
+        or (
+            os.name != "nt"
+            and (metadata.st_uid != os.getuid() or metadata.st_mode & 0o077)
+        )
+    ):
+        raise PermissionError("Embedded native scratch is not private")
+    return metadata
+
+
+def _scratch_lease_path(attempt: Path, role: str) -> Path:
+    return attempt.with_name(f"{attempt.name}.{role}.lease")
+
+
+def prepare_scratch_leases(attempt: Path) -> None:
+    for role in ("completion", "broker"):
+        _scratch_lease_path(attempt, role).touch(mode=0o600, exist_ok=False)
+
+
+def try_scratch_lease(attempt: Path, role: str) -> BinaryIO | None:
+    """A lease lives beside its attempt so the data directory can be retired."""
+    try:
+        handle = _scratch_lease_path(attempt, role).open("r+b")
+    except OSError:
+        return None
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def remove_scratch_leases(attempt: Path) -> None:
+    for role in ("completion", "broker"):
+        _scratch_lease_path(attempt, role).unlink(missing_ok=True)
+
+
+def retire_embedded_scratch(root: Path) -> bool:
+    """Return whether an exited listener's root needs no more cleanup passes."""
+    retry = False
+    retained = False
+    try:
+        identity = private_scratch_root(root)
+        for attempt in root.iterdir():
+            if not os.path.samestat(identity, private_scratch_root(root)):
+                return False
+            if (
+                not attempt.name.startswith(NATIVE_SCRATCH_PREFIX)
+                or not attempt.is_dir()
+            ):
+                continue
+            try:
+                with ExitStack() as leases:
+                    for role in ("completion", "broker"):
+                        # A listener can die while preparing an attempt. Neither
+                        # role may create a guard once that listener is gone.
+                        if not _scratch_lease_path(attempt, role).exists():
+                            continue
+                        lease = try_scratch_lease(attempt, role)
+                        if lease is None:
+                            retry = True
+                            break
+                        leases.enter_context(lease)
+                    else:
+                        if any(attempt.glob(_NATIVE_LAUNCH_PENDING.format("*"))):
+                            # With both available leases held and the listener
+                            # gone, no remaining owner can confirm this launch.
+                            retained = True
+                            continue
+                        if not os.path.samestat(identity, private_scratch_root(root)):
+                            return False
+                        shutil.rmtree(attempt)
+                        # Close the guards before removing their files on Windows.
+                        leases.close()
+                        remove_scratch_leases(attempt)
+            except OSError:
+                retry = True
+        # The listener may have retired the attempt before deleting its guards.
+        for role in ("completion", "broker"):
+            suffix = f".{role}.lease"
+            for guard in root.glob(f"{NATIVE_SCRATCH_PREFIX}*{suffix}"):
+                attempt = guard.with_name(guard.name.removesuffix(suffix))
+                try:
+                    if not os.path.samestat(identity, private_scratch_root(root)):
+                        return False
+                    if not attempt.exists():
+                        guard.unlink(missing_ok=True)
+                except OSError:
+                    retry = True
+        if retry or retained:
+            return not retry
+        if os.path.samestat(identity, private_scratch_root(root)):
+            root.rmdir()
+        else:
+            return False
+    except FileNotFoundError:
+        return not root.exists()
+    except OSError:
+        return False
+    return True
 
 
 def _publish(path: Path, value: Any) -> None:
@@ -98,9 +220,29 @@ def _run(
                 stream.close()
 
 
-def native_cli_main(directory_name: str, counter: int, deadline: float) -> None:
+def native_cli_main(
+    directory_name: str, counter: int, deadline: float, supervised: bool = False
+) -> None:
     """Publish a terminal receipt only after native exit and stream retirement."""
     directory = Path(directory_name)
+    if supervised:
+        lease = try_scratch_lease(directory, "broker")
+        if lease is None:
+            return
+        with lease:
+            # Cleanup may have won admission while this helper was starting.
+            if directory.is_dir():
+                _execute_cli_request(directory, counter, deadline, supervised=True)
+        return
+    _execute_cli_request(directory, counter, deadline, supervised=False)
+
+
+def _execute_cli_request(
+    directory: Path, counter: int, deadline: float, *, supervised: bool
+) -> None:
+    uncertain = directory / _NATIVE_LAUNCH_PENDING.format(counter)
+    if supervised:
+        uncertain.touch(exist_ok=False)
     execution = _NativeExecution()
     try:
         with (directory / f"request-{counter}.pickle").open("rb") as stream:
@@ -122,7 +264,11 @@ def native_cli_main(directory_name: str, counter: int, deadline: float) -> None:
         threading.Event().wait()
         return
     _publish(directory / f"retired-{counter}.pickle", (counter, status, result))
+    if supervised:
+        uncertain.unlink()
 
 
 if __name__ == "__main__":
-    native_cli_main(sys.argv[1], int(sys.argv[2]), float(sys.argv[3]))
+    native_cli_main(
+        sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), len(sys.argv) == 5
+    )

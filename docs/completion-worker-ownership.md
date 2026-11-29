@@ -40,6 +40,19 @@ queue feeder finishes writing a result. If the listener dies, the worker exits
 without waiting on a reader that no longer exists. Other callers use their
 ordinary process context and retirement path.
 
+The launcher assigns each listener generation a private temporary scratch
+root. A live listener re-establishes its empty root if a system cleaner
+removed it. A
+completion and its native broker each hold their own guard while using the
+attempt directory. After the exact listener exits, the launcher removes an
+attempt when both guards are available and the broker has confirmed native
+process and stream retirement. A retained pending marker keeps the files
+when native exit is unconfirmed. A delayed broker cannot recreate a
+retired lease. One background cleanup pass at a time keeps scratch I/O
+off the listener watchdog. Supervised attempt files have no automatic
+Python exit cleanup. An attempt still held when the launcher shuts down
+can remain on disk.
+
 The clean child imports the bundled model catalog without doing a remote
 metadata fetch. The listener passes its complete catalog snapshot in the existing
 completion payload, including routing rules and the loaded limits that
@@ -47,8 +60,10 @@ LiteLLM preserves separately from runtime model registrations. The child
 restores the listener’s accepted catalog through the installed implementation
 without revalidating its normalized rows as a new fetch. Provider memberships
 include removals from the bundled catalog. A refresh observed during capture
-causes a retry within the same completion deadline. The process-start
-handshake carries ownership handles. The listener sends bulk input over
+causes a retry within the same completion deadline. LiteLLM still publishes
+its loaded catalog and routing state in separate steps. A worker can observe
+an intermediate state if that publication pauses, as the previous inherited
+worker could. The process-start handshake carries ownership handles. The listener sends bulk input over
 the existing private socket after it can retire the child, under the same
 attempt deadline. The child reuses the configured tracing
 policy and qualified capability fallback before dispatch. Private calls

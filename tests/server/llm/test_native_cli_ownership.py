@@ -21,6 +21,176 @@ from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 from reflexio.server.llm.providers import native_cli_provider
 
 
+def test_watchdog_scratch_cleanup_requires_retired_native_output(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    attempt = root / (scratch.NATIVE_SCRATCH_PREFIX + "attempt")
+    root.mkdir(mode=0o700)
+    attempt.mkdir()
+    scratch.prepare_scratch_leases(attempt)
+    output = attempt / "output"
+    output.write_text("synthetic", encoding="utf-8")
+
+    broker = scratch.try_scratch_lease(attempt, "broker")
+    assert broker is not None
+    with broker:
+        assert not scratch.retire_embedded_scratch(root)
+        assert output.is_file()
+
+    marker = attempt / scratch._NATIVE_LAUNCH_PENDING.format(1)
+    marker.touch()
+    assert scratch.retire_embedded_scratch(root)
+    assert output.is_file()
+
+    marker.unlink()
+    assert scratch.retire_embedded_scratch(root)
+    assert not root.exists()
+    assert scratch.try_scratch_lease(attempt, "broker") is None
+
+
+def test_recovery_reaps_guards_left_after_listener_removed_attempt(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}interrupted"
+    attempt.mkdir()
+    scratch.prepare_scratch_leases(attempt)
+    attempt.rmdir()
+    unrelated = root / "other.broker.lease"
+    unrelated.touch()
+
+    assert not scratch.retire_embedded_scratch(root)
+    assert list(root.iterdir()) == [unrelated]
+
+    unrelated.unlink()
+    assert scratch.retire_embedded_scratch(root)
+    assert not root.exists()
+
+
+def test_supervised_scratch_survives_python_exit(tmp_path):
+    proc = subprocess.run(  # noqa: S603 — launches the owned Python test.
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; from pathlib import Path;"
+            "from reflexio.server.llm._native_cli import NativeCLIOwner, use_embedded_scratch;"
+            "use_embedded_scratch(Path(sys.argv[1]));"
+            "owner = NativeCLIOwner(time.monotonic() + 1);"
+            "(Path(owner.context.directory) / 'still-owned').touch()",
+            str(tmp_path),
+        ],
+        timeout=20,
+        capture_output=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+    assert len(list(tmp_path.glob("*/still-owned"))) == 1
+
+
+def test_scratch_continues_reaping_after_one_attempt_fails(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    first = tmp_path / f"{scratch.NATIVE_SCRATCH_PREFIX}first"
+    second = tmp_path / f"{scratch.NATIVE_SCRATCH_PREFIX}second"
+    for attempt in (first, second):
+        attempt.mkdir()
+        scratch.prepare_scratch_leases(attempt)
+
+    rmtree = scratch.shutil.rmtree
+    tried = []
+
+    def remove(directory):
+        tried.append(directory)
+        if len(tried) == 1:
+            raise PermissionError("simulated filesystem refusal")
+        rmtree(directory)
+
+    monkeypatch.setattr(scratch.shutil, "rmtree", remove)
+    assert not scratch.retire_embedded_scratch(tmp_path)
+    assert set(tried) == {first, second}
+    assert tried[0].exists()
+    assert not tried[1].exists()
+
+
+def test_failed_receipt_stays_fenced_without_blocking_next_call(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    published = []
+    first = tmp_path / scratch._NATIVE_LAUNCH_PENDING.format(1)
+    second = tmp_path / scratch._NATIVE_LAUNCH_PENDING.format(2)
+
+    def publish(receipt, result):
+        if receipt.name == "retired-1.pickle":
+            assert first.exists()
+            raise OSError("synthetic receipt publication failure")
+        assert second.exists()
+        published.append(receipt.name)
+
+    monkeypatch.setattr(scratch, "_publish", publish)
+    # A missing request fails before launching a CLI and can retire safely.
+    with pytest.raises(OSError, match="synthetic receipt"):
+        scratch._execute_cli_request(tmp_path, 1, time.monotonic() + 1, supervised=True)
+    assert first.exists()
+    scratch._execute_cli_request(tmp_path, 2, time.monotonic() + 1, supervised=True)
+    assert published == ["retired-2.pickle"]
+    assert first.exists()
+    assert not second.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation needs Windows privilege")
+@pytest.mark.parametrize("replacement_during_scan", [False, True])
+def test_reaper_refuses_redirected_generation(
+    tmp_path, monkeypatch, replacement_during_scan
+):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    unrelated = tmp_path / "foreign"
+    unrelated.mkdir(mode=0o700)
+    attempt = unrelated / f"{scratch.NATIVE_SCRATCH_PREFIX}protected"
+    attempt.mkdir()
+    (attempt / "data").touch()
+    scratch.prepare_scratch_leases(attempt)
+    root = tmp_path / "generation"
+    if replacement_during_scan:
+        root.mkdir(mode=0o700)
+        iterdir = Path.iterdir
+
+        def redirect_during_scan(path):
+            if path == root:
+                root.rmdir()
+                root.symlink_to(unrelated, target_is_directory=True)
+            return iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", redirect_during_scan)
+    else:
+        root.symlink_to(unrelated, target_is_directory=True)
+
+    assert not scratch.retire_embedded_scratch(root)
+    assert (attempt / "data").is_file()
+
+
+def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli
+
+    root = tmp_path / "reclaimed-generation"
+    monkeypatch.setattr(_native_cli, "_embedded_scratch_root", root)
+    owner = _native_cli.NativeCLIOwner(time.monotonic() + 1)
+    try:
+        assert root.is_dir()
+        assert Path(owner.context.directory).parent == root
+    finally:
+        owner.close()
+        owner.worker_exited()
+
+    if os.name != "nt":
+        root.chmod(0o755)
+        with pytest.raises(PermissionError, match="not private"):
+            _native_cli.NativeCLIOwner(time.monotonic() + 1)
+        root.chmod(0o700)
+
+
 def _synthetic_completion(params):
     os.environ["SDK_WORKER_PID"] = str(os.getpid())
     return native_cli_provider._run_claude_stream(
