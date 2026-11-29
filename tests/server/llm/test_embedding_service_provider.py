@@ -78,7 +78,7 @@ def test_cpu_bulk_budget_never_extends_searches(
         dimensions=None,
         timeout=2,
         mode="internal_service",
-    ) == [[1.0, 0.0]]
+    ) == ([[1.0, 0.0]], None)
     payload = client.post.call_args.kwargs["json"]
     assert payload["priority"] == priority
     assert payload["timeout_ms"] == budget
@@ -427,7 +427,7 @@ def test_embedding_retry_backoff_uses_shared_search_budget(monkeypatch, scope_ki
             assert len(calls) == 1
             assert sleeps == [pytest.approx(0.02)]
         else:
-            assert request() == [[0.1]]
+            assert request() == ([[0.1]], None)
             assert len(calls) == 2
             assert sleeps == [provider._EMBEDDING_RETRY_BACKOFF_SECONDS]
     finally:
@@ -726,3 +726,57 @@ def test_serializing_a_split_child_consumes_its_deadline(
                 (["first"], 1500, 1.5),
                 (["second"], 1000, 1.0),
             ]
+
+
+def test_count_refusal_limits_later_batches_without_changing_their_priority(
+    monkeypatch,
+):
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", "4")
+    texts = ["0", "1", "2", "3", "query: 4", "query: 5", "query: 6", "query: 7"]
+    attempts = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        batch = body["input"]
+        attempts.append((len(batch), body["priority"]))
+        if len(batch) > 2:
+            return httpx.Response(
+                422,
+                json={
+                    "detail": [
+                        {
+                            "type": "too_long",
+                            "loc": ["body", "input"],
+                            "ctx": {
+                                "field_type": "List",
+                                "max_length": 2,
+                                "actual_length": len(batch),
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(text.removeprefix("query: "))]}
+                    for index, text in enumerate(batch)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        assert get_service_embeddings(texts, model=CUSTOM_EMBEDDING_MODEL) == [
+            [float(i)] for i in range(8)
+        ]
+    assert attempts == [
+        (4, "bulk"),
+        (2, "bulk"),
+        (2, "bulk"),
+        (2, "interactive"),
+        (2, "interactive"),
+    ]

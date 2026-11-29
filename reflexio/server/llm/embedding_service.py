@@ -368,6 +368,28 @@ def _install_activation_route(
         )
 
 
+def _preferred_embedding_batches(
+    *,
+    query_only: bool,
+    configured: Mapping[str, int] | None,
+    native_model: str | None,
+    encoders: Mapping[str, EmbeddingEncoder],
+) -> dict[str, int]:
+    if query_only:
+        return {"interactive": 1}
+    if configured is not None:
+        return parse_preferred_embedding_batch_sizes(dict(configured))
+    if native_model is None or native_model not in _SUPPORTED_MODELS:
+        return {}
+    encoder = encoders.get(native_model) or _model_encoder(native_model)
+    if not isinstance(encoder, _BatchedEncoder):
+        return {}
+    # A whole request that fits one colocated model turn releases its queue
+    # occupancy at the next scheduling boundary, without another client cap.
+    size = encoder.batch_size
+    return {"bulk": size, "interactive": size}
+
+
 def create_embedding_app(
     default_model: str | None = None,
     *,
@@ -395,19 +417,18 @@ def create_embedding_app(
     selected_workload = _workload(query_only, workload)
     query_only = selected_workload != "shared"
     rerank_allowed = selected_workload != "query"
-    preferred_batch_sizes = (
-        {"interactive": 1}
-        if query_only
-        else parse_preferred_embedding_batch_sizes(
-            dict(preferred_embedding_batch_sizes or {})
-        )
+    effective_encoders = dict(model_encoders or {})
+    preferred_batch_sizes = _preferred_embedding_batches(
+        query_only=query_only,
+        configured=preferred_embedding_batch_sizes,
+        native_model=default_model if inference_submit is None else None,
+        encoders=effective_encoders,
     )
     preferred_headers = {
         priority: {PREFERRED_EMBEDDING_BATCH_SIZE_HEADER: str(size)}
         for priority, size in preferred_batch_sizes.items()
     }
     preferred_headers["search"] = preferred_headers.get("interactive", {})
-    effective_encoders = dict(model_encoders or {})
     effective_fixed_dimensions = dict(fixed_dimensions or {})
     effective_allowed_models = (
         set(allowed_models) if allowed_models is not None else set(_SUPPORTED_MODELS)
