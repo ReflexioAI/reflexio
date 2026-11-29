@@ -100,8 +100,10 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     monkeypatch.setattr(
         run_services,
         "run_services",
-        lambda services, ports, *, required_service, on_starting: captured.append(
-            (services, ports, required_service, on_starting)
+        lambda services, ports, *, required_service, on_starting, startup_message: (
+            captured.append(
+                (services, ports, required_service, on_starting, startup_message)
+            )
         ),
     )
 
@@ -112,7 +114,9 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     )
 
     assert startup == [True, False]
-    ((services, ports, required_service, callback),) = captured
+    ((services, ports, required_service, callback, startup_message),) = captured
+    assert "NEW REFLEXIO SERVER START" in startup_message
+    assert startup_message.endswith("Starting services: embedding, backend")
     assert required_service == "backend"
     assert callback is observer
     embedding, backend = services

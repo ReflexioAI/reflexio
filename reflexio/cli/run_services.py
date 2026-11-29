@@ -383,7 +383,9 @@ def _execute(
     # lifetime instead of blurring into output from a previous run.
     bar = "=" * 64
     ts = time.strftime("%Y-%m-%d %H:%M:%S %Z")
-    print(f"\n{bar}\n=== NEW REFLEXIO SERVER START — {ts} ===\n{bar}\n")
+    startup_message = f"\n{bar}\n=== NEW REFLEXIO SERVER START — {ts} ===\n{bar}\n"
+    if not embedded_backend:
+        print(startup_message)
 
     ports = resolve_ports(args, defaults=DEFAULT_OSS_PORTS)
     os.environ["API_BACKEND_URL"] = os.environ.get(
@@ -510,13 +512,15 @@ def _execute(
         return
 
     started_ports = {s.name: ports[s.name] for s in services}
-    print(f"Starting services: {', '.join(s.name for s in services)}")
+    service_message = f"Starting services: {', '.join(s.name for s in services)}"
     if embedded_backend:
         run_services(
             services,
             started_ports,
             required_service="backend",
             on_starting=on_starting,
+            startup_message=f"{startup_message}\n{service_message}",
         )
     else:
+        print(service_message)
         run_services(services, started_ports)

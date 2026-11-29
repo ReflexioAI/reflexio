@@ -8,7 +8,6 @@ import errno
 import hashlib
 import json
 import os
-import queue
 import re
 import secrets
 import signal
@@ -18,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Literal, Protocol
@@ -414,10 +414,13 @@ class _ListenerLiveness:
             except BlockingIOError:
                 break
             if packet == self.generation + EMBEDDED_BACKEND_DRAINING:
-                self.draining = True
+                if not self.draining:
+                    self.draining = True
+                    self.observed_silence = 0.0
+                    self.last_poll = now
             elif packet == self.generation + EMBEDDED_BACKEND_PROGRESS:
                 progressed = True
-        if progressed:
+        if progressed and not self.draining:
             if (
                 self.first_progress is None
                 or self.latest_progress is None
@@ -435,18 +438,22 @@ class _ListenerLiveness:
                 now - self.last_poll, _SERVICE_MONITOR_POLL_INTERVAL_SECS
             )
         self.last_poll = now
-        return (
-            not self.draining and self.observed_silence >= _SERVICE_HEALTHY_WINDOW_SECS
-        )
+        return self.observed_silence >= _SERVICE_HEALTHY_WINDOW_SECS
 
 
 class _EmbeddedServiceOutput:
     """Keep the embedded supervisor and pipe readers independent of the log sink."""
 
+    _MAX_PENDING_BYTES = 2 * 1024 * 1024
+    _MAX_PENDING_RECORDS = 256
+
     def __init__(self) -> None:
-        self.messages: queue.Queue[str] = queue.Queue(maxsize=256)
-        self.finished = threading.Event()
+        self.messages: deque[bytes] = deque()
+        self.pending_bytes = 0
+        self.changed = threading.Condition()
+        self.finished = False
         self.stream = sys.stdout
+        self.encoding = getattr(self.stream, "encoding", None) or "utf-8"
         # The daemon must not hold Python's buffered stdout lock at exit.
         # Actual pipes use an independent raw descriptor. Test/redirected
         # in-memory streams can still consume the same line interface.
@@ -463,24 +470,39 @@ class _EmbeddedServiceOutput:
             raise
 
     def submit(self, message: str) -> None:
-        with contextlib.suppress(queue.Full):
-            self.messages.put_nowait(message[:8192])
+        record = (message + "\n").encode(self.encoding, errors="backslashreplace")
+        if len(record) > self._MAX_PENDING_BYTES:
+            record = (
+                f"[embedded] Omitted an oversized log record ({len(record)} bytes).\n"
+            ).encode(self.encoding)
+        with self.changed:
+            if (
+                self.finished
+                or len(self.messages) >= self._MAX_PENDING_RECORDS
+                or self.pending_bytes + len(record) > self._MAX_PENDING_BYTES
+            ):
+                return
+            self.messages.append(record)
+            self.pending_bytes += len(record)
+            self.changed.notify()
+
+    def _take(self) -> bytes | None:
+        with self.changed:
+            self.changed.wait_for(lambda: self.finished or bool(self.messages))
+            if not self.messages:
+                return None
+            record = self.messages.popleft()
+            self.pending_bytes -= len(record)
+            return record
 
     def _forward(self) -> None:
         try:
-            while not self.finished.is_set() or not self.messages.empty():
-                try:
-                    message = self.messages.get(timeout=0.1) + "\n"
-                except queue.Empty:
-                    continue
+            while (record := self._take()) is not None:
                 if self.fd is None:
-                    self.stream.write(message)
+                    self.stream.write(record.decode(self.encoding))
                     self.stream.flush()
                 else:
-                    encoding = self.stream.encoding or "utf-8"
-                    remaining = memoryview(
-                        message.encode(encoding, errors="backslashreplace")
-                    )
+                    remaining = memoryview(record)
                     while remaining:
                         remaining = remaining[os.write(self.fd, remaining) :]
         except OSError:
@@ -491,7 +513,9 @@ class _EmbeddedServiceOutput:
                 os.close(self.fd)
 
     def close(self) -> None:
-        self.finished.set()
+        with self.changed:
+            self.finished = True
+            self.changed.notify()
         self.thread.join(timeout=0.2)
 
 
@@ -585,10 +609,12 @@ class _ServiceSupervisor:
         if name == self.required_service:
             self.required_service_exit = "stopped" if stopped else "failed"
 
-    def prepare_output(self) -> None:
+    def prepare_output(self, startup_message: str | None) -> None:
         service = self.service_configs.get(self.required_service or "")
         if service is not None and service.watch_listener_startup:
             self.embedded_output = _EmbeddedServiceOutput()
+        if startup_message is not None:
+            self.write_output(startup_message)
 
     def finish(self) -> None:
         try:
@@ -845,6 +871,7 @@ def run_services(
     on_all_ready: Callable[[dict[str, int]], None] | None = None,
     required_service: str | None = None,
     on_starting: Callable[[bool], None] | None = None,
+    startup_message: str | None = None,
 ) -> None:
     """Launch services, pipe output with prefixes, and manage lifecycle.
 
@@ -864,6 +891,7 @@ def run_services(
         on_starting: Observe whether the required service is starting or
             retrying. The observer must handle its own errors and return
             without blocking.
+        startup_message: First message to send through service logging.
     """
     pidfile = get_pidfile_path(ports)
     supervisor = _ServiceSupervisor(
@@ -889,7 +917,7 @@ def run_services(
             return
         ensure_requested_ports_available(ports)
         owns_records = True
-        supervisor.prepare_output()
+        supervisor.prepare_output(startup_message)
         for path in set(supervisor.stop_request_paths.values()).difference(
             (required_stop,)
         ):

@@ -676,15 +676,33 @@ def test_embedded_output_does_not_wait_for_a_blocked_sink(monkeypatch):
     try:
         output.submit("first")
         assert entered.wait(timeout=1)
-        for _ in range(output.messages.maxsize + 1):
-            output.submit("queued")
-        assert output.messages.full()
+        record = "x" * (16 * 1024 - 1)
+        for _ in range(output._MAX_PENDING_RECORDS + 1):
+            output.submit(record)
+        assert output.pending_bytes == output._MAX_PENDING_BYTES
+        assert len(output.messages) < output._MAX_PENDING_RECORDS
         output.close()
         assert output.thread.is_alive()
     finally:
         release.set()
         output.close()
     assert not output.thread.is_alive()
+
+
+def test_embedded_output_keeps_complete_long_records(monkeypatch):
+    sink = io.StringIO()
+    monkeypatch.setattr(utils.sys, "stdout", sink)
+    output = utils._EmbeddedServiceOutput()
+    ordinary = "x" * 12_000 + "diagnostic tail"
+    try:
+        output.submit("startup banner")
+        output.submit(ordinary)
+        output.submit("x" * (output._MAX_PENDING_BYTES + 1))
+    finally:
+        output.close()
+    logs = sink.getvalue().splitlines()
+    assert logs[:2] == ["startup banner", ordinary]
+    assert logs[2].startswith("[embedded] Omitted an oversized log record")
 
 
 def test_listener_progress_ignores_other_generations_and_tolerates_pauses(monkeypatch):
@@ -715,9 +733,14 @@ def test_listener_progress_ignores_other_generations_and_tolerates_pauses(monkey
             assert not listener.poll()
         assert listener.stable_progress
         report(listener.generation + utils.EMBEDDED_BACKEND_DRAINING)
-        for _ in range(10):
+        assert not listener.poll()
+        for _ in range(3):
             clock[0] += 0.5
+            report(listener.generation + utils.EMBEDDED_BACKEND_DRAINING)
             assert not listener.poll()
+        clock[0] += 0.5
+        report(listener.generation + utils.EMBEDDED_BACKEND_PROGRESS)
+        assert listener.poll()
 
 
 def test_supervisor_reaps_children_if_startup_observer_raises(monkeypatch, tmp_path):
