@@ -459,10 +459,10 @@ def test_listener_setup_failure_retires_scratch_through_shutdown(tmp_path, monke
     bad_output_thread.start.side_effect = RuntimeError(
         "synthetic output thread failure"
     )
-    monkeypatch.setattr(utils.subprocess, "Popen", Mock(return_value=listener))
     monkeypatch.setattr(utils.tempfile, "tempdir", str(tmp_path))
 
     with monkeypatch.context() as scoped:
+        scoped.setattr(utils.subprocess, "Popen", Mock(return_value=listener))
         scoped.setattr(utils.threading, "Thread", Mock(return_value=bad_output_thread))
         with pytest.raises(RuntimeError, match="synthetic output thread"):
             supervisor.start_service(service)

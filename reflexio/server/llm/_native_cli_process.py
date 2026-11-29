@@ -29,6 +29,9 @@ NATIVE_SCRATCH_PREFIX = "reflexio-native-cli-"
 _BROKER_RETIRED = b"R"
 _BROKER_UNCONFIRMED = b"U"
 PRELAUNCH_REJECTED = 75
+_REAP_EMPTY = 0
+_REAP_RETRY = 1
+_REAP_RETAINED = 2
 
 
 def private_scratch_root(root: Path) -> os.stat_result:
@@ -145,14 +148,44 @@ def remove_embedded_scratch(attempt: Path) -> None:
 
 
 def retire_embedded_scratch(root: Path) -> bool:
-    """Return whether an exited listener's root needs no more cleanup passes."""
+    """Reap in a fresh process whose current directory anchors the generation."""
+    try:
+        identity = private_scratch_root(root)
+        python = vars(sys).get("_base_executable") or sys.executable
+        script = Path(__file__).resolve(strict=True)
+        completed = subprocess.run(  # noqa: S603 — isolated stdlib reaper
+            [
+                python,
+                "-I",
+                "-S",
+                str(script),
+                "--retire-scratch",
+                str(identity.st_dev),
+                str(identity.st_ino),
+            ],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
+            check=False,
+        )
+        if not os.path.samestat(identity, root.lstat()):
+            # The helper used the old directory. Never schedule the replacement.
+            return True
+        if completed.returncode == _REAP_EMPTY:
+            root.rmdir()
+        return completed.returncode in (_REAP_EMPTY, _REAP_RETAINED)
+    except FileNotFoundError:
+        return not root.exists()
+    except OSError:
+        return False
+
+
+def _retire_scratch_entries(root: Path) -> int:
+    """Reap entries relative to the reaper's verified working directory."""
     retry = False
     retained = False
     try:
-        identity = private_scratch_root(root)
         for attempt in root.iterdir():
-            if not os.path.samestat(identity, private_scratch_root(root)):
-                return False
             if (
                 not attempt.name.startswith(NATIVE_SCRATCH_PREFIX)
                 or not attempt.is_dir()
@@ -179,8 +212,6 @@ def retire_embedded_scratch(root: Path) -> bool:
                             retained = True
                             break
                     else:
-                        if not os.path.samestat(identity, private_scratch_root(root)):
-                            return False
                         shutil.rmtree(attempt)
                         # Close the guards before removing their files on Windows.
                         leases.close()
@@ -195,23 +226,28 @@ def retire_embedded_scratch(root: Path) -> bool:
                     continue
                 attempt = guard.with_name(guard.name.removesuffix(suffix))
                 try:
-                    if not os.path.samestat(identity, private_scratch_root(root)):
-                        return False
                     if not _scratch_entry_exists(attempt):
                         guard.unlink(missing_ok=True)
                 except OSError:
                     retry = True
-        if retry or retained:
-            return not retry
-        if os.path.samestat(identity, private_scratch_root(root)):
-            root.rmdir()
-        else:
-            return False
-    except FileNotFoundError:
-        return not root.exists()
+        if retry:
+            return _REAP_RETRY
+        if retained:
+            return _REAP_RETAINED
+        return _REAP_RETRY if any(root.iterdir()) else _REAP_EMPTY
     except OSError:
-        return False
-    return True
+        return _REAP_RETRY
+
+
+def _retire_current_generation(expected_device: int, expected_inode: int) -> int:
+    root = Path()
+    try:
+        actual = private_scratch_root(root)
+    except OSError:
+        return _REAP_RETRY
+    if (actual.st_dev, actual.st_ino) != (expected_device, expected_inode):
+        return _REAP_RETAINED
+    return _retire_scratch_entries(root)
 
 
 def _publish(path: Path, value: Any) -> None:
@@ -352,6 +388,8 @@ def _execute_cli_request(
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--retire-scratch":
+        sys.exit(_retire_current_generation(int(sys.argv[2]), int(sys.argv[3])))
     sys.exit(
         native_cli_main(
             sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), len(sys.argv) == 5

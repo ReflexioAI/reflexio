@@ -425,15 +425,17 @@ def _litellm_completion_worker(
 ) -> None:
     _reset_llm_client_state_after_fork()
     with native_request_authority() as authority, ExitStack() as leases:
-        if native_context is not None and native_context.supervised:
-            attempt = Path(native_context.directory)
-            lease = try_scratch_lease(attempt, "completion")
-            if lease is None:
-                return
-            leases.enter_context(lease)
-            if not attempt.is_dir():
-                return
         try:
+            if native_context is not None and native_context.supervised:
+                attempt = Path(native_context.directory)
+                lease = try_scratch_lease(attempt, "completion")
+                if lease is None:
+                    raise RuntimeError("Native completion scratch lease is unavailable")
+                leases.enter_context(lease)
+                if not attempt.is_dir():
+                    raise RuntimeError(
+                        "Native completion scratch directory is unavailable"
+                    )
             if deadline <= time.monotonic():
                 raise LLMHardTimeoutError(
                     "LLM request deadline expired during child startup"

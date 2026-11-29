@@ -52,7 +52,8 @@ release admission with a dedicated exit status. The broker lease records
 whether every possible launch has retired. Cleanup preserves scratch if
 either lease is missing or the broker's retirement state cannot be verified.
 A delayed broker cannot recreate a retired lease. One background cleanup pass at a time keeps scratch I/O
-off the listener watchdog. Supervised attempt files have no automatic
+off the listener watchdog. Each reaper process anchors cleanup to its verified
+working directory so replacement paths cannot redirect file operations. Supervised attempt files have no automatic
 Python exit cleanup. Shutdown reserves part of its existing deadline for cleanup
 after a forced stop and retries any held leases that may still clear.
 Attempts whose leases remain held or whose retirement is unconfirmed can stay

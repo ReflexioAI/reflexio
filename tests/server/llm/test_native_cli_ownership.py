@@ -3,12 +3,15 @@
 import json
 import multiprocessing
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from pydantic import BaseModel
@@ -108,7 +111,7 @@ def test_scratch_continues_reaping_after_one_attempt_fails(tmp_path, monkeypatch
         rmtree(directory)
 
     monkeypatch.setattr(scratch.shutil, "rmtree", remove)
-    assert not scratch.retire_embedded_scratch(tmp_path)
+    assert scratch._retire_scratch_entries(tmp_path) == scratch._REAP_RETRY
     assert set(tried) == {first, second}
     assert tried[0].exists()
     assert not tried[1].exists()
@@ -144,10 +147,7 @@ def test_failed_receipt_stays_fenced_without_blocking_next_call(tmp_path, monkey
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation needs Windows privilege")
-@pytest.mark.parametrize("replacement_during_scan", [False, True])
-def test_reaper_refuses_redirected_generation(
-    tmp_path, monkeypatch, replacement_during_scan
-):
+def test_reaper_refuses_redirected_generation(tmp_path):
     from reflexio.server.llm import _native_cli_process as scratch
 
     unrelated = tmp_path / "foreign"
@@ -157,22 +157,52 @@ def test_reaper_refuses_redirected_generation(
     (attempt / "data").touch()
     scratch.prepare_scratch_leases(attempt)
     root = tmp_path / "generation"
-    if replacement_during_scan:
-        root.mkdir(mode=0o700)
-        iterdir = Path.iterdir
-
-        def redirect_during_scan(path):
-            if path == root:
-                root.rmdir()
-                root.symlink_to(unrelated, target_is_directory=True)
-            return iterdir(path)
-
-        monkeypatch.setattr(Path, "iterdir", redirect_during_scan)
-    else:
-        root.symlink_to(unrelated, target_is_directory=True)
+    root.symlink_to(unrelated, target_is_directory=True)
 
     assert not scratch.retire_embedded_scratch(root)
     assert (attempt / "data").is_file()
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows locks a process's working directory"
+)
+def test_reaper_keeps_its_generation_when_path_is_replaced(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    replacement = tmp_path / "replacement"
+    moved = tmp_path / "moved"
+    name = f"{scratch.NATIVE_SCRATCH_PREFIX}attempt"
+    for generation_root in (root, replacement):
+        generation_root.mkdir(mode=0o700)
+        attempt = generation_root / name
+        attempt.mkdir()
+        (attempt / "data").touch()
+        scratch.prepare_scratch_leases(attempt)
+    helper = tmp_path / "replace_after_verification.py"
+    helper.write_text(
+        dedent(f"""
+        import runpy
+        import sys
+        from pathlib import Path
+
+        run = runpy.run_path({scratch.__file__!r})["_retire_current_generation"]
+        reap = run.__globals__["_retire_scratch_entries"]
+
+        def replace_then_reap(anchored):
+            Path({str(root)!r}).rename({str(moved)!r})
+            Path({str(replacement)!r}).rename({str(root)!r})
+            return reap(anchored)
+
+        run.__globals__["_retire_scratch_entries"] = replace_then_reap
+        sys.exit(run(int(sys.argv[2]), int(sys.argv[3])))
+    """)
+    )
+    monkeypatch.setattr(scratch, "__file__", str(helper))
+
+    assert scratch.retire_embedded_scratch(root)
+    assert not (moved / name).exists()
+    assert (root / name / "data").is_file()
 
 
 def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypatch):
@@ -224,7 +254,7 @@ def test_reaper_preserves_scratch_when_ownership_check_fails(
             return real_lstat(path)
 
         monkeypatch.setattr(Path, "lstat", fail_guard_stat)
-    assert not scratch.retire_embedded_scratch(root)
+    assert scratch._retire_scratch_entries(root) == scratch._REAP_RETRY
     assert output.is_file()
 
 
@@ -309,6 +339,29 @@ def test_scratch_allocation_retries_if_temp_cleaner_wins(
     finally:
         owner.close()
         owner.worker_exited()
+
+
+def test_missing_completion_scratch_is_reported_on_result_queue(tmp_path, monkeypatch):
+    from reflexio.server.llm._native_cli import NativeCLIContext
+
+    monkeypatch.setattr(
+        worker_module, "_reset_llm_client_state_after_fork", lambda: None
+    )
+    complete = Mock()
+    monkeypatch.setattr(worker_module, "model_completion", complete)
+    results = Mock()
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        worker_module._litellm_completion_worker(
+            {"model": "synthetic"},
+            results,
+            time.monotonic() + 5,
+            NativeCLIContext(str(tmp_path / "missing"), receiver, supervised=True),
+        )
+    status, error = results.put.call_args.args[0]
+    assert status == "error"
+    assert "scratch lease is unavailable" in error.message
+    complete.assert_not_called()
 
 
 def _synthetic_completion(params):
