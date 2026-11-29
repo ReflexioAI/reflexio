@@ -9,7 +9,7 @@ import threading
 import time
 from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
-from typing import Any
+from typing import Any, cast
 
 
 def watch_embedded_listener() -> None:
@@ -146,9 +146,10 @@ def run_embedded_completion(
 
     # The Python and native LiteLLM catalogs use different installation APIs.
     params, loaded, active, rules, memberships, providers = pickle.loads(payload)  # noqa: S301 — private worker channel
-    native_catalog = getattr(catalog, "NativeModelCostMap", None)
+    compat_catalog = cast(Any, catalog)
+    native_catalog = getattr(compat_catalog, "NativeModelCostMap", None)
     if native_catalog is None:
-        catalog.GetModelCostMap._snapshot_loaded_catalog(loaded)
+        compat_catalog.GetModelCostMap._snapshot_loaded_catalog(loaded)
     else:
         document = {**loaded, "fallback_generalizations": {"rules": rules}}
         # The listener already admitted this document (or selected the bundled
@@ -156,11 +157,11 @@ def run_embedded_completion(
         # expanded rows. The installed catalog keeps its own admission policy.
         transfer = native_catalog.bundled(min_model_count=0, max_shrink_ratio=0.0)
         result = transfer.install(json.dumps(document).encode())
-        if isinstance(result, catalog.NativeRejected):  # pyright: ignore[reportAttributeAccessIssue]
+        if isinstance(result, compat_catalog.NativeRejected):
             raise RuntimeError(
                 "Embedded completion could not restore its listener catalog"
             )
-        catalog.model_cost_inputs.restore(transfer.snapshot())  # pyright: ignore[reportAttributeAccessIssue]
+        compat_catalog.model_cost_inputs.restore(transfer.snapshot())
     set_fallback_generalizations(rules)
     catalog.adopt_model_cost_map(active)
     # Adoption adds model memberships. Replace them with the listener's sets
