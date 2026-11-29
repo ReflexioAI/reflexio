@@ -645,7 +645,9 @@ def validate_query_embedding_service(
 
 
 @lru_cache(maxsize=32)
-def _embedding_batch_guidance(_pid: int, _url: str, _model: str) -> dict[str, int]:
+def _embedding_batch_guidance(
+    _pid: int, _url: str, _model: str
+) -> dict[str, int | None]:
     """Keep successful response advice scoped to the actual encoder route."""
     return {}
 
@@ -705,13 +707,12 @@ def get_service_embeddings(
             priority = "bulk"
         if priority is not None:
             pid = os.getpid()
-            preferred = _embedding_batch_guidance(pid, url, model).get(priority)
-            if preferred is None:
-                capabilities = _configured_model_cache.get((pid, base))
-                if capabilities and capabilities.preferred_embedding_batch_sizes:
-                    preferred = capabilities.preferred_embedding_batch_sizes.get(
-                        priority
-                    )
+            guidance = _embedding_batch_guidance(pid, url, model)
+            capabilities = _configured_model_cache.get((pid, base))
+            if priority in guidance:
+                preferred = guidance[priority]
+            elif capabilities and capabilities.preferred_embedding_batch_sizes:
+                preferred = capabilities.preferred_embedding_batch_sizes.get(priority)
     chunk_size = 1 if separate else embedding_request_max_texts(preferred)
 
     embeddings: list[list[float]] = []
@@ -908,10 +909,11 @@ def _request_embedding_vectors(
             size = parse_preferred_embedding_batch_size_header(
                 response.headers.get(PREFERRED_EMBEDDING_BATCH_SIZE_HEADER)
             )
-            if size is None:
-                guidance.pop(payload["priority"], None)
-            else:
-                guidance[payload["priority"]] = size
+            priority = payload["priority"]
+            # Health-only receivers never issue response advice. Once a
+            # receiver has given it, withdrawal must not resurrect old health.
+            if size is not None or priority in guidance:
+                guidance[priority] = size
             return vectors
         except (
             httpx.ConnectError,

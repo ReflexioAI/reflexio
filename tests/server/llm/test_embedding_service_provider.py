@@ -43,6 +43,13 @@ class _Response:
         return self._body
 
 
+@pytest.fixture(autouse=True)
+def _isolate_response_guidance():
+    provider._embedding_batch_guidance.cache_clear()
+    yield
+    provider._embedding_batch_guidance.cache_clear()
+
+
 def _reset_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provider, "_configured_model_cache", {})
 
@@ -293,6 +300,62 @@ def test_explicit_model_learns_batch_guidance_without_health(monkeypatch):
         assert posted[before:] == [(model, "bulk", 4)] * 3
         assert get_service_embeddings(texts, model=model) == expected
         assert posted[-1] == (model, "bulk", 12)
+
+
+def test_withdrawing_response_guidance_does_not_restore_initial_health_hint(
+    monkeypatch,
+):
+    from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
+
+    _reset_cache(monkeypatch)
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://explicit-receiver")
+    monkeypatch.delenv(
+        "REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", raising=False
+    )
+    model = "local/minilm-l6-v2"
+    texts = [str(index) for index in range(12)]
+    advice = None
+    posted = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "configured_model": model,
+                    "preferred_embedding_batch_sizes": {"bulk": 4},
+                },
+            )
+        batch = json.loads(request.content)["input"]
+        posted.append(len(batch))
+        return httpx.Response(
+            200,
+            headers={PREFERRED_EMBEDDING_BATCH_SIZE_HEADER: advice} if advice else {},
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(text)]}
+                    for index, text in enumerate(batch)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        resolve_inference_service_capabilities()
+        get_service_embeddings(texts, model=model)
+        get_service_embeddings(texts, model=model)
+        assert posted == [4, 4, 4] * 2
+
+        advice = "6"
+        get_service_embeddings(texts, model=model)
+        advice = None
+        posted.clear()
+        get_service_embeddings(texts, model=model)
+        assert posted == [6, 6]
+        posted.clear()
+        get_service_embeddings(texts, model=model)
+        assert posted == [12]
 
 
 def test_cached_capability_keeps_independent_immutable_batch_guidance():
