@@ -48,9 +48,9 @@ def pressure_checked(monkeypatch):
     done = Event()
     owner = search._check_query_cache_pressure
 
-    def check(revision):
+    def check():
         try:
-            owner(revision)
+            owner()
         finally:
             done.set()
 
@@ -248,6 +248,39 @@ def test_initiating_hit_does_not_wait_for_or_apply_superseded_pressure(
     if concurrent_admission:
         assert embed(warm, "newly admitted") == [1.0, 0.0]
         assert warm.calls == [("warm", "query"), ("newly admitted", "query")]
+
+
+def test_delayed_worker_samples_after_a_concurrent_admission(
+    monkeypatch, pressure_checked
+):
+    from threading import Event
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    parked, release = Event(), Event()
+    room = [1_000_000]
+    monkeypatch.setattr(search, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: room[0])
+    storage = RecordingStorage([1.0, 0.0])
+    assert embed(storage, "warm") == [1.0, 0.0]
+    owner = search._check_query_cache_pressure
+
+    def delayed_check():
+        parked.set()
+        assert release.wait(2.0)
+        owner()
+
+    monkeypatch.setattr(search, "_check_query_cache_pressure", delayed_check)
+    clock[0] = 2.0
+    assert embed(storage, "warm") == [1.0, 0.0]
+    try:
+        assert parked.wait(2.0)
+        assert embed(storage, "admission") == [1.0, 0.0]
+        room[0] = 0
+    finally:
+        release.set()
+    assert pressure_checked.wait(2.0)
+    assert not search._embedding_cache
 
 
 def test_oversize_vector_does_not_evict_a_useful_entry(monkeypatch):

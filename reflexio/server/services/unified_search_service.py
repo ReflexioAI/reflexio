@@ -1569,10 +1569,12 @@ def _trim_query_cache(remaining: int) -> None:
         _embedding_cache.popitem()
 
 
-def _check_query_cache_pressure(admission_revision: int) -> None:
+def _check_query_cache_pressure() -> None:
     global _embedding_cache_check_running
 
     try:
+        with _embedding_cache_lock:
+            admission_revision = _embedding_cache_admission_revision
         room = available_memory_for_optional_work() or 0
         with _embedding_cache_lock, _embedding_cache.timer:
             if admission_revision == _embedding_cache_admission_revision:
@@ -1597,12 +1599,10 @@ def _schedule_query_cache_pressure_check() -> None:
             return
         _embedding_cache_check_running = True
         _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
-        revision = _embedding_cache_admission_revision
 
     try:
         threading.Thread(
             target=_check_query_cache_pressure,
-            args=(revision,),
             name="reflexio-query-cache-pressure",
             daemon=True,
         ).start()
