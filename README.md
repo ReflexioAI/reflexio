@@ -732,6 +732,10 @@ Inference workers that can derive a preferred request size may include
 for that endpoint. An explicit legacy client override keeps its configured
 value. The isolated query path still sends one input per request.
 
+Stock colocated encoders derive the recommendation from the number of inputs
+the model scheduler can finish in one turn. A receiver with its own scheduler
+can instead supply its own guidance.
+
 Successful embedding responses also carry `Reflexio-Embedding-Batch-Size`
 when the receiver has guidance for the admitted priority. A proxy can learn
 the receiver's preferred size from its ordinary traffic.
