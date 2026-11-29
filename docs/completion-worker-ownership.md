@@ -43,7 +43,9 @@ ordinary process context and retirement path.
 The clean child imports the bundled model catalog without doing a remote
 metadata fetch. The listener passes its complete catalog snapshot in the existing
 completion payload, including routing rules and the loaded limits that
-LiteLLM preserves separately from runtime model registrations. The child reuses the configured tracing
+LiteLLM preserves separately from runtime model registrations. The child
+uses the dependency build’s catalog installer and restores the listener’s
+provider memberships, including removals from the bundled catalog. The child reuses the configured tracing
 policy and qualified capability fallback before dispatch. Private calls
 continue to suppress provider observability. This adds no caller setting.
 

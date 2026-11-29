@@ -38,7 +38,6 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from multiprocessing.reduction import ForkingPickler
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
@@ -737,30 +736,10 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
     provider_timeout = params.get("timeout")
     hard_timeout = deadline - time.monotonic()
     if _embedded_completion_workers:
-        from litellm.litellm_core_utils.fallback_generalizations import (
-            get_fallback_generalization_rules,
-        )
-        from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-
-        from reflexio.server.llm._litellm_subprocess import litellm
+        from reflexio.server.llm._embedded_completion import capture_embedded_call
 
         process_context = multiprocessing.get_context("spawn")
-        # Start from the listener's loaded and active catalogs, including the
-        # routing rules LiteLLM stores outside its model dictionary.
-        loaded = {
-            key: dict(entry)
-            for key, entry in GetModelCostMap.loaded_model_cost_map().items()
-        }
-        payload = bytes(
-            ForkingPickler.dumps(
-                (
-                    params,
-                    loaded,
-                    litellm.model_cost.copy(),
-                    get_fallback_generalization_rules(),
-                )
-            )
-        )
+        payload = capture_embedded_call(params)
         native_owner = NativeCLIOwner(deadline)
         process, result_queue = native_owner.create_embedded_worker(
             process_context, payload

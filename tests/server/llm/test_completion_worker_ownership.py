@@ -76,8 +76,9 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
 
 
 @pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("native_catalog", [False, True])
 def test_embedded_completion_installs_accepted_model_and_tracing(
-    tmp_path, monkeypatch, private
+    tmp_path, monkeypatch, private, native_catalog
 ):
     from litellm.litellm_core_utils import fallback_generalizations as generalizations
     from litellm.litellm_core_utils import get_model_cost_map as catalog
@@ -96,9 +97,19 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
         side_effect=lambda snapshot: setattr(process.litellm, "model_cost", snapshot)
     )
     monkeypatch.setattr(catalog, "adopt_model_cost_map", adopt_model_cost_map)
+    install_document = Mock(return_value=Mock(spec=catalog.ModelCostMapReloaded))
+    if native_catalog:
+        monkeypatch.setattr(
+            catalog, "install_model_cost_map", install_document, raising=False
+        )
+    else:
+        monkeypatch.delattr(catalog, "install_model_cost_map", raising=False)
     snapshot_loaded = Mock()
     monkeypatch.setattr(
-        catalog.GetModelCostMap, "_snapshot_loaded_catalog", snapshot_loaded
+        catalog.GetModelCostMap,
+        "_snapshot_loaded_catalog",
+        snapshot_loaded,
+        raising=False,
     )
     install_rules = Mock()
     monkeypatch.setattr(generalizations, "set_fallback_generalizations", install_rules)
@@ -107,6 +118,10 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
     snapshot = {"gpt-4o": {"litellm_provider": "openai", "max_input_tokens": 123}}
     loaded = {"gpt-4o": {"litellm_provider": "openai", "max_input_tokens": 321}}
     rules = [{"pattern": "^local-rule-", "model_info": {"litellm_provider": "openai"}}]
+    monkeypatch.setattr(process.litellm, "models_by_provider", {})
+    monkeypatch.setattr(process.litellm, "open_ai_chat_completion_models", {"gpt-4o"})
+    memberships = {"open_ai_chat_completion_models": set()}
+    providers = {"anthropic": {"gpt-4o"}}
     result_queue = object()
     caller, worker = socket.socketpair()
     with caller, worker:
@@ -119,17 +134,24 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
             assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "false"
             assert process.litellm.callbacks == ([] if private else ["braintrust"])
             assert "openai/gpt-4o" not in process.litellm.model_cost
+            assert "gpt-4o" not in process.litellm.open_ai_chat_completion_models
+            assert process.litellm.models_by_provider == providers
 
         monkeypatch.setattr(process, "_litellm_completion_worker", verify_dispatch)
         embedded.run_embedded_completion(
-            pickle.dumps((params, loaded, snapshot, rules)),
+            pickle.dumps((params, loaded, snapshot, rules, memberships, providers)),
             result_queue,
             123.0,
             str(tmp_path),
             worker,
         )
     adopt_model_cost_map.assert_called_once_with(snapshot)
-    snapshot_loaded.assert_called_once_with(loaded)
+    if native_catalog:
+        install_document.assert_called_once()
+        snapshot_loaded.assert_not_called()
+    else:
+        snapshot_loaded.assert_called_once_with(loaded)
+        install_document.assert_not_called()
     install_rules.assert_called_once_with(rules)
 
 
@@ -160,12 +182,13 @@ def test_embedded_catalog_preserves_provider_rows_and_rules(monkeypatch):
 
     context, payload = native.create_embedded_worker.call_args.args
     assert context.get_start_method() == "spawn"
-    assert pickle.loads(payload) == (  # noqa: S301 — captured test transport
-        params,
-        loaded,
-        {provider_key: live_record},
-        rules,
+    restored = pickle.loads(payload)  # noqa: S301 — captured test transport
+    assert restored[:4] == (params, loaded, {provider_key: live_record}, rules)
+    assert (
+        restored[4]["open_ai_chat_completion_models"]
+        == litellm.open_ai_chat_completion_models
     )
+    assert restored[5] == litellm.models_by_provider
 
 
 @pytest.fixture
