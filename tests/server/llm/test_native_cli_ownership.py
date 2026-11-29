@@ -236,17 +236,23 @@ def test_reaper_refuses_private_replacement_before_lookup(tmp_path):
     from reflexio.server.llm import _native_cli_process as scratch
 
     root = tmp_path / "generation"
-    attempt = scratch.prepare_embedded_scratch(root)
+    attempt = scratch.prepare_embedded_scratch(
+        root, scratch.ensure_scratch_generation(root, None)
+    )
     root.rename(tmp_path / "moved")
     unrelated = tmp_path / "unrelated"
-    foreign_attempt = scratch.prepare_embedded_scratch(unrelated)
+    foreign_attempt = scratch.prepare_embedded_scratch(
+        unrelated, scratch.ensure_scratch_generation(unrelated, None)
+    )
     unrelated.rename(root)
 
     assert scratch.retire_embedded_scratch(root)
     assert (root / foreign_attempt.name).is_dir()
     assert (tmp_path / "moved" / attempt.name).is_dir()
     with pytest.raises(PermissionError, match="generation changed"):
-        scratch.prepare_embedded_scratch(root)
+        scratch.prepare_embedded_scratch(
+            root, scratch.ensure_scratch_generation(root, None)
+        )
 
 
 def test_reaper_does_not_wait_unbounded_for_killed_helper(tmp_path, monkeypatch):
@@ -265,7 +271,9 @@ def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypat
     from reflexio.server.llm import _native_cli
 
     root = tmp_path / "reclaimed-generation"
-    monkeypatch.setattr(_native_cli, "_embedded_scratch_root", root)
+    monkeypatch.setattr(
+        _native_cli, "_embedded_scratch", _native_cli._EmbeddedScratch(root)
+    )
     owner = _native_cli.NativeCLIOwner(time.monotonic() + 1)
     try:
         assert root.is_dir()
@@ -279,6 +287,69 @@ def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypat
         with pytest.raises(PermissionError, match="not private"):
             _native_cli.NativeCLIOwner(time.monotonic() + 1)
         root.chmod(0o700)
+
+
+def test_listener_recovers_marker_only_for_its_owned_directory(tmp_path):
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    identity = scratch.record_scratch_generation(root)
+    embedded = _native_cli._EmbeddedScratch(root, (identity.st_dev, identity.st_ino))
+    (root / scratch._SCRATCH_OWNER).unlink()
+    attempt = embedded.prepare(time.monotonic() + 5)
+    assert (root / scratch._SCRATCH_OWNER).is_file()
+    assert attempt.is_dir()
+
+    moved = tmp_path / "moved"
+    root.rename(moved)
+    root.mkdir(mode=0o700)
+    with pytest.raises(FileNotFoundError):
+        embedded.prepare(time.monotonic() + 5)
+    assert list(root.iterdir()) == []
+    assert (moved / attempt.name).is_dir()
+
+
+def test_concurrent_completions_share_scratch_recreation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    embedded = _native_cli._EmbeddedScratch(root)
+    creating = threading.Event()
+    finish = threading.Event()
+    started_second = threading.Event()
+    record = scratch.record_scratch_generation
+
+    def record_after_barrier(directory):
+        creating.set()
+        assert finish.wait(5)
+        return record(directory)
+
+    def start_second():
+        started_second.set()
+        return embedded.prepare(time.monotonic() + 8)
+
+    monkeypatch.setattr(scratch, "record_scratch_generation", record_after_barrier)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(embedded.prepare, time.monotonic() + 8)
+        try:
+            assert creating.wait(5)
+            with pytest.raises(
+                _native_cli.LLMHardTimeoutError, match="deadline expired"
+            ):
+                embedded.prepare(time.monotonic() + 0.1)
+            second = workers.submit(start_second)
+            assert started_second.wait(5)
+            assert not second.done()
+        finally:
+            finish.set()
+        attempts = {first.result(timeout=5), second.result(timeout=5)}
+    assert len(attempts) == 2
+    assert all(attempt.parent == root and attempt.is_dir() for attempt in attempts)
 
 
 @pytest.mark.parametrize("failure", ["broker_read", "lease_stat"])
@@ -342,7 +413,9 @@ def test_known_prelaunch_rejection_releases_native_admission(
     from reflexio.server.llm import _native_cli_process as scratch
 
     root = tmp_path / "generation"
-    monkeypatch.setattr(_native_cli, "_embedded_scratch_root", root)
+    monkeypatch.setattr(
+        _native_cli, "_embedded_scratch", _native_cli._EmbeddedScratch(root)
+    )
     owner = _native_cli.NativeCLIOwner(time.monotonic() + 5)
     attempt = Path(owner.context.directory)
     if failure == "guard":
@@ -369,7 +442,9 @@ def test_scratch_allocation_retries_if_temp_cleaner_wins(
     from reflexio.server.llm import _native_cli_process as scratch
 
     root = tmp_path / "reclaimed-generation"
-    monkeypatch.setattr(_native_cli, "_embedded_scratch_root", root)
+    monkeypatch.setattr(
+        _native_cli, "_embedded_scratch", _native_cli._EmbeddedScratch(root)
+    )
     mkdir = Path.mkdir
     cleaner_ran = False
 

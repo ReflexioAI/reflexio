@@ -388,6 +388,7 @@ class _ListenerLiveness:
     kill_requested: bool = False
 
     scratch_root: Path | None = None
+    scratch_identity: tuple[int, int] | None = None
 
     @classmethod
     def open(cls) -> _ListenerLiveness:
@@ -407,13 +408,18 @@ class _ListenerLiveness:
             )
 
             self.scratch_root = Path(tempfile.mkdtemp(prefix="reflexio-embedded-"))
-            record_scratch_generation(self.scratch_root)
+            identity = record_scratch_generation(self.scratch_root)
+            self.scratch_identity = (identity.st_dev, identity.st_ino)
+        if self.scratch_identity is None:
+            raise RuntimeError("Embedded scratch identity was not recorded")
         return [
             "--supervisor-heartbeat",
             str(self.transport.getsockname()[1]),
             self.generation.hex(),
             "--supervisor-native-scratch",
             str(self.scratch_root),
+            str(self.scratch_identity[0]),
+            str(self.scratch_identity[1]),
         ]
 
     def poll(self) -> bool:

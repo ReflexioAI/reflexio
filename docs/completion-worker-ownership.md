@@ -43,7 +43,8 @@ ordinary process context and retirement path.
 The launcher assigns each listener generation a private temporary scratch
 root. Its ownership record is created with the directory. A live listener can
 recreate a removed root and retry interrupted scratch setup within the attempt
-deadline. Existing directories must present the original generation record.
+deadline. A listener serializes scratch creation and restores a missing record
+only when the directory matches its retained identity.
 Both leases are created before the attempt directory is published.
 A completion and its native broker each hold their own guard while using the
 attempt directory. After the exact listener exits, the launcher removes an

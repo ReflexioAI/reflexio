@@ -109,23 +109,38 @@ def _scratch_entry_exists(path: Path) -> bool:
     return True
 
 
-def record_scratch_generation(root: Path) -> None:
-    """Record ownership only after this caller creates the directory."""
+def record_scratch_generation(root: Path) -> os.stat_result:
+    """Publish the cleanup record for an already verified owned directory."""
+    identity = private_scratch_root(root)
     with (root / _SCRATCH_OWNER).open("x", encoding="ascii") as owner:
         owner.write(root.name)
+    return identity
 
 
-def prepare_embedded_scratch(root: Path) -> Path:
-    """Publish an attempt only after its complete retirement record exists."""
+def ensure_scratch_generation(
+    root: Path, expected: tuple[int, int] | None
+) -> os.stat_result:
+    """Create a missing root or validate its ownership before publishing an attempt."""
     try:
         root.mkdir(mode=0o700)
     except FileExistsError:
-        pass
-    else:
-        record_scratch_generation(root)
-    identity = private_scratch_root(root)
-    if (root / _SCRATCH_OWNER).read_text(encoding="ascii") != root.name:
-        raise PermissionError("Embedded native scratch generation changed")
+        identity = private_scratch_root(root)
+        marker = root / _SCRATCH_OWNER
+        try:
+            owner = marker.read_text(encoding="ascii")
+        except FileNotFoundError:
+            if (identity.st_dev, identity.st_ino) != expected:
+                raise
+            record_scratch_generation(root)
+        else:
+            if owner != root.name:
+                raise PermissionError("Embedded native scratch generation changed")
+        return identity
+    return record_scratch_generation(root)
+
+
+def prepare_embedded_scratch(root: Path, identity: os.stat_result) -> Path:
+    """Publish an attempt only after its complete retirement record exists."""
     attempt = root / f"{NATIVE_SCRATCH_PREFIX}{uuid4().hex}"
     published = False
     try:

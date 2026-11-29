@@ -30,6 +30,7 @@ from reflexio.server.llm._native_cli_process import (
     NATIVE_SCRATCH_PREFIX,
     PRELAUNCH_REJECTED,
     _publish,
+    ensure_scratch_generation,
     prepare_embedded_scratch,
     remove_embedded_scratch,
 )
@@ -38,12 +39,31 @@ from reflexio.server.llm._provider_concurrency import retain_current_provider_sl
 logger = logging.getLogger(__name__)
 NATIVE_CLI_REQUEST = "native_cli"
 _NATIVE_OWNER_SCRIPT = Path(__file__).with_name("_native_cli_process.py")
-_embedded_scratch_root: Path | None = None
+_embedded_scratch: _EmbeddedScratch | None = None
 
 
-def use_embedded_scratch(root: Path) -> None:
-    global _embedded_scratch_root
-    _embedded_scratch_root = root
+class _EmbeddedScratch:
+    def __init__(self, root: Path, identity: tuple[int, int] | None = None):
+        self.root = root
+        self.identity = identity
+        self.lock = threading.Lock()
+
+    def prepare(self, deadline: float) -> Path:
+        if not self.lock.acquire(
+            timeout=min(remaining_native_time(deadline), threading.TIMEOUT_MAX)
+        ):
+            raise LLMHardTimeoutError("Native CLI request deadline expired")
+        try:
+            identity = ensure_scratch_generation(self.root, self.identity)
+            self.identity = (identity.st_dev, identity.st_ino)
+        finally:
+            self.lock.release()
+        return prepare_embedded_scratch(self.root, identity)
+
+
+def use_embedded_scratch(root: Path, identity: tuple[int, int] | None = None) -> None:
+    global _embedded_scratch
+    _embedded_scratch = _EmbeddedScratch(root, identity)
 
 
 def native_owner_identity() -> dict[str, str]:
@@ -231,24 +251,23 @@ class NativeCLIOwner:
 
     def __init__(self, deadline: float):
         self.deadline = deadline
-        root = _embedded_scratch_root
-        if root is None:
+        embedded = _embedded_scratch
+        if embedded is None:
             scratch = tempfile.TemporaryDirectory(prefix=NATIVE_SCRATCH_PREFIX)
             attempt = Path(scratch.name)
             self._remove_scratch = scratch.cleanup
         else:
             try:
-                attempt = prepare_embedded_scratch(root)
+                attempt = embedded.prepare(deadline)
             except FileNotFoundError:
-                remaining_native_time(deadline)
-                attempt = prepare_embedded_scratch(root)
+                attempt = embedded.prepare(deadline)
             self._remove_scratch = lambda: remove_embedded_scratch(attempt)
         try:
             self._sender, receiver = socket.socketpair()
         except BaseException:
             self._remove_scratch()
             raise
-        self.context = NativeCLIContext(str(attempt), receiver, root is not None)
+        self.context = NativeCLIContext(str(attempt), receiver, embedded is not None)
         self._lock = threading.Lock()
         self._closed = False
         self._worker_exited = False
