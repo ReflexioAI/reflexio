@@ -191,6 +191,31 @@ def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypat
         root.chmod(0o700)
 
 
+def test_scratch_allocation_retries_if_temp_cleaner_wins(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli
+
+    root = tmp_path / "reclaimed-generation"
+    monkeypatch.setattr(_native_cli, "_embedded_scratch_root", root)
+    validate = _native_cli.private_scratch_root
+    validations = 0
+
+    def validate_scratch(path):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            path.rmdir()
+        return validate(path)
+
+    monkeypatch.setattr(_native_cli, "private_scratch_root", validate_scratch)
+    owner = _native_cli.NativeCLIOwner(time.monotonic() + 5)
+    try:
+        assert validations == 2
+        assert Path(owner.context.directory).parent == root
+    finally:
+        owner.close()
+        owner.worker_exited()
+
+
 def _synthetic_completion(params):
     os.environ["SDK_WORKER_PID"] = str(os.getpid())
     return native_cli_provider._run_claude_stream(

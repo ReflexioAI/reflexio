@@ -42,16 +42,17 @@ ordinary process context and retirement path.
 
 The launcher assigns each listener generation a private temporary scratch
 root. A live listener re-establishes its empty root if a system cleaner
-removed it. A
-completion and its native broker each hold their own guard while using the
+removed it and can retry a disappearing directory within the attempt deadline.
+A completion and its native broker each hold their own guard while using the
 attempt directory. After the exact listener exits, the launcher removes an
 attempt when both guards are available and the broker has confirmed native
 process and stream retirement. A retained pending marker keeps the files
 when native exit is unconfirmed. A delayed broker cannot recreate a
 retired lease. One background cleanup pass at a time keeps scratch I/O
 off the listener watchdog. Supervised attempt files have no automatic
-Python exit cleanup. An attempt still held when the launcher shuts down
-can remain on disk.
+Python exit cleanup. Shutdown retries held scratch within its existing deadline.
+Attempts whose leases remain held or whose retirement is unconfirmed can stay
+on disk.
 
 The clean child imports the bundled model catalog without doing a remote
 metadata fetch. The listener passes its complete catalog snapshot in the existing

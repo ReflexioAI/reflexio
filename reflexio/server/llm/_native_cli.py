@@ -233,16 +233,22 @@ class NativeCLIOwner:
         self.deadline = deadline
         root = _embedded_scratch_root
         supervised = root is not None
-        if root is not None:
-            # Periodic temp cleaners may reclaim an idle, empty generation.
-            # Only the live listener can create it, before admitting a call.
-            root.mkdir(mode=0o700, exist_ok=True)
-            private_scratch_root(root)
-        self._scratch = tempfile.TemporaryDirectory(
-            prefix=NATIVE_SCRATCH_PREFIX,
-            dir=root,
-            delete=not supervised,
-        )
+        for can_retry in (True, False):
+            try:
+                if root is not None:
+                    # Periodic temp cleaners may reclaim an idle, empty generation.
+                    # Only the live listener can create it, before admitting a call.
+                    root.mkdir(mode=0o700, exist_ok=True)
+                    private_scratch_root(root)
+                self._scratch = tempfile.TemporaryDirectory(
+                    prefix=NATIVE_SCRATCH_PREFIX, dir=root, delete=not supervised
+                )
+            except FileNotFoundError:
+                if root is None or not can_retry:
+                    raise
+                remaining_native_time(deadline)
+            else:
+                break
         attempt = Path(self._scratch.name)
         try:
             if supervised:

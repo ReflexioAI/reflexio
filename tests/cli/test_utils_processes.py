@@ -359,6 +359,34 @@ def test_shutdown_reaps_new_root_after_previous_pass_finishes(tmp_path, monkeypa
         original_join(5)
 
 
+def test_shutdown_retries_scratch_after_native_lease_releases(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
+    attempt.mkdir()
+    scratch.prepare_scratch_leases(attempt)
+    lease = scratch.try_scratch_lease(attempt, "broker")
+    assert lease is not None
+
+    real_reap = scratch.retire_embedded_scratch
+
+    def reap(retired):
+        settled = real_reap(retired)
+        if not lease.closed:
+            assert not settled and attempt.exists()
+            lease.close()
+        return settled
+
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", reap)
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.retired_scratch.add(root)
+    with lease:
+        supervisor.stop_started_services()
+    assert not root.exists()
+
+
 def test_reaper_thread_start_failure_leaves_scratch_queued(tmp_path, monkeypatch):
     supervisor = _supervisor(tmp_path, {})
     retired = tmp_path / "generation"

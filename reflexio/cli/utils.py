@@ -820,9 +820,9 @@ class _ServiceSupervisor:
         for proc in self.processes.values():
             with contextlib.suppress(OSError):
                 proc.terminate()
-        deadline = time.time() + 3.0
+        deadline = time.monotonic() + 3.0
         for proc in self.processes.values():
-            remaining = max(0, deadline - time.time())
+            remaining = max(0, deadline - time.monotonic())
             try:
                 proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
@@ -838,12 +838,25 @@ class _ServiceSupervisor:
         ):
             self.retired_scratch.add(liveness.scratch_root)
         if self.scratch_reaper is not None:
-            self.scratch_reaper.join(timeout=max(0, deadline - time.time()))
+            self.scratch_reaper.join(timeout=max(0, deadline - time.monotonic()))
         self.reap_retired_scratch()
         for thread in self.threads.values():
             thread.join(timeout=1.0)
-        if self.scratch_reaper is not None:
-            self.scratch_reaper.join(timeout=max(0, deadline - time.time()))
+        while self.retired_scratch:
+            remaining = max(0, deadline - time.monotonic())
+            if self.scratch_reaper is not None:
+                self.scratch_reaper.join(timeout=remaining)
+                if self.scratch_reaper.is_alive():
+                    break
+            if self.retired_scratch <= self.settled_scratch:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, _SERVICE_MONITOR_POLL_INTERVAL_SECS))
+            if time.monotonic() >= deadline:
+                break
+            self.reap_retired_scratch()
 
     def request_shutdown(self, _signum: int, _frame: object = None) -> None:
         # A handler may interrupt write_output while its non-reentrant lock is
