@@ -338,13 +338,8 @@ def available_memory_for_optional_work() -> int | None:
     return min((value for value in (host, cgroup) if value is not None), default=None)
 
 
-def available_file_descriptors(*, for_retention: bool = False) -> int | None:
-    """Measure spare descriptors without treating denied inspection as a hard limit.
-
-    When a supported descriptor probe fails, required opens can still defer to
-    the OS. Optional retention needs positive evidence before holding files idle.
-    """
-    unavailable = 0 if for_retention else None
+def available_file_descriptors() -> int | None | Literal["unavailable"]:
+    """Measure spare descriptors, distinguishing missing data from no Unix limit."""
     try:
         import resource
     except ImportError:
@@ -360,9 +355,9 @@ def available_file_descriptors(*, for_retention: bool = False) -> int | None:
     except OSError as error:
         # A descriptor-exhausted process may be unable to open its own
         # descriptor directory to count what remains.
-        return 0 if error.errno in {errno.EMFILE, errno.ENFILE} else unavailable
+        return 0 if error.errno in {errno.EMFILE, errno.ENFILE} else "unavailable"
     except (ValueError, AttributeError, psutil.Error):
-        return unavailable
+        return "unavailable"
 
 
 def _cgroup_pids_limit() -> int | None:
