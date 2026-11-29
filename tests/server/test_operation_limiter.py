@@ -306,6 +306,25 @@ def test_optional_memory_uses_tightest_visible_scope_and_host(monkeypatch, tmp_p
     assert available_memory_for_optional_work() == 0
 
 
+def test_descriptor_pressure_distinguishes_refusal_from_missing_telemetry(monkeypatch):
+    import errno
+
+    resource = pytest.importorskip("resource")
+    monkeypatch.setattr(resource, "getrlimit", lambda _resource: (100, 100))
+
+    def denied(_process):
+        raise psutil.AccessDenied()
+
+    monkeypatch.setattr(psutil.Process, "num_fds", denied, raising=False)
+    assert operation_limiter_module.available_file_descriptors() is None
+
+    def exhausted(_process):
+        raise OSError(errno.EMFILE, "descriptor audit could not open its directory")
+
+    monkeypatch.setattr(psutil.Process, "num_fds", exhausted)
+    assert operation_limiter_module.available_file_descriptors() == 0
+
+
 def test_publish_hardware_capacity_snapshot_reads_cgroup_v1(monkeypatch, tmp_path):
     (tmp_path / "self.cgroup").write_text(
         """2:cpu,cpuacct:/ecs/task

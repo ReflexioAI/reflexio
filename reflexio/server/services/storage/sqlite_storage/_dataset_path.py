@@ -28,6 +28,8 @@ from pathlib import Path
 from reflexio.local_instance import is_valid_local_org_id
 from reflexio.startup_signals import observe_sqlite_recovery
 
+from ._open_admission import sqlite_open_admission
+
 logger = logging.getLogger(__name__)
 
 LEGACY_DB_FILENAME = "reflexio.db"
@@ -325,78 +327,79 @@ def resolve_sqlite_db_path(root: str | Path, org_id: str) -> str:
     """
     validate_dataset_identity(org_id)
     root_path = Path(root)
-    root_path.mkdir(parents=True, exist_ok=True)
     derived = derive_db_path(root_path, org_id)
-    legacy = root_path / LEGACY_DB_FILENAME
+    with sqlite_open_admission(str(derived)):
+        root_path.mkdir(parents=True, exist_ok=True)
+        legacy = root_path / LEGACY_DB_FILENAME
 
-    if derived.exists():
-        owner = claim_or_read_identity(derived, org_id)
-        if owner != org_id:
-            # Reachable on a case-insensitive filesystem, where two legal
-            # identities differing only in case derive one filename.
-            raise DatasetIdentityError(
-                f"{derived} is already claimed by dataset {owner!r}, but was opened "
-                f"as {org_id!r}. Refusing to share one file between two identities."
+        if derived.exists():
+            owner = claim_or_read_identity(derived, org_id)
+            if owner != org_id:
+                # Reachable on a case-insensitive filesystem, where two legal
+                # identities differing only in case derive one filename.
+                raise DatasetIdentityError(
+                    f"{derived} is already claimed by dataset {owner!r}, but was opened "
+                    f"as {org_id!r}. Refusing to share one file between two identities."
+                )
+            return str(derived)
+
+        if not legacy.exists():
+            claim_or_read_identity(derived, org_id)
+            return str(derived)
+
+        labels = stored_identity_labels(legacy)
+        if labels and org_id not in labels:
+            logger.warning(
+                "Not adopting %s for dataset %r: it holds rows labelled %s. Using %s instead.",
+                legacy,
+                org_id,
+                sorted(labels),
+                derived,
             )
-        return str(derived)
+            claim_or_read_identity(derived, org_id)
+            return str(derived)
 
-    if not legacy.exists():
-        claim_or_read_identity(derived, org_id)
-        return str(derived)
+        # COMMINGLED: our label AND someone else's. The check above only refuses when
+        # we are ABSENT, so this file -- the self-host multi-org install this module
+        # calls the sharpest case -- would otherwise be adopted wholesale. The
+        # adopter would then read the other identity's rows across every attributed
+        # table, and most tenant tables carry no `org_id` column at all, so there
+        # is nothing downstream to scope them. The other identity's history would
+        # simultaneously be orphaned in a file it would never open again.
+        foreign = (labels or set()) - {org_id}
+        if foreign:
+            barrier_foreign = barrier_identity_labels(legacy) - {org_id}
+            if barrier_foreign:
+                # Erasure state is not adoptable. Taking custody of another
+                # identity's write barriers means either enforcing refusals we
+                # cannot attribute, or silently not enforcing them -- and an erasure
+                # that stops being enforced is not recoverable by noticing later.
+                raise DatasetIdentityError(
+                    f"{legacy} holds erasure write barriers for dataset(s) "
+                    f"{sorted(barrier_foreign)} as well as {org_id!r}. Refusing to "
+                    f"adopt a file carrying another identity's erasure state. Split "
+                    f"the file per identity before opening it."
+                )
+            logger.warning(
+                "Adopting %s for dataset %r, but it also holds rows labelled %s. "
+                "Those rows are readable by %r and will not be visible to their own "
+                "dataset. Split the file per identity to separate them.",
+                legacy,
+                org_id,
+                sorted(foreign),
+                org_id,
+            )
 
-    labels = stored_identity_labels(legacy)
-    if labels and org_id not in labels:
+        owner = claim_or_read_identity(legacy, org_id)
+        if owner == org_id:
+            return str(legacy)
+
         logger.warning(
-            "Not adopting %s for dataset %r: it holds rows labelled %s. Using %s instead.",
+            "%s is claimed by dataset %r; opening %s for %r instead.",
             legacy,
-            org_id,
-            sorted(labels),
+            owner,
             derived,
+            org_id,
         )
         claim_or_read_identity(derived, org_id)
         return str(derived)
-
-    # COMMINGLED: our label AND someone else's. The check above only refuses when
-    # we are ABSENT, so this file -- the self-host multi-org install this module
-    # calls the sharpest case -- would otherwise be adopted wholesale. The
-    # adopter would then read the other identity's rows across every attributed
-    # table, and most tenant tables carry no `org_id` column at all, so there
-    # is nothing downstream to scope them. The other identity's history would
-    # simultaneously be orphaned in a file it would never open again.
-    foreign = (labels or set()) - {org_id}
-    if foreign:
-        barrier_foreign = barrier_identity_labels(legacy) - {org_id}
-        if barrier_foreign:
-            # Erasure state is not adoptable. Taking custody of another
-            # identity's write barriers means either enforcing refusals we
-            # cannot attribute, or silently not enforcing them -- and an erasure
-            # that stops being enforced is not recoverable by noticing later.
-            raise DatasetIdentityError(
-                f"{legacy} holds erasure write barriers for dataset(s) "
-                f"{sorted(barrier_foreign)} as well as {org_id!r}. Refusing to "
-                f"adopt a file carrying another identity's erasure state. Split "
-                f"the file per identity before opening it."
-            )
-        logger.warning(
-            "Adopting %s for dataset %r, but it also holds rows labelled %s. "
-            "Those rows are readable by %r and will not be visible to their own "
-            "dataset. Split the file per identity to separate them.",
-            legacy,
-            org_id,
-            sorted(foreign),
-            org_id,
-        )
-
-    owner = claim_or_read_identity(legacy, org_id)
-    if owner == org_id:
-        return str(legacy)
-
-    logger.warning(
-        "%s is claimed by dataset %r; opening %s for %r instead.",
-        legacy,
-        owner,
-        derived,
-        org_id,
-    )
-    claim_or_read_identity(derived, org_id)
-    return str(derived)

@@ -49,6 +49,24 @@ def test_claim_is_first_writer_wins(tmp_path: Path) -> None:
     assert claim_or_read_identity(db, "second") == "first"
 
 
+def test_derived_path_checks_capacity_before_creating_or_claiming(
+    tmp_path, monkeypatch
+):
+    from reflexio.server.services.storage.error import ReadinessUnavailableError
+    from reflexio.server.services.storage.sqlite_storage import _open_admission
+
+    root = tmp_path / "data"
+    monkeypatch.setattr(_open_admission, "available_file_descriptors", lambda: 0)
+    with pytest.raises(ReadinessUnavailableError, match="file descriptors"):
+        resolve_sqlite_db_path(root, "example")
+    assert not root.exists()
+
+    monkeypatch.setattr(_open_admission, "available_file_descriptors", lambda: None)
+    actual = Path(resolve_sqlite_db_path(root, "example"))
+    assert actual.is_file()
+    assert actual == derive_db_path(root, "example")
+
+
 def test_derived_file_claimed_by_another_identity_fails_closed(tmp_path: Path) -> None:
     """The case-fold collision: two legal identities, one filename.
 
