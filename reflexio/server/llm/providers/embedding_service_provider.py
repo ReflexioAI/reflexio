@@ -17,9 +17,10 @@ import time
 from collections import deque
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from ipaddress import ip_address
 from time import monotonic
+from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -28,6 +29,7 @@ import httpx
 from reflexio.embedding_requests import (
     embedding_request_max_texts,
     parse_preferred_embedding_batch_sizes,
+    rejected_embedding_input_limit,
 )
 from reflexio.inference_launch import container_inference_launch
 from reflexio.inference_launch import (
@@ -101,7 +103,17 @@ class InferenceServiceCapabilities:
     reranker_enabled: bool
     reranker_ready: bool
     workload: str = "shared"
-    preferred_embedding_batch_sizes: Mapping[str, int] | None = None
+    preferred_embedding_batch_sizes: Mapping[str, int] | None = field(
+        default=None, hash=False
+    )
+
+    def __post_init__(self) -> None:
+        if self.preferred_embedding_batch_sizes is not None:
+            object.__setattr__(
+                self,
+                "preferred_embedding_batch_sizes",
+                MappingProxyType(dict(self.preferred_embedding_batch_sizes)),
+            )
 
 
 def inference_service_url() -> str:
@@ -719,6 +731,11 @@ def _embedding_batch_is_interactive(
     )
 
 
+class _EmbeddingBatchRejectedError(Exception):
+    def __init__(self, maximum: int | None = None) -> None:
+        self.maximum = maximum
+
+
 def _post_embedding_batch(
     url: str,
     *,
@@ -763,14 +780,20 @@ def _post_embedding_batch(
                     split_deadline=deadline if splitting else None,
                 )
             )
-        except httpx.HTTPStatusError:
-            # Only an explicit, permanent size refusal reaches this handler.
-            # The receiver accepted no work from this batch. Children inherit
-            # its purpose and priority, and share the original batch deadline.
+        except _EmbeddingBatchRejectedError as refused:
+            # Receiver validation refused this batch before accepting work.
+            # The smaller calls retain its priority and original deadline.
             splitting = True
-            half = len(chunk) // 2
-            pending.appendleft(chunk[half:])
-            pending.appendleft(chunk[:half])
+            if refused.maximum is None:
+                half = len(chunk) // 2
+                pending.appendleft(chunk[half:])
+                pending.appendleft(chunk[:half])
+            else:
+                maximum = refused.maximum
+                pending.extendleft(
+                    chunk[start : start + maximum]
+                    for start in reversed(range(0, len(chunk), maximum))
+                )
     return embeddings
 
 
@@ -877,10 +900,14 @@ def _request_embedding_vectors(
             if (
                 count > 1
                 and isinstance(exc, httpx.HTTPStatusError)
-                and exc.response.status_code == 413
                 and "retry-after" not in exc.response.headers
             ):
-                raise
+                if exc.response.status_code == 413:
+                    raise _EmbeddingBatchRejectedError from exc
+                if exc.response.status_code == 422:
+                    maximum = rejected_embedding_input_limit(exc.response.text, count)
+                    if maximum is not None:
+                        raise _EmbeddingBatchRejectedError(maximum) from exc
             # The server already received the request: a read timeout means it
             # is still encoding, and retrying would queue a second identical
             # encode behind the first and amplify load on an already-saturated

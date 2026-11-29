@@ -1,5 +1,6 @@
 """Shared client request capacity for embedding HTTP callers."""
 
+import json
 import logging
 import os
 
@@ -29,6 +30,36 @@ def parse_preferred_embedding_batch_sizes(value: object) -> dict[str, int]:
         for priority in ("bulk", "interactive")
         if type(size := value.get(priority)) is int and size > 0
     }
+
+
+def rejected_embedding_input_limit(body: str, sent_count: int) -> int | None:
+    """Read a FastAPI list-length rejection covering the submitted input."""
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if not isinstance(detail, list) or len(detail) != 1:
+        return None
+    issue = detail[0]
+    if (
+        not isinstance(issue, dict)
+        or issue.get("type") != "too_long"
+        or issue.get("loc") != ["body", "input"]
+    ):
+        return None
+    context = issue.get("ctx")
+    if not isinstance(context, dict) or context.get("field_type") != "List":
+        return None
+    maximum = context.get("max_length")
+    actual = context.get("actual_length")
+    if (
+        type(maximum) is int
+        and type(actual) is int
+        and 0 < maximum < sent_count == actual
+    ):
+        return maximum
+    return None
 
 
 def embedding_request_max_texts(preferred: int | None = None) -> int:

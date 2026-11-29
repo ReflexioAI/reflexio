@@ -63,3 +63,50 @@ def test_sdk_http_caller_uses_the_shared_capacity(monkeypatch):
         )
     assert result == [[float(i)] for i in range(5)]
     assert [len(batch) for batch in batches] == [2, 2, 1]
+
+
+@pytest.mark.parametrize(
+    "location,kind,ctx,expected",
+    [
+        (
+            ["body", "input"],
+            "too_long",
+            {"field_type": "List", "max_length": 2, "actual_length": 3},
+            2,
+        ),
+        (
+            ["body", "input", 0],
+            "too_long",
+            {"field_type": "String", "max_length": 2, "actual_length": 3},
+            None,
+        ),
+        (["body", "input"], "string_type", {}, None),
+        (
+            ["body", "input"],
+            "too_long",
+            {"field_type": "List", "max_length": True, "actual_length": 3},
+            None,
+        ),
+        (
+            ["body", "input"],
+            "too_long",
+            {"field_type": "List", "max_length": 2, "actual_length": 4},
+            None,
+        ),
+    ],
+)
+def test_recognizes_only_a_matching_input_list_length_rejection(
+    location, kind, ctx, expected
+):
+    import json
+
+    from reflexio.embedding_requests import rejected_embedding_input_limit
+
+    issue = {"type": kind, "loc": location, "ctx": ctx}
+    assert (
+        rejected_embedding_input_limit(json.dumps({"detail": [issue]}), 3) == expected
+    )
+    assert (
+        rejected_embedding_input_limit(json.dumps({"detail": [issue, issue]}), 3)
+        is None
+    )
