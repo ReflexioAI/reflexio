@@ -17,6 +17,7 @@ from reflexio.models.api_schema.service_schemas import (
 )
 from reflexio.server.api import create_app
 from reflexio.server.services import unified_search_service
+from reflexio.server.services.storage.error import StorageError
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 from reflexio.server.services.storage.sqlite_storage.profiles import _search
 
@@ -117,12 +118,25 @@ def _assert_refund_results(response):
     assert [p["content"] for p in result["user_playbooks"]] == ["refund steps"]
 
 
-def test_locked_sqlite_search_returns_deadline_and_recovers(search_client):
+def test_locked_sqlite_search_returns_deadline_and_recovers(search_client, monkeypatch):
     client, storage = search_client
+    entered, finished = Event(), Event()
+    search_profiles = storage.search_user_profile
+
+    def observed_search(*args, **kwargs):
+        entered.set()
+        try:
+            return search_profiles(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(storage, "search_user_profile", observed_search)
     with ThreadPoolExecutor(max_workers=1) as caller, storage._lock:
         response = caller.submit(_search_refund, client, "fts").result(timeout=3)
         assert response.status_code == 504, response.text
         assert response.json()["reason"] == "search_deadline"
+        assert entered.is_set()
+        assert finished.wait(1), "The reader remained blocked on the SQLite connection"
     _assert_refund_results(_search_refund(client, "fts"))
 
 
@@ -148,3 +162,19 @@ def test_sqlite_writer_can_commit_during_python_ranking(search_client, monkeypat
         finally:
             resume_ranking.set()
         _assert_refund_results(pending.result(timeout=2))
+
+
+def test_sqlite_search_does_not_start_later_arms_after_fatal_failure(
+    search_client, monkeypatch
+):
+    client, storage = search_client
+    monkeypatch.setattr(
+        storage,
+        "search_agent_playbooks",
+        Mock(side_effect=StorageError("simulated storage failure")),
+    )
+    user_arm = Mock()
+    monkeypatch.setattr(storage, "search_user_playbooks", user_arm)
+    response = _search_refund(client, "fts")
+    assert response.status_code == 503, response.text
+    user_arm.assert_not_called()

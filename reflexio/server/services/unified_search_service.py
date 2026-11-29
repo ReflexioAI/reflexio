@@ -88,6 +88,7 @@ from reflexio.server.tracing import profile_step, set_span_data
 
 if TYPE_CHECKING:
     from reflexio.server.api_endpoints.request_context import RequestContext
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 
 logger = logging.getLogger(__name__)
 _DEFAULT_ENTITY_TYPES = frozenset({"profiles", "agent_playbooks", "user_playbooks"})
@@ -1026,7 +1027,7 @@ def _run_phase_b(
             # request can use its worker and release the connection between
             # SQL reads, including during Python ranking.
             submit_arm = (
-                _complete_search_inline
+                partial(_complete_search_inline, storage)
                 if scope is not None
                 and scope.deadline is not None
                 and isinstance(storage, SQLiteStorage)
@@ -1716,14 +1717,17 @@ def _search_user_playbooks_via_storage(
 
 
 def _complete_search_inline(
-    fn: Callable[..., object], *args: object, **kwargs: object
+    storage: SQLiteStorage,
+    fn: Callable[..., object],
+    *args: object,
+    **kwargs: object,
 ) -> Future[Any]:
     search_runtime.checkpoint()
+    value = contextvars.copy_context().run(
+        storage._run_bounded_search_read, fn, *args, **kwargs
+    )
     result: Future[Any] = Future()
-    try:
-        result.set_result(contextvars.copy_context().run(fn, *args, **kwargs))
-    except Exception as error:
-        result.set_exception(error)
+    result.set_result(value)
     return result
 
 

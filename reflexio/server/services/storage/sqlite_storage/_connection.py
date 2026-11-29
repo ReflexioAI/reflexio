@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Generator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +126,11 @@ class VecAwareConnection(sqlite3.Connection):
         if self._stale_stamp is not None:
             self._arm_authorizer()
         return result
+
+
+_bounded_search_reads: ContextVar[bool] = ContextVar(
+    "sqlite_bounded_search_reads", default=False
+)
 
 
 class _ReadAdmissionExpired(search_runtime.SearchDeadlineError):
@@ -332,9 +338,18 @@ class SQLiteConnectionMixin:
                 self._rollback_owned_transaction()
                 raise
 
+    def _run_bounded_search_read[T](
+        self, fn: Callable[..., T], *args: object, **kwargs: object
+    ) -> T:
+        token = _bounded_search_reads.set(True)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _bounded_search_reads.reset(token)
+
     @contextlib.contextmanager
     def _read_connection(self) -> Generator[None, None, None]:
-        scope = search_runtime.current()
+        scope = search_runtime.current() if _bounded_search_reads.get() else None
         if scope is None or scope.deadline is None:
             with self._lock:
                 yield
