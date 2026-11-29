@@ -41,8 +41,8 @@ without waiting on a reader that no longer exists. Other callers use their
 ordinary process context and retirement path.
 
 The clean child imports the bundled model catalog without doing a remote
-metadata fetch. The listener passes the active model's catalog records in
-the existing completion payload. The child reuses the configured tracing
+metadata fetch. The listener passes its complete catalog snapshot in the existing
+completion payload so normalized and provider-specific lookups stay aligned. The child reuses the configured tracing
 policy and qualified capability fallback before dispatch. Private calls
 continue to suppress provider observability. This adds no caller setting.
 

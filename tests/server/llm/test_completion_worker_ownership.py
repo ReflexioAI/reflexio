@@ -79,6 +79,8 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
 def test_embedded_completion_installs_accepted_model_and_tracing(
     tmp_path, monkeypatch, private
 ):
+    from litellm.litellm_core_utils import get_model_cost_map as catalog
+
     from reflexio.server.llm import _embedded_completion as embedded
     from reflexio.server.llm import _litellm_subprocess as process
 
@@ -89,12 +91,13 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
         process.litellm, "model_cost", {"openai/gpt-4o": {"max_input_tokens": 1}}
     )
     monkeypatch.setattr(embedded, "watch_embedded_listener", lambda: None)
-    register_model = Mock()
-    monkeypatch.setattr(process.litellm, "register_model", register_model)
+    adopt_model_cost_map = Mock(
+        side_effect=lambda snapshot: setattr(process.litellm, "model_cost", snapshot)
+    )
+    monkeypatch.setattr(catalog, "adopt_model_cost_map", adopt_model_cost_map)
 
     params = {"model": "openai/gpt-4o", "reflexio_private_provider_io": private}
-    bare_entry = {"litellm_provider": "openai", "max_input_tokens": 123}
-    entries = {"gpt-4o": bare_entry, "openai/gpt-4o": None}
+    snapshot = {"gpt-4o": {"litellm_provider": "openai", "max_input_tokens": 123}}
     result_queue = object()
     caller, worker = socket.socketpair()
     with caller, worker:
@@ -110,18 +113,16 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
 
         monkeypatch.setattr(process, "_litellm_completion_worker", verify_dispatch)
         embedded.run_embedded_completion(
-            pickle.dumps((params, entries)), result_queue, 123.0, str(tmp_path), worker
+            pickle.dumps((params, snapshot)), result_queue, 123.0, str(tmp_path), worker
         )
-    register_model.assert_called_once_with(
-        {"gpt-4o": bare_entry}, persist_across_reloads=False
-    )
+    adopt_model_cost_map.assert_called_once_with(snapshot)
 
 
 def test_embedded_catalog_uses_admitted_provider_key(monkeypatch):
     from reflexio.server.llm._litellm_subprocess import litellm
 
-    model = "gpt-5.4-pro"
-    provider_key = f"azure/{model}"
+    model = "gpt-5.4-pro-2026-05-07"
+    provider_key = "azure/gpt-5.4-pro"
     live_record = {"litellm_provider": "azure", "max_input_tokens": 123}
     monkeypatch.setattr(litellm, "model_cost", {provider_key: live_record})
     monkeypatch.setattr(generation, "_embedded_completion_workers", True)
@@ -137,7 +138,7 @@ def test_embedded_catalog_uses_admitted_provider_key(monkeypatch):
     assert context.get_start_method() == "spawn"
     assert pickle.loads(payload) == (  # noqa: S301 — captured test transport
         params,
-        {model: None, provider_key: live_record},
+        {provider_key: live_record},
     )
 
 

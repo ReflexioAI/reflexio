@@ -43,10 +43,12 @@ def run_embedded_completion(
     prior_setting = os.environ.get(catalog_setting)
     os.environ[catalog_setting] = "true"
     try:
-        from reflexio.server.llm._litellm_subprocess import (
-            _litellm_completion_worker,
-            litellm,
-        )
+        import reflexio.provider_bootstrap  # noqa: F401
+
+        # isort: split
+        from litellm.litellm_core_utils.get_model_cost_map import adopt_model_cost_map
+
+        from reflexio.server.llm._litellm_subprocess import _litellm_completion_worker
         from reflexio.server.llm._model_compat import (
             enable_configured_braintrust,
             ensure_model_capabilities,
@@ -58,15 +60,8 @@ def run_embedded_completion(
         else:
             os.environ[catalog_setting] = prior_setting
 
-    params, model_entries = pickle.loads(payload)  # noqa: S301 — owned spawn transport
-    overrides = {}
-    for key, entry in model_entries.items():
-        if entry is None:
-            litellm.model_cost.pop(key, None)
-        else:
-            overrides[key] = entry
-    if overrides:
-        litellm.register_model(overrides, persist_across_reloads=False)
+    params, catalog = pickle.loads(payload)  # noqa: S301 — owned spawn transport
+    adopt_model_cost_map(catalog)
     ensure_model_capabilities(params["model"])
     if not params.get("reflexio_private_provider_io"):
         enable_configured_braintrust()

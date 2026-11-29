@@ -75,7 +75,6 @@ from reflexio.server.llm._minimax_quota import (
 from reflexio.server.llm._model_compat import (
     apply_model_request_policy,
     ensure_model_capabilities,
-    qualified_model_id,
     reasoning_exhausted_retry_extra_body,
 )
 from reflexio.server.llm._native_cli import (
@@ -741,14 +740,9 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
         from reflexio.server.llm._litellm_subprocess import litellm
 
         process_context = multiprocessing.get_context("spawn")
-        model = params["model"]
-        model_name = model.partition("/")[2] or model
-        model_keys = {model, model_name, qualified_model_id(model)}
-        if provider := params.get("custom_llm_provider"):
-            model_keys.update((f"{provider}/{model}", f"{provider}/{model_name}"))
-        catalog = litellm.model_cost
-        entries = {key: catalog.get(key) for key in model_keys if key}
-        payload = bytes(ForkingPickler.dumps((params, entries)))
+        # LiteLLM resolves normalized and provider-specific fallback keys itself.
+        # Give the child the same catalog rather than duplicating that lookup.
+        payload = bytes(ForkingPickler.dumps((params, litellm.model_cost.copy())))
         native_owner = NativeCLIOwner(deadline)
         process, result_queue = native_owner.create_embedded_worker(
             process_context, payload
