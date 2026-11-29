@@ -175,6 +175,62 @@ def test_one_health_request_caches_both_models(monkeypatch) -> None:
     assert calls == 1
 
 
+@pytest.mark.parametrize(
+    "hint,override,prefix,expected",
+    [
+        ({"bulk": 34, "interactive": 16}, None, "passage: ", [34, 6]),
+        ({"bulk": 34, "interactive": 16}, "", "query: ", [16, 16, 8]),
+        ({"bulk": 34, "interactive": 16}, "10", "passage: ", [10] * 4),
+        ({"bulk": True, "interactive": "16"}, None, "passage: ", [32, 8]),
+        (None, None, "passage: ", [32, 8]),
+    ],
+)
+def test_embedding_request_sizes_use_the_cached_receiver_contract(
+    monkeypatch, hint, override, prefix, expected
+):
+    _reset_cache(monkeypatch)
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    if override is None:
+        monkeypatch.delenv(
+            "REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", raising=False
+        )
+    else:
+        monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", override)
+    posted = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "configured_model": CUSTOM_EMBEDDING_MODEL,
+                    "preferred_embedding_batch_sizes": hint,
+                },
+            )
+        payload = json.loads(request.content)
+        chunk = payload["input"]
+        posted.append(len(chunk))
+        assert payload["priority"] == ("interactive" if prefix == "query: " else "bulk")
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": i, "embedding": [float(text.removeprefix(prefix))]}
+                    for i, text in enumerate(chunk)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        resolve_inference_service_capabilities()
+        assert get_service_embeddings(
+            [f"{prefix}{i}" for i in range(40)], model=CUSTOM_EMBEDDING_MODEL
+        ) == [[float(i)] for i in range(40)]
+    assert posted == expected
+
+
 def test_health_cache_is_scoped_by_service_url(monkeypatch) -> None:
     calls: list[str] = []
 

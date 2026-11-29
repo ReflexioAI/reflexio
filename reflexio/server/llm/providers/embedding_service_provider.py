@@ -15,7 +15,7 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from ipaddress import ip_address
@@ -25,7 +25,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from reflexio.embedding_requests import embedding_request_max_texts
+from reflexio.embedding_requests import (
+    embedding_request_max_texts,
+    parse_preferred_embedding_batch_sizes,
+)
 from reflexio.inference_launch import container_inference_launch
 from reflexio.inference_launch import (
     inference_service_url as resolve_inference_service_url,
@@ -98,6 +101,7 @@ class InferenceServiceCapabilities:
     reranker_enabled: bool
     reranker_ready: bool
     workload: str = "shared"
+    preferred_embedding_batch_sizes: Mapping[str, int] | None = None
 
 
 def inference_service_url() -> str:
@@ -289,6 +293,10 @@ def resolve_inference_service_capabilities(
             reranker_enabled=body.get("reranker_enabled") is True,
             reranker_ready=body.get("reranker_ready") is True,
             workload=workload,
+            preferred_embedding_batch_sizes=parse_preferred_embedding_batch_sizes(
+                body.get("preferred_embedding_batch_sizes")
+            )
+            or None,
         )
         checkpoint()
         _configured_model_cache[cache_key] = capabilities
@@ -665,13 +673,26 @@ def get_service_embeddings(
     url = f"{base}/v1/embeddings"
     timeout = embedding_service_timeout_seconds(mode)
 
-    # Bound each request so a single large publish cannot exceed the client read
-    # timeout: split into fixed-size chunks and concatenate the results in order.
-    chunk_size = 1 if separate else embedding_request_max_texts()
+    capabilities = _configured_model_cache.get((os.getpid(), base))
+    preferred = capabilities.preferred_embedding_batch_sizes if capabilities else None
+    if separate:
+        bulk_size = interactive_size = 1
+    elif preferred:
+        bulk_size = embedding_request_max_texts(preferred.get("bulk"))
+        interactive_size = embedding_request_max_texts(preferred.get("interactive"))
+    else:
+        bulk_size = interactive_size = embedding_request_max_texts()
+
     embeddings: list[list[float]] = []
-    for start in range(0, len(texts), chunk_size):
+    start = 0
+    while start < len(texts):
         checkpoint()
-        chunk = texts[start : start + chunk_size]
+        chunk = texts[start : start + bulk_size]
+        if interactive_size < bulk_size and _embedding_batch_is_interactive(
+            chunk, purpose
+        ):
+            chunk = chunk[:interactive_size]
+        start += len(chunk)
         embeddings.extend(
             _post_embedding_batch(
                 url,
@@ -685,6 +706,16 @@ def get_service_embeddings(
         )
     checkpoint()
     return embeddings
+
+
+def _embedding_batch_is_interactive(
+    texts: list[str], purpose: Literal["document", "query"]
+) -> bool:
+    return (
+        purpose == "query"
+        or current() is not None
+        or all(text.startswith(("query: ", "search_query: ")) for text in texts)
+    )
 
 
 def _post_embedding_batch(
@@ -701,11 +732,7 @@ def _post_embedding_batch(
     payload: dict[str, Any] = {"model": model}
     if purpose == "query":
         payload["purpose"] = "query"
-    interactive = (
-        purpose == "query"
-        or current() is not None
-        or all(text.startswith(("query: ", "search_query: ")) for text in texts)
-    )
+    interactive = _embedding_batch_is_interactive(texts, purpose)
     payload["priority"] = "interactive" if interactive else "bulk"
     if not interactive:
         timeout = max(
