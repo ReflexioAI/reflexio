@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from math import inf
+from struct import calcsize
 from sys import getsizeof
 from typing import TYPE_CHECKING, Any, cast
 
@@ -178,12 +179,14 @@ class _QueryVector:
     retained_bytes: int
 
 
+_QUERY_VECTOR_OVERHEAD = getsizeof(_QueryVector(b"", 0, 0)) + getsizeof(b"")
+_VECTOR_VALUE_BYTES = calcsize("d")
 _embedding_cache_lock = threading.Lock()
 _embedding_cache: TLRUCache[_QueryVectorKey, _QueryVector] = TLRUCache(
     maxsize=inf,
     ttu=lambda _key, entry, _now: entry.expires_at,
     timer=lambda: time.monotonic(),
-    getsizeof=lambda entry: entry.retained_bytes + getsizeof(entry),
+    getsizeof=lambda entry: entry.retained_bytes,
 )
 
 
@@ -1574,7 +1577,8 @@ def _get_cached_query_embedding(
         input_digest,
     )
     expires_at = time.monotonic() + _EMBEDDING_CACHE_TTL_SECONDS
-    with _embedding_cache_lock:
+    with _embedding_cache_lock, _embedding_cache.timer:
+        _embedding_cache.expire()
         cached = _embedding_cache.get(key)
     if cached is not None:
         return list(memoryview(cached.payload).cast("d"))
@@ -1584,20 +1588,21 @@ def _get_cached_query_embedding(
         return embedding
 
     room = available_memory_for_optional_work() or 0
-    payload = array("d", embedding).tobytes()
-    entry = _QueryVector(
-        payload=payload,
-        expires_at=expires_at,
-        retained_bytes=getsizeof(key) + getsizeof(input_digest) + getsizeof(payload),
+    cost = (
+        _QUERY_VECTOR_OVERHEAD
+        + getsizeof(key)
+        + getsizeof(input_digest)
+        + len(embedding) * _VECTOR_VALUE_BYTES
     )
     with _embedding_cache_lock, _embedding_cache.timer as now:
-        cost = entry.retained_bytes + getsizeof(entry)
         keep = cost <= room and now < expires_at and key not in _embedding_cache
         remaining = room - cost if keep else room
         while _embedding_cache.currsize > remaining:
             _embedding_cache.popitem()
         if keep:
-            _embedding_cache[key] = entry
+            _embedding_cache[key] = _QueryVector(
+                array("d", embedding).tobytes(), expires_at, cost
+            )
     return embedding
 
 

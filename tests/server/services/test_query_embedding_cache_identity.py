@@ -107,6 +107,22 @@ def test_expiry_and_disabled_reuse_still_follow_operator_policy(monkeypatch):
     assert len(storage.calls) == 4
 
 
+def test_expired_vectors_are_released_if_the_next_embedding_is_empty(monkeypatch):
+    from types import SimpleNamespace
+
+    from cachetools import Cache
+
+    clock = [0.0]
+    monkeypatch.setattr(search, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    storage = RecordingStorage([1.0, 0.0])
+    embed(storage, "warm")
+    assert Cache.currsize.__get__(search._embedding_cache) > 0
+    clock[0] = 301.0
+    storage.result = []
+    assert embed(storage, "outage") == []
+    assert Cache.currsize.__get__(search._embedding_cache) == 0
+
+
 def test_byte_budget_preserves_lru_order_across_storage_owners(monkeypatch):
     first = RecordingStorage([1.0, 0.0])
     second = RecordingStorage([0.0, 1.0])
@@ -139,6 +155,11 @@ def test_oversize_vector_does_not_evict_a_useful_entry(monkeypatch):
     embed(small, "warm")
     room = search._embedding_cache.currsize
     monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: room)
+
+    def unexpected_pack(*_args):
+        pytest.fail("An oversize vector should not be packed")
+
+    monkeypatch.setattr(search, "array", unexpected_pack)
     assert embed(large, "cold") == [0.0] * 512
     assert embed(small, "warm") == [1.0, 0.0]
     assert small.calls == [("warm", "query")]
