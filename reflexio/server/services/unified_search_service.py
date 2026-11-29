@@ -14,13 +14,19 @@ import logging
 import os
 import threading
 import time
-from collections import OrderedDict
+from array import array
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from math import inf
+from struct import calcsize
+from sys import getsizeof
 from typing import TYPE_CHECKING, Any, cast
+
+from cachetools import TLRUCache
 
 from reflexio.models.api_schema.retriever_schema import (
     ConversationTurn,
@@ -46,6 +52,7 @@ from reflexio.server import search_runtime
 from reflexio.server.llm.embedding_policy import is_multilingual_e5_model
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.llm.rerank.common import reranker_enabled
+from reflexio.server.operation_limiter import available_memory_for_optional_work
 from reflexio.server.prompt.prompt_manager import PromptManager
 from reflexio.server.services.embedding_text import resolve_retrieval_threshold
 from reflexio.server.services.pre_retrieval import QueryReformulator
@@ -160,13 +167,27 @@ _ENTITY_ID_ATTRS = {
 _EMBEDDING_CACHE_TTL_SECONDS = max(
     0, int(os.getenv("REFLEXIO_QUERY_EMBEDDING_CACHE_TTL_SECONDS", "300") or "300")
 )
-_EMBEDDING_CACHE_MAX_SIZE = max(
-    1, int(os.getenv("REFLEXIO_QUERY_EMBEDDING_CACHE_MAX_SIZE", "1024") or "1024")
-)
+
+
+_QueryVectorKey = tuple[object, str, int, bytes]
+
+
+@dataclass(frozen=True, slots=True)
+class _QueryVector:
+    payload: bytes
+    expires_at: float
+    retained_bytes: int
+
+
+_QUERY_VECTOR_OVERHEAD = getsizeof(_QueryVector(b"", 0, 0)) + getsizeof(b"")
+_VECTOR_VALUE_BYTES = calcsize("d")
 _embedding_cache_lock = threading.Lock()
-_embedding_cache: OrderedDict[
-    tuple[object, str, int, bytes, str], tuple[float, list[float]]
-] = OrderedDict()
+_embedding_cache: TLRUCache[_QueryVectorKey, _QueryVector] = TLRUCache(
+    maxsize=inf,
+    ttu=lambda _key, entry, _now: entry.expires_at,
+    timer=lambda: time.monotonic(),
+    getsizeof=lambda entry: entry.retained_bytes,
+)
 
 
 def run_unified_search(
@@ -1541,38 +1562,47 @@ def _get_cached_query_embedding(
     query: str,
 ) -> list[float]:
     """Return a cached query embedding when available."""
-    model_name = storage.embedding_model_name
-    dimensions = int(getattr(storage, "embedding_dimensions", 0) or 0)
+    if _EMBEDDING_CACHE_TTL_SECONDS == 0:
+        return storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
+
     input_digest = hashlib.sha256(
         query.encode("utf-8", errors="surrogatepass")
     ).digest()
-    now = time.monotonic()
-    with _embedding_cache_lock:
-        # A model name is not a provider/tenant identity, and distinct raw
-        # inputs need not encode alike. The token never retains storage.
-        key = (
-            storage._query_embedding_cache_identity,
-            model_name,
-            dimensions,
-            input_digest,
-            "query",
-        )
-        if _EMBEDDING_CACHE_TTL_SECONDS > 0:
-            cached = _embedding_cache.get(key)
-            if cached is not None:
-                created_at, value = cached
-                if now - created_at <= _EMBEDDING_CACHE_TTL_SECONDS:
-                    _embedding_cache.move_to_end(key)
-                    return list(value)
-                del _embedding_cache[key]
+    # A model name is not a provider or tenant identity. Keep the exact query
+    # digest and the owner's token, which does not retain the store.
+    key = (
+        storage._query_embedding_cache_identity,
+        storage.embedding_model_name,
+        int(getattr(storage, "embedding_dimensions", 0) or 0),
+        input_digest,
+    )
+    expires_at = time.monotonic() + _EMBEDDING_CACHE_TTL_SECONDS
+    with _embedding_cache_lock, _embedding_cache.timer:
+        _embedding_cache.expire()
+        cached = _embedding_cache.get(key)
+    if cached is not None:
+        return list(memoryview(cached.payload).cast("d"))
 
     embedding = storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
-    if _EMBEDDING_CACHE_TTL_SECONDS > 0 and embedding:
-        with _embedding_cache_lock:
-            _embedding_cache[key] = (now, list(embedding))
-            _embedding_cache.move_to_end(key)
-            while len(_embedding_cache) > _EMBEDDING_CACHE_MAX_SIZE:
-                _embedding_cache.popitem(last=False)
+    if not embedding:
+        return embedding
+
+    room = available_memory_for_optional_work() or 0
+    cost = (
+        _QUERY_VECTOR_OVERHEAD
+        + getsizeof(key)
+        + getsizeof(input_digest)
+        + len(embedding) * _VECTOR_VALUE_BYTES
+    )
+    with _embedding_cache_lock, _embedding_cache.timer as now:
+        keep = cost <= room and now < expires_at and key not in _embedding_cache
+        remaining = room - cost if keep else room
+        while _embedding_cache.currsize > remaining:
+            _embedding_cache.popitem()
+        if keep:
+            _embedding_cache[key] = _QueryVector(
+                array("d", embedding).tobytes(), expires_at, cost
+            )
     return embedding
 
 
