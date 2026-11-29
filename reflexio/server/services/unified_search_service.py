@@ -19,6 +19,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from reflexio.models.api_schema.retriever_schema import (
@@ -1220,8 +1221,7 @@ def _run_phase_b_single_rpc(
         search_runtime.increment("retrieval.compatibility_fallbacks")
         return None
 
-    future = _submit_with_current_context(
-        _SEARCH_FANOUT_EXECUTOR.submit,
+    run = partial(
         unified_hybrid_search,
         query=query,
         query_embedding=embedding,
@@ -1238,8 +1238,29 @@ def _run_phase_b_single_rpc(
         include_agent_playbooks="agent_playbooks" in entity_types,
         include_user_playbooks="user_playbooks" in entity_types,
     )
+    scope = search_runtime.current()
+    bounded = getattr(type(storage), "_can_run_bounded_combined_search", None)
+    inline = (
+        scope is not None
+        and scope.deadline is not None
+        and bounded is not None
+        and bounded(storage)
+    )
+    future = (
+        None
+        if inline
+        else _submit_with_current_context(_SEARCH_FANOUT_EXECUTOR.submit, run)
+    )
     try:
-        profiles, agent_playbooks, user_playbooks = search_runtime.result(future)
+        if future is None:
+            search_runtime.checkpoint()
+            profiles, agent_playbooks, user_playbooks = cast(
+                tuple[list[Any], list[Any], list[Any]],
+                contextvars.copy_context().run(run),
+            )
+            search_runtime.checkpoint()
+        else:
+            profiles, agent_playbooks, user_playbooks = search_runtime.result(future)
     except FuturesTimeoutError:
         raise
     except Exception as exc:

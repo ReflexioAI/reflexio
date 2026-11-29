@@ -1,5 +1,7 @@
 """Phase B single-RPC routing: combined storage call, fallback, kill switch."""
 
+import threading
+import time
 from typing import Any, cast
 
 import pytest
@@ -342,5 +344,38 @@ def test_profile_secondary_preserves_primary_request_diagnostics(
         assert scope.retrieval_shape == primary_shape
         assert storage.combined_calls or storage.fanout_calls
         assert scope.counters  # Physical retrieval still records its own work.
+    finally:
+        search_runtime._scope.reset(token)
+
+
+@pytest.mark.parametrize(
+    ("bounded_scope", "transaction_open", "inline"),
+    [(True, False, True), (True, True, False), (False, False, False)],
+)
+def test_combined_search_uses_existing_request_worker_only_when_bounded(
+    monkeypatch, bounded_scope, transaction_open, inline
+):
+    monkeypatch.delenv("REFLEXIO_UNIFIED_SEARCH_SINGLE_RPC", raising=False)
+    caller = threading.get_ident()
+    calls: list[int] = []
+
+    class Storage(_CombinedStorage):
+        def _can_run_bounded_combined_search(self) -> bool:
+            return not transaction_open
+
+        def unified_hybrid_search(self, **kwargs: Any):
+            calls.append(threading.get_ident())
+            return super().unified_hybrid_search(**kwargs)
+
+    scope = search_runtime.SearchScope(
+        deadline=time.monotonic() + 5 if bounded_scope else None
+    )
+    token = search_runtime._scope.set(scope)
+    try:
+        storage = Storage()
+        assert _run_phase_b(storage) == ([], [], [])
+        assert len(calls) == 1
+        assert (calls[0] == caller) is inline
+        assert storage.fanout_calls == []
     finally:
         search_runtime._scope.reset(token)

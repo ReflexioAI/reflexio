@@ -1237,6 +1237,11 @@ embedded SDK search methods still acquire neither HTTP scope nor admission.
 Retiring the independent queue policy removes one supported environment input.
 No fixed queue timeout replaces it.
 
+A backend that guarantees bounded connection admission, statement execution,
+and cleanup can opt in through `_can_run_bounded_combined_search`. The combined
+read then runs on the bounded request worker outside a caller-owned transaction.
+Unscoped calls and other backends use the existing search executor.
+
 ### Mutation testing
 
 The enterprise weekly workflow runs the locked mutmut version on self-hosted
