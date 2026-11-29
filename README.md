@@ -724,6 +724,14 @@ the embedding `workload` from admission policy. Without that callback it returns
 inventing a revision. Additional metadata such as device and thread count can
 be returned by the callback.
 
+### Receiver guidance for HTTP embedding batches
+
+Inference workers that can derive a preferred request size may include
+`preferred_embedding_batch_sizes` in `/health` with separate `bulk` and
+`interactive` counts. The SDK reuses the health contract already discovered
+for that endpoint. An explicit legacy client override keeps its configured
+value. The isolated query path still sends one input per request.
+
 ### Search priority on a shared CPU worker
 
 Explicit query embedding requests always forward `purpose="query"`, including

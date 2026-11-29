@@ -175,3 +175,31 @@ def test_extension_encoder_runs_through_embedding_service(monkeypatch) -> None:
     assert response.status_code == 200
     assert calls == [["中文", "English"]]
     assert [row["index"] for row in response.json()["data"]] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "workload,published",
+    [
+        ("shared", {"interactive": 16, "bulk": 34}),
+        ("query", {"interactive": 1}),
+        ("search", {"interactive": 1}),
+    ],
+)
+def test_health_advertises_workload_owned_batch_sizes(monkeypatch, workload, published):
+    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    app = create_embedding_app(
+        workload=workload,
+        preferred_embedding_batch_sizes={"interactive": 16, "bulk": 34},
+    )
+    with TestClient(app) as client:
+        response = client.get("/health")
+    response.raise_for_status()
+    assert response.json()["preferred_embedding_batch_sizes"] == published
+
+
+def test_default_health_omits_unavailable_batch_guidance(monkeypatch):
+    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    with TestClient(create_embedding_app()) as client:
+        response = client.get("/health")
+    response.raise_for_status()
+    assert "preferred_embedding_batch_sizes" not in response.json()

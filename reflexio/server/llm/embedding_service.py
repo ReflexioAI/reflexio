@@ -377,16 +377,25 @@ def create_embedding_app(
     query_only: bool = False,
     workload: str | None = None,
     model_contract: Callable[[], Mapping[str, str | int]] | None = None,
+    preferred_embedding_batch_sizes: Mapping[str, int] | None = None,
 ) -> FastAPI:
     """Create a daemon with optional encoders and their pinned vector identity.
 
     Isolated query routing requires ``model_contract`` to report the actual
     encoder's model, immutable revision and dimensions. Workload is derived
     from this app's admission policy, never from the supplied metadata.
+    An injected scheduler can expose preferred HTTP input counts through
+    ``preferred_embedding_batch_sizes``. Counts describe admission, independently
+    of the model's physical microbatch size.
     """
     selected_workload = _workload(query_only, workload)
     query_only = selected_workload != "shared"
     rerank_allowed = selected_workload != "query"
+    preferred_batch_sizes = (
+        {"interactive": 1}
+        if query_only
+        else dict(preferred_embedding_batch_sizes or {})
+    )
     effective_encoders = dict(model_encoders or {})
     effective_fixed_dimensions = dict(fixed_dimensions or {})
     effective_allowed_models = (
@@ -461,6 +470,11 @@ def create_embedding_app(
             "workload": selected_workload,
             "reranker_enabled": rerank_allowed and reranker_enabled(),
             "reranker_ready": rerank_allowed and runner.ready(),
+            **(
+                {"preferred_embedding_batch_sizes": preferred_batch_sizes}
+                if preferred_batch_sizes
+                else {}
+            ),
         }
 
     @embedding_app.get("/health/rerank", response_model=RerankHealthResponse)
