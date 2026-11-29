@@ -3,6 +3,7 @@
 import multiprocessing
 import os
 import pickle
+import queue
 import socket
 import subprocess
 import sys
@@ -163,6 +164,52 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
         snapshot_loaded.assert_called_once_with(loaded)
         transfer.install.assert_not_called()
     install_rules.assert_called_once_with(rules)
+
+
+def test_embedded_input_expiry_reports_hard_timeout(monkeypatch, tmp_path):
+    from reflexio.server.llm import _embedded_completion as embedded
+    from reflexio.server.llm._litellm_types import LLMHardTimeoutError
+
+    native = Mock()
+    results = queue.SimpleQueue()
+    native.create_embedded_worker.return_value = (Mock(), results)
+    monkeypatch.setattr(generation, "_embedded_completion_workers", True)
+    monkeypatch.setattr(generation, "NativeCLIOwner", Mock(return_value=native))
+    monkeypatch.setattr(generation, "start_completion_worker", Mock())
+    monkeypatch.setattr(generation, "retire_completion_worker", Mock())
+    monkeypatch.setattr(embedded, "watch_embedded_listener", Mock())
+    monkeypatch.setattr(embedded, "capture_embedded_call", Mock(return_value=b"input"))
+
+    def expire_input(_payload):
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            embedded.run_embedded_completion(
+                str(tmp_path), results, time.monotonic() - 1, receiver
+            )
+
+    native.send_embedded_input.side_effect = expire_input
+    with pytest.raises(LLMHardTimeoutError, match="input exceeded"):
+        _run_isolated_completion({"model": "unused"}, time.monotonic() + 5)
+
+
+def test_embedded_catalog_capture_handles_lazy_namespace_insert(monkeypatch):
+    import litellm
+
+    from reflexio.server.llm import _embedded_completion as embedded
+
+    class LazyMembership(set):
+        def copy(self):
+            monkeypatch.setattr(litellm, "_new_lazy_attribute", object(), raising=False)
+            return super().copy()
+
+    monkeypatch.setattr(
+        litellm, "test_only_models", LazyMembership({"test-model"}), raising=False
+    )
+    payload = embedded.capture_embedded_call(
+        {"model": "test-model"}, time.monotonic() + 5
+    )
+    restored = pickle.loads(payload)  # noqa: S301 — captured test transport
+    assert restored[4]["test_only_models"] == {"test-model"}
 
 
 def test_embedded_catalog_preserves_provider_rows_and_rules(monkeypatch):

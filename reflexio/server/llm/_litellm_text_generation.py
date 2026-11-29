@@ -811,6 +811,8 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
         status, payload = result
         if status == "ok":
             return payload
+        if status == "input_timeout":
+            raise LLMHardTimeoutError("LLM input exceeded the completion deadline")
         if status != "error":
             raise LiteLLMClientError("Unknown isolated completion result kind")
         _raise_completion_error(payload)

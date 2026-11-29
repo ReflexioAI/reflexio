@@ -48,12 +48,13 @@ def capture_embedded_call(params: dict[str, Any], deadline: float) -> bytes:
         rules = get_fallback_generalization_rules()
         memberships = {
             name: models.copy()
-            for name, models in vars(litellm).items()
+            for name, models in vars(litellm).copy().items()
             if isinstance(models, set)
             and (name.endswith("_models") or name == "model_list_set")
         }
         providers = {
-            name: models.copy() for name, models in litellm.models_by_provider.items()
+            name: models.copy()
+            for name, models in litellm.models_by_provider.copy().items()
         }
         rows = active.copy()
         payload = bytes(
@@ -110,8 +111,12 @@ def run_embedded_completion(
     response_socket: socket.socket,
 ) -> None:
     watch_embedded_listener()
-    size = int.from_bytes(_receive_exact(response_socket, 8, deadline), "big")
-    payload = _receive_exact(response_socket, size, deadline)
+    try:
+        size = int.from_bytes(_receive_exact(response_socket, 8, deadline), "big")
+        payload = _receive_exact(response_socket, size, deadline)
+    except TimeoutError:
+        result_queue.put(("input_timeout", None))
+        return
     # The listener owns the live catalog. Import the bundled map in this
     # worker so a metadata download cannot consume the provider deadline.
     catalog_setting = "LITELLM_LOCAL_MODEL_COST_MAP"

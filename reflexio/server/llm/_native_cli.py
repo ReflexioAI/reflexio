@@ -250,6 +250,9 @@ class NativeCLIOwner:
             raise LLMHardTimeoutError(
                 "LLM input exceeded the completion deadline"
             ) from exc
+        except OSError:
+            remaining_native_time(self.deadline)
+            raise
 
     def create_worker(
         self, context: Any, target: Any, params: dict[str, Any]
