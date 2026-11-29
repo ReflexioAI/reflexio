@@ -85,12 +85,16 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "false")
     monkeypatch.setenv("BRAINTRUST_API_KEY", "synthetic")
     monkeypatch.setattr(process.litellm, "callbacks", [])
+    monkeypatch.setattr(
+        process.litellm, "model_cost", {"openai/gpt-4o": {"max_input_tokens": 1}}
+    )
     monkeypatch.setattr(embedded, "watch_embedded_listener", lambda: None)
     register_model = Mock()
     monkeypatch.setattr(process.litellm, "register_model", register_model)
 
     params = {"model": "openai/gpt-4o", "reflexio_private_provider_io": private}
-    entries = {"gpt-4o": {"litellm_provider": "openai", "max_input_tokens": 123}}
+    bare_entry = {"litellm_provider": "openai", "max_input_tokens": 123}
+    entries = {"gpt-4o": bare_entry, "openai/gpt-4o": None}
     result_queue = object()
     caller, worker = socket.socketpair()
     with caller, worker:
@@ -102,12 +106,39 @@ def test_embedded_completion_installs_accepted_model_and_tracing(
             assert native_context.response_socket is worker
             assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "false"
             assert process.litellm.callbacks == ([] if private else ["braintrust"])
+            assert "openai/gpt-4o" not in process.litellm.model_cost
 
         monkeypatch.setattr(process, "_litellm_completion_worker", verify_dispatch)
         embedded.run_embedded_completion(
             pickle.dumps((params, entries)), result_queue, 123.0, str(tmp_path), worker
         )
-    register_model.assert_called_once_with(entries, persist_across_reloads=False)
+    register_model.assert_called_once_with(
+        {"gpt-4o": bare_entry}, persist_across_reloads=False
+    )
+
+
+def test_embedded_catalog_uses_admitted_provider_key(monkeypatch):
+    from reflexio.server.llm._litellm_subprocess import litellm
+
+    model = "gpt-5.4-pro"
+    provider_key = f"azure/{model}"
+    live_record = {"litellm_provider": "azure", "max_input_tokens": 123}
+    monkeypatch.setattr(litellm, "model_cost", {provider_key: live_record})
+    monkeypatch.setattr(generation, "_embedded_completion_workers", True)
+    native = Mock()
+    native.create_embedded_worker.side_effect = RuntimeError("capture transport")
+    monkeypatch.setattr(generation, "NativeCLIOwner", Mock(return_value=native))
+
+    params = {"model": model, "custom_llm_provider": "azure"}
+    with pytest.raises(RuntimeError, match="capture transport"):
+        _run_isolated_completion(params, time.monotonic() + 5)
+
+    context, payload = native.create_embedded_worker.call_args.args
+    assert context.get_start_method() == "spawn"
+    assert pickle.loads(payload) == (  # noqa: S301 — captured test transport
+        params,
+        {model: None, provider_key: live_record},
+    )
 
 
 @pytest.fixture

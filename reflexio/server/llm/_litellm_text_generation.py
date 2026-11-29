@@ -742,12 +742,12 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
 
         process_context = multiprocessing.get_context("spawn")
         model = params["model"]
-        model_keys = {model, model.partition("/")[2], qualified_model_id(model)}
-        entries = {
-            key: litellm.model_cost[key]
-            for key in model_keys
-            if key and key in litellm.model_cost
-        }
+        model_name = model.partition("/")[2] or model
+        model_keys = {model, model_name, qualified_model_id(model)}
+        if provider := params.get("custom_llm_provider"):
+            model_keys.update((f"{provider}/{model}", f"{provider}/{model_name}"))
+        catalog = litellm.model_cost
+        entries = {key: catalog.get(key) for key in model_keys if key}
         payload = bytes(ForkingPickler.dumps((params, entries)))
         native_owner = NativeCLIOwner(deadline)
         process, result_queue = native_owner.create_embedded_worker(

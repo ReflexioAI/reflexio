@@ -59,8 +59,14 @@ def run_embedded_completion(
             os.environ[catalog_setting] = prior_setting
 
     params, model_entries = pickle.loads(payload)  # noqa: S301 — owned spawn transport
-    if model_entries:
-        litellm.register_model(model_entries, persist_across_reloads=False)
+    overrides = {}
+    for key, entry in model_entries.items():
+        if entry is None:
+            litellm.model_cost.pop(key, None)
+        else:
+            overrides[key] = entry
+    if overrides:
+        litellm.register_model(overrides, persist_across_reloads=False)
     ensure_model_capabilities(params["model"])
     if not params.get("reflexio_private_provider_io"):
         enable_configured_braintrust()
