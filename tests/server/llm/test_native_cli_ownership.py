@@ -236,13 +236,15 @@ def test_reaper_refuses_private_replacement_before_lookup(tmp_path):
     from reflexio.server.llm import _native_cli_process as scratch
 
     root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
     attempt = scratch.prepare_embedded_scratch(
-        root, scratch.ensure_scratch_generation(root, None)
+        root, scratch.record_scratch_generation(root)
     )
     root.rename(tmp_path / "moved")
     unrelated = tmp_path / "unrelated"
+    unrelated.mkdir(mode=0o700)
     foreign_attempt = scratch.prepare_embedded_scratch(
-        unrelated, scratch.ensure_scratch_generation(unrelated, None)
+        unrelated, scratch.record_scratch_generation(unrelated)
     )
     unrelated.rename(root)
 
@@ -309,6 +311,32 @@ def test_listener_recovers_marker_only_for_its_owned_directory(tmp_path):
         embedded.prepare(time.monotonic() + 5)
     assert list(root.iterdir()) == []
     assert (moved / attempt.name).is_dir()
+
+
+def test_marker_publication_failure_leaves_recreated_directory_recoverable(
+    tmp_path, monkeypatch
+):
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    embedded = _native_cli._EmbeddedScratch(root)
+    replace = Path.replace
+
+    def failed_replace(path, target):
+        if target == root / scratch._SCRATCH_OWNER:
+            raise OSError("synthetic atomic publication failure")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", failed_replace)
+        with pytest.raises(OSError, match="synthetic atomic publication failure"):
+            embedded.prepare(time.monotonic() + 5)
+
+    assert root.is_dir()
+    assert list(root.iterdir()) == []
+    assert embedded.prepare(time.monotonic() + 5).is_dir()
+    assert (root / scratch._SCRATCH_OWNER).read_text() == root.name
 
 
 def test_concurrent_completions_share_scratch_recreation(tmp_path, monkeypatch):

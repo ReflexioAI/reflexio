@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import ExitStack
@@ -110,33 +111,37 @@ def _scratch_entry_exists(path: Path) -> bool:
 
 
 def record_scratch_generation(root: Path) -> os.stat_result:
-    """Publish the cleanup record for an already verified owned directory."""
+    """Publish the cleanup record atomically in a caller-owned directory."""
     identity = private_scratch_root(root)
-    with (root / _SCRATCH_OWNER).open("x", encoding="ascii") as owner:
-        owner.write(root.name)
+    descriptor, pending_name = tempfile.mkstemp(prefix=".scratch-owner-", dir=root)
+    pending = Path(pending_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="ascii") as owner:
+            owner.write(root.name)
+        if not os.path.samestat(identity, private_scratch_root(root)):
+            raise FileNotFoundError("Embedded native scratch generation changed")
+        pending.replace(root / _SCRATCH_OWNER)
+    finally:
+        pending.unlink(missing_ok=True)
     return identity
 
 
 def ensure_scratch_generation(
     root: Path, expected: tuple[int, int] | None
 ) -> os.stat_result:
-    """Create a missing root or validate its ownership before publishing an attempt."""
+    """Validate ownership or repair an incomplete record on a known directory."""
+    identity = private_scratch_root(root)
+    marker = root / _SCRATCH_OWNER
     try:
-        root.mkdir(mode=0o700)
-    except FileExistsError:
-        identity = private_scratch_root(root)
-        marker = root / _SCRATCH_OWNER
-        try:
-            owner = marker.read_text(encoding="ascii")
-        except FileNotFoundError:
-            if (identity.st_dev, identity.st_ino) != expected:
-                raise
-            record_scratch_generation(root)
-        else:
-            if owner != root.name:
-                raise PermissionError("Embedded native scratch generation changed")
-        return identity
-    return record_scratch_generation(root)
+        owner = marker.read_text(encoding="ascii")
+    except FileNotFoundError:
+        if (identity.st_dev, identity.st_ino) != expected:
+            raise
+        record_scratch_generation(root)
+    else:
+        if owner != root.name:
+            raise PermissionError("Embedded native scratch generation changed")
+    return identity
 
 
 def prepare_embedded_scratch(root: Path, identity: os.stat_result) -> Path:

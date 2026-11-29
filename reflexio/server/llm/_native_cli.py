@@ -32,6 +32,7 @@ from reflexio.server.llm._native_cli_process import (
     _publish,
     ensure_scratch_generation,
     prepare_embedded_scratch,
+    private_scratch_root,
     remove_embedded_scratch,
 )
 from reflexio.server.llm._provider_concurrency import retain_current_provider_slot
@@ -54,6 +55,13 @@ class _EmbeddedScratch:
         ):
             raise LLMHardTimeoutError("Native CLI request deadline expired")
         try:
+            try:
+                self.root.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            else:
+                created = private_scratch_root(self.root)
+                self.identity = (created.st_dev, created.st_ino)
             identity = ensure_scratch_generation(self.root, self.identity)
             self.identity = (identity.st_dev, identity.st_ino)
         finally:
