@@ -28,6 +28,7 @@ from reflexio.server.services.lineage.gc_scheduler import (
     register_per_org_sweep,
     set_maintenance_schedule,
 )
+from reflexio.server.services.storage.retention_sweep import RetentionSweepResult
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1016,7 +1017,9 @@ def test_fast_retry_exhaustion_pages_however_the_budget_was_spent(
     monkeypatch.setattr(gc_mod, "_per_org_sweep_hooks", [sweep])
     monkeypatch.setattr(gc_mod, "_always_global_sweep_hooks", [])
     monkeypatch.setattr(
-        gc_mod, "sweep_retention_caps", lambda *_a: SimpleNamespace(failed=False)
+        gc_mod,
+        "sweep_retention_caps",
+        lambda *_a: RetentionSweepResult(deleted=0),
     )
     scheduler = _scheduler(factory=factory)
     caplog.set_level(logging.WARNING, logger=gc_mod.logger.name)

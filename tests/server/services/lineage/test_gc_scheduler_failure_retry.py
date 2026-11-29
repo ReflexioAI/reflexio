@@ -10,6 +10,7 @@ persistent outage there would need days of consecutive failures to page.
 import ast
 import inspect
 import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from reflexio.models.config_schema import LineageGCConfig
 from reflexio.server.services.lineage import gc_scheduler
 from reflexio.server.services.lineage.gc_scheduler import LineageGCScheduler
+from reflexio.server.services.storage.retention_sweep import RetentionSweepResult
 
 
 def _calls(node: ast.AST) -> set[str]:
@@ -129,6 +131,60 @@ def test_a_real_org_failure_still_takes_the_fast_retry(fanout_scheduler):
     scheduler = build(["good", "bad"], factory=factory)
 
     assert scheduler._run_once() == gc_scheduler._FAILED_TICK_RETRY_SECONDS
+
+
+def test_evidence_follow_up_only_revisits_pending_projects(
+    fanout_scheduler, monkeypatch
+):
+    build, _ = fanout_scheduler
+    scheduler = build(["48", "49"])
+
+    def continuation_context(org_id):
+        ctx = _ctx(org_id)
+        ctx.storage = object()
+        return ctx
+
+    scheduler.request_context_factory = continuation_context
+    now = 0.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(gc_scheduler, "time", clock)
+    full_sweeps = set()
+    followed = []
+    global_sweeps = []
+
+    def full_sweep(org_id):
+        full_sweeps.add(org_id)
+        if org_id == "48":
+            scheduler._record_evidence_pending(org_id, "project-1")
+
+    @contextmanager
+    def bind(scope):
+        followed.append((scope.org_id, scope.project_id))
+        yield
+
+    def sweep(org_id, storage, *, evidence_only):
+        assert org_id == "48"
+        assert storage is not None
+        assert evidence_only
+        return RetentionSweepResult(deleted=1)
+
+    monkeypatch.setattr(scheduler, "_sweep_org", full_sweep)
+    monkeypatch.setattr(
+        scheduler, "_run_always_global_sweeps", lambda: global_sweeps.append(now)
+    )
+    monkeypatch.setattr(gc_scheduler, "bind_work_scope", bind)
+    monkeypatch.setattr(gc_scheduler, "sweep_retention_caps", sweep)
+
+    retry = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    assert scheduler._run_once() == retry
+    assert full_sweeps == {"48", "49"}
+    assert not followed
+    full_sweeps.clear()
+    now += retry
+    assert scheduler._run_once() == _DAY - retry
+    assert followed == [("48", "project-1")]
+    assert not full_sweeps
+    assert global_sweeps == [0.0]
 
 
 def test_a_straggler_failing_late_does_not_fail_the_next_tick(fanout_scheduler):

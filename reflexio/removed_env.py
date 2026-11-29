@@ -81,12 +81,14 @@ class RemovedEnv:
         migration (str | None): Replaces the derived per-name text after ``name``.
         guidance (str): Appended once after every per-name item. Records sharing
             one text share one paragraph; paragraphs follow registry order.
+        shipped_blank (bool): An empty value was shipped and carries no policy.
     """
 
     name: str
     replacement: str | None = None
     migration: str | None = None
     guidance: str = ""
+    shipped_blank: bool = False
 
     @property
     def item(self) -> str:
@@ -336,6 +338,7 @@ REMOVED_ENV: tuple[RemovedEnv, ...] = (
         "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS",
         migration="(remove assignment): retrieval evidence follows its source interaction; "
         "older storage inherits the existing shared operational ceiling",
+        shipped_blank=True,
     ),
     _renamed("REFLEXIO_API_QUERY_EMBEDDING_ENABLED", "REFLEXIO_INFERENCE_WORKLOAD"),
     _renamed("NOMIC_EMBED_DEVICE", "REFLEXIO_EMBEDDING_DEVICE"),
@@ -396,7 +399,9 @@ def reject_removed_env(
     *,
     canonical: str | None = None,
 ) -> None:
-    """Reject obsolete assignments, including blanks, without logging secrets.
+    """Reject obsolete assignments without logging secrets.
+
+    A registry entry can preserve an inert blank shipped in an older template.
 
     Checking before dotenv loading prevents an obsolete process-level database
     target from being silently replaced by a file's canonical target. Scoped
@@ -408,7 +413,14 @@ def reject_removed_env(
     obsolete = sorted(
         name
         for name in aliases
-        if (canonical is None or aliases[name] == canonical) and name in env
+        if (canonical is None or aliases[name] == canonical)
+        and name in env
+        and not (
+            name in _BY_NAME
+            and _BY_NAME[name].shipped_blank
+            and isinstance(value := env[name], str)
+            and not value.strip()
+        )
     )
     if not obsolete:
         return

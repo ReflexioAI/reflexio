@@ -50,13 +50,23 @@ def test_default_caps_and_registry_partition_are_preserved(monkeypatch, raw_cap)
     } == {250_000}
 
 
-@pytest.mark.parametrize("value", ["", "0", "1000"])
+@pytest.mark.parametrize("value", ["0", "1000"])
 def test_old_retrieval_log_cap_removal_keeps_only_the_shared_fallback(value):
     key = "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS"
     with pytest.raises(ValueError, match=key):
         retention.get_row_retention_limits(env={key: value})
     assert (
         retention.get_row_retention_limits(env={SHARED: "17"})[
+            "playbook_retrieval_logs"
+        ]
+        == 17
+    )
+
+
+def test_blank_shipped_retrieval_cap_is_inert():
+    key = "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS"
+    assert (
+        retention.get_row_retention_limits(env={key: "", SHARED: "17"})[
             "playbook_retrieval_logs"
         ]
         == 17

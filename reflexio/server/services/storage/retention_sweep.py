@@ -152,10 +152,12 @@ class RetentionSweepResult:
             But EVERY target failing is a different animal -- that is the shape a
             backend-wide transient takes, and absorbing it target by target would
             hand the scheduler a clean-looking tick.
+        evidence_pending: A continuation can resume at the saved cursor.
     """
 
     deleted: int
     failed: bool = False
+    evidence_pending: bool = False
 
 
 #: Minimum gap between embedded-library sweeps for one org.
@@ -220,12 +222,15 @@ def maybe_sweep_retention_caps_for_library(
     return sweep_retention_caps(org_id, storage)
 
 
-def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepResult:
+def sweep_retention_caps(
+    org_id: str, storage: BaseStorage, *, evidence_only: bool = False
+) -> RetentionSweepResult:
     """Enforce row-count caps for the project bound on this thread.
 
     Args:
         org_id (str): Org being swept, for lease scope and anomaly attribution.
         storage (BaseStorage): The org's app-role storage.
+        evidence_only: Continue an unfinished scan without revisiting caps or expiry.
 
     Returns:
         RetentionSweepResult: Rows deleted, and whether the pass could not
@@ -253,6 +258,7 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
     age_seconds = 0.0
     age_failed = False
     evidence_failed = False
+    evidence_pending = False
     try:
         project_id = current_project_id()
 
@@ -275,8 +281,12 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
             )
             return RetentionSweepResult(0, failed=True)
 
-        policy = _resolve_policy(org_id, project_id)
-        limits = _effective_limits(policy)
+        policy = (
+            DEFAULT_RETENTION_POLICY
+            if evidence_only
+            else _resolve_policy(org_id, project_id)
+        )
+        limits = {} if evidence_only else _effective_limits(policy)
         reclaim_evidence = getattr(
             type(storage), "reclaim_orphaned_retrieval_logs", None
         )
@@ -297,7 +307,7 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
                 deleted_total += age_deleted
                 age_seconds = time.monotonic() - age_started
             if callable(reclaim_evidence):
-                reclaimed = 0
+                reclaimed = (0, False)
                 try:
                     reclaimed = reclaim_evidence(storage, limit=AGE_ROWS_PER_TARGET)
                 except Exception:  # noqa: BLE001 - keep other retention work independent
@@ -312,7 +322,12 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
                 # back. A failed active scan must never evict live evidence.
                 if reclaimed is not None:
                     limits.pop(RETRIEVAL_LOG_FALLBACK.name, None)
-                    deleted_total += reclaimed
+                    deleted, evidence_pending = reclaimed
+                    deleted_total += deleted
+            if evidence_only:
+                return RetentionSweepResult(
+                    deleted_total, evidence_failed, evidence_pending
+                )
             approaching_before = _load_approaching(storage, org_id, project_id)
             approaching_now: set[str] = set()
             probe_started = time.monotonic()
@@ -381,7 +396,9 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
             error_type=type(exc).__name__,
         )
         logger.exception("event=retention_sweep_failed org_id=%s", org_id)
-        return RetentionSweepResult(deleted_total, failed=True)
+        return RetentionSweepResult(
+            deleted_total, failed=True, evidence_pending=evidence_pending
+        )
 
     elapsed = time.monotonic() - started - age_seconds
     if elapsed > SLOW_SWEEP_SECONDS:
@@ -405,7 +422,9 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
         # Every age target raised or was blocked: the shape a backend-wide or
         # archive-wide transient takes. Report it so the scheduler takes its
         # bounded fast retry rather than waiting a full poll interval.
-        return RetentionSweepResult(deleted_total, failed=True)
+        return RetentionSweepResult(
+            deleted_total, failed=True, evidence_pending=evidence_pending
+        )
     if targets_failed and targets_failed == len(limits):
         capture_anomaly(
             "retention.sweep.all_targets_failed",
@@ -413,8 +432,10 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
             project_id=project_id or UNBOUND_PROJECT_TAG,
             targets=targets_failed,
         )
-        return RetentionSweepResult(deleted_total, failed=True)
-    return RetentionSweepResult(deleted_total)
+        return RetentionSweepResult(
+            deleted_total, failed=True, evidence_pending=evidence_pending
+        )
+    return RetentionSweepResult(deleted_total, evidence_pending=evidence_pending)
 
 
 def _resolve_policy(org_id: str, project_id: str | None) -> RetentionPolicy:

@@ -88,7 +88,7 @@ def test_a_disabled_limit_issues_no_probe(storage, granted_lock, anomalies):
     assert anomalies == []
 
 
-@pytest.mark.parametrize("outcome", [0, None, RuntimeError("scan failed")])
+@pytest.mark.parametrize("outcome", [(0, True), None, RuntimeError("scan failed")])
 def test_retrieval_evidence_falls_back_only_when_index_is_pending(
     storage, granted_lock, monkeypatch, outcome
 ):
@@ -114,6 +114,22 @@ def test_retrieval_evidence_falls_back_only_when_index_is_pending(
         assert result.deleted == 0
         storage.delete_oldest_retention_target_rows.assert_not_called()
     assert result.failed is isinstance(outcome, Exception)
+    assert result.evidence_pending is isinstance(outcome, tuple)
+
+
+def test_evidence_continuation_does_not_run_other_retention_work(
+    storage, granted_lock, monkeypatch
+):
+    reclaim = MagicMock(return_value=(2, False))
+    monkeypatch.setattr(
+        type(storage), "reclaim_orphaned_retrieval_logs", reclaim, raising=False
+    )
+    with patch.object(retention_sweep, "get_row_retention_limits") as limits:
+        result = sweep_retention_caps(_ORG, storage, evidence_only=True)
+    reclaim.assert_called_once_with(storage, limit=retention_sweep.AGE_ROWS_PER_TARGET)
+    assert result == retention_sweep.RetentionSweepResult(2)
+    limits.assert_not_called()
+    storage.count_retention_target_rows.assert_not_called()
 
 
 def test_a_count_below_the_limit_deletes_nothing(storage, granted_lock, anomalies):

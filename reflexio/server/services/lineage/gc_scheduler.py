@@ -331,6 +331,9 @@ class LineageGCScheduler(ThreadedScheduler):
         self._worker_generation = threading.local()
         # Consecutive ticks that ended in failure, to bound the fast retry.
         self._consecutive_failed_ticks = 0
+        self._next_full_sweep: float | None = None
+        self._sweep_workers = 1
+        self._evidence_pending: dict[str, set[str | None]] = {}
 
     def _on_started(self) -> None:
         logger.info("event=lineage_gc_scheduler_started")
@@ -717,10 +720,18 @@ class LineageGCScheduler(ThreadedScheduler):
         # `sweep_retention_caps` absorbs its own errors and emits its own
         # `retention.sweep.failed` anomaly, so there is no generic backstop here.
         result: RetentionSweepResult = sweep_retention_caps(org_id, storage)
+        if result.evidence_pending:
+            self._record_evidence_pending(org_id, project_id)
         if result.failed:
             self._record_tick_failure()
 
-    def _gc_tick(self, org_ids: list[str], *, max_workers: int = 1) -> None:
+    def _gc_tick(
+        self,
+        org_ids: list[str],
+        *,
+        max_workers: int = 1,
+        sweep_org: Callable[[str], None] | None = None,
+    ) -> None:
         """Run one GC pass across the given org IDs.
 
         Factored out of ``_run_loop`` so tests can exercise it without threads.
@@ -730,13 +741,14 @@ class LineageGCScheduler(ThreadedScheduler):
         Args:
             org_ids (list[str]): Org IDs to process in this tick.
             max_workers (int): Bounded fan-out width (1 = serial).
+            sweep_org: Targeted continuation in place of the full org sweep.
         """
         generation = self._tick_generation
 
         def _sweep_in_generation(org_id: str) -> None:
             self._worker_generation.value = generation
             try:
-                self._sweep_org(org_id)
+                (sweep_org or self._sweep_org)(org_id)
             finally:
                 del self._worker_generation.value
 
@@ -761,9 +773,10 @@ class LineageGCScheduler(ThreadedScheduler):
         # and, for an org that times out on consecutive ticks, the anomaly
         # below. A straggler that later FAILS is kept out of the next tick's
         # state by the generation check in `_record_tick_failure`.
-        for org_id in set(timed_out) & self._prior_timeout_orgs:
-            capture_anomaly("lineage.gc.org_sweep_timeout_repeat", org_id=org_id)
-        self._prior_timeout_orgs = set(timed_out)
+        if sweep_org is None:
+            for org_id in set(timed_out) & self._prior_timeout_orgs:
+                capture_anomaly("lineage.gc.org_sweep_timeout_repeat", org_id=org_id)
+            self._prior_timeout_orgs = set(timed_out)
 
     def _org_fanout_workers(self, bootstrap_ctx: RequestContext) -> int:
         """Resolve the fan-out width: SQLite pins to 1; else env (default 8).
@@ -964,10 +977,69 @@ class LineageGCScheduler(ThreadedScheduler):
         )
         return max(fast, _MIN_POLL_SECONDS)
 
+    def _record_evidence_pending(self, org_id: str, project_id: str | None) -> None:
+        generation = getattr(self._worker_generation, "value", None)
+        with self._failure_lock:
+            if generation is None or generation == self._tick_generation:
+                self._evidence_pending.setdefault(org_id, set()).add(project_id)
+
+    def _continue_evidence(self, org_id: str, projects: set[str | None]) -> None:
+        try:
+            ctx = self.request_context_factory(org_id)
+        except Exception as exc:
+            logger.warning(
+                "event=lineage_gc_retrieval_evidence_context_failed org_id=%s",
+                org_id,
+                exc_info=exc,
+            )
+            return
+        if ctx.storage is None:
+            return
+        for project_id in projects:
+            scope = (
+                None
+                if project_id is None
+                else WorkScope(org_id=org_id, project_id=project_id)
+            )
+            try:
+                with bind_work_scope(scope):
+                    result = sweep_retention_caps(
+                        org_id, ctx.storage, evidence_only=True
+                    )
+            except WorkScopeError:
+                logger.exception(
+                    "event=lineage_gc_scope_failed org_id=%s project_id=%s",
+                    org_id,
+                    project_id,
+                )
+                continue
+            if result.evidence_pending:
+                self._record_evidence_pending(org_id, project_id)
+
+    def _evidence_wait(self, until_full: float) -> float:
+        with self._failure_lock:
+            if self._evidence_pending:
+                return min(until_full, _FAILED_TICK_RETRY_SECONDS)
+        return until_full
+
     def _run_once(self) -> float:
         with self._failure_lock:
             self._tick_generation += 1
             self._tick_had_failure = False
+            pending, self._evidence_pending = self._evidence_pending, {}
+        full_due = self._next_full_sweep
+        if pending and full_due is not None and time.monotonic() < full_due:
+            try:
+                self._gc_tick(
+                    list(pending),
+                    max_workers=self._sweep_workers,
+                    sweep_org=lambda org_id: self._continue_evidence(
+                        org_id, pending[org_id]
+                    ),
+                )
+            except Exception:
+                logger.exception("event=lineage_gc_retrieval_evidence_tick_failed")
+            return self._evidence_wait(max(0.0, full_due - time.monotonic()))
         self._run_always_global_sweeps()
         poll_interval = self._schedule.interval_seconds
         try:
@@ -986,7 +1058,8 @@ class LineageGCScheduler(ThreadedScheduler):
             bootstrap_ctx = self.request_context_factory(self.bootstrap_org_id)
             cfg = bootstrap_ctx.configurator.get_config()
             org_ids = self._discover_org_ids(bootstrap_ctx)
-            self._gc_tick(org_ids, max_workers=self._org_fanout_workers(bootstrap_ctx))
+            self._sweep_workers = self._org_fanout_workers(bootstrap_ctx)
+            self._gc_tick(org_ids, max_workers=self._sweep_workers)
             self._run_global_sweeps(cfg)
         except Exception as exc:
             report_background_failure(
@@ -995,7 +1068,9 @@ class LineageGCScheduler(ThreadedScheduler):
             self._record_tick_failure()
         else:
             report_background_success("lineage-gc-tick")
-        return self._next_interval(poll_interval)
+        full_wait = self._next_interval(poll_interval)
+        self._next_full_sweep = time.monotonic() + full_wait
+        return self._evidence_wait(full_wait)
 
 
 def maybe_start_lineage_gc(
