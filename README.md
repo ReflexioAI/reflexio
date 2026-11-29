@@ -732,6 +732,10 @@ Inference workers that can derive a preferred request size may include
 for that endpoint. An explicit legacy client override keeps its configured
 value. The isolated query path still sends one input per request.
 
+Successful embedding responses also carry `Reflexio-Embedding-Batch-Size`
+when the receiver has guidance for the admitted priority. A proxy can learn
+the receiver's preferred size from its ordinary traffic.
+
 ### Search priority on a shared CPU worker
 
 Explicit query embedding requests always forward `purpose="query"`, including

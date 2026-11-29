@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from reflexio.embedding_requests import (
+    PREFERRED_EMBEDDING_BATCH_SIZE_HEADER,
+    parse_preferred_embedding_batch_sizes,
+)
 from reflexio.server import initialize_server_runtime
 
 initialize_server_runtime()
@@ -394,8 +398,15 @@ def create_embedding_app(
     preferred_batch_sizes = (
         {"interactive": 1}
         if query_only
-        else dict(preferred_embedding_batch_sizes or {})
+        else parse_preferred_embedding_batch_sizes(
+            dict(preferred_embedding_batch_sizes or {})
+        )
     )
+    preferred_headers = {
+        priority: {PREFERRED_EMBEDDING_BATCH_SIZE_HEADER: str(size)}
+        for priority, size in preferred_batch_sizes.items()
+    }
+    preferred_headers["search"] = preferred_headers.get("interactive", {})
     effective_encoders = dict(model_encoders or {})
     effective_fixed_dimensions = dict(fixed_dimensions or {})
     effective_allowed_models = (
@@ -502,7 +513,7 @@ def create_embedding_app(
 
     @embedding_app.post("/v1/embeddings")
     async def create_embeddings(
-        request: EmbeddingRequest, http_request: Request
+        request: EmbeddingRequest, http_request: Request, response: Response
     ) -> EmbeddingResponse:
         """Create embeddings using the daemon's single active local model."""
         if query_only and (
@@ -534,6 +545,9 @@ def create_embedding_app(
         texts = (
             [request.input] if isinstance(request.input, str) else list(request.input)
         )
+        priority = (
+            "search" if query_only or request.purpose == "query" else request.priority
+        )
         if inference_submit is not None:
             _activate_model(request.model, allowed_models=effective_allowed_models)
             encoder = effective_encoders.get(request.model)
@@ -542,9 +556,7 @@ def create_embedding_app(
                 inference_submit(
                     encoder or (lambda chunk: _encode_texts_now(request.model, chunk)),
                     texts,
-                    "search"
-                    if query_only or request.purpose == "query"
-                    else request.priority,
+                    priority,
                     request.timeout_ms,
                     1,
                 ),
@@ -560,6 +572,8 @@ def create_embedding_app(
             embeddings = [
                 _resize_embedding(vec, request.dimensions) for vec in embeddings
             ]
+
+        response.headers.update(preferred_headers.get(priority, {}))
 
         return EmbeddingResponse(
             data=[

@@ -6,6 +6,18 @@ import os
 _LOGGER = logging.getLogger(__name__)
 _ENV_MAX_TEXTS_PER_REQUEST = "REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST"
 _DEFAULT_MAX_TEXTS_PER_REQUEST = 32
+PREFERRED_EMBEDDING_BATCH_SIZE_HEADER = "Reflexio-Embedding-Batch-Size"
+
+
+def parse_preferred_embedding_batch_size_header(value: str | None) -> int | None:
+    """Read the optional positive input count for the request's priority."""
+    if value is None or not value.isascii() or not value.isdecimal():
+        return None
+    try:
+        size = int(value)
+    except ValueError:
+        return None
+    return size if size > 0 else None
 
 
 def parse_preferred_embedding_batch_sizes(value: object) -> dict[str, int]:
