@@ -191,6 +191,55 @@ def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypat
         root.chmod(0o700)
 
 
+def test_reaper_preserves_scratch_when_receipt_marker_scan_fails(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
+    attempt.mkdir()
+    marker = attempt / scratch._NATIVE_LAUNCH_PENDING.format(1)
+    marker.touch()
+    scratch.prepare_scratch_leases(attempt)
+    real_iterdir = Path.iterdir
+
+    def fail_attempt_scan(path):
+        if path == attempt:
+            raise PermissionError("synthetic marker scan failure")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", fail_attempt_scan)
+    assert not scratch.retire_embedded_scratch(root)
+    assert marker.is_file()
+
+
+@pytest.mark.parametrize("failure", ["guard", "marker"])
+def test_known_prelaunch_rejection_releases_native_admission(
+    tmp_path, monkeypatch, failure
+):
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    monkeypatch.setattr(_native_cli, "_embedded_scratch_root", root)
+    owner = _native_cli.NativeCLIOwner(time.monotonic() + 5)
+    attempt = Path(owner.context.directory)
+    if failure == "guard":
+        scratch._scratch_lease_path(attempt, "broker").unlink()
+    else:
+        (attempt / scratch._NATIVE_LAUNCH_PENDING.format(1)).touch()
+
+    task = _native_cli._NativeTask(release=lambda: None)
+    try:
+        with pytest.raises(RuntimeError, match="rejected the request before launch"):
+            owner._run(1, task)
+        assert task.exit_confirmed
+        assert not (attempt / "retired-1.pickle").exists()
+    finally:
+        owner.close()
+        owner.worker_exited()
+
+
 def test_scratch_allocation_retries_if_temp_cleaner_wins(tmp_path, monkeypatch):
     from reflexio.server.llm import _native_cli
 

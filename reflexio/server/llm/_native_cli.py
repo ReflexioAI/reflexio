@@ -28,6 +28,7 @@ from typing import Any
 from reflexio.server.llm._litellm_types import LLMHardTimeoutError
 from reflexio.server.llm._native_cli_process import (
     NATIVE_SCRATCH_PREFIX,
+    PRELAUNCH_REJECTED,
     _publish,
     prepare_scratch_leases,
     private_scratch_root,
@@ -452,7 +453,10 @@ class NativeCLIOwner:
             task.exit_confirmed = True
             raise
         task.process = broker
-        broker.wait()
+        returncode = broker.wait()
+        if self.context.supervised and returncode == PRELAUNCH_REJECTED:
+            task.exit_confirmed = True
+            raise RuntimeError("Native launch owner rejected the request before launch")
         receipt = Path(self.context.directory) / f"retired-{counter}.pickle"
         if not receipt.is_file():
             raise RuntimeError(

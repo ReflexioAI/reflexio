@@ -387,6 +387,42 @@ def test_shutdown_retries_scratch_after_native_lease_releases(tmp_path, monkeypa
     assert not root.exists()
 
 
+def test_forced_listener_stop_reserves_time_to_reap_scratch(tmp_path, monkeypatch):
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.required_service = "listener"
+    liveness = utils._ListenerLiveness.open()
+    liveness.scratch_root = root
+    supervisor.listener_liveness = liveness
+    listener = Mock(spec=subprocess.Popen)
+    listener.poll.return_value = -9
+    supervisor.processes["listener"] = listener
+    current = 0.0
+    waits = []
+
+    def wait(timeout=None):
+        nonlocal current
+        if timeout is not None:
+            waits.append(timeout)
+            current += timeout
+            raise subprocess.TimeoutExpired("listener", timeout)
+        return -9
+
+    def sleep(seconds):
+        nonlocal current
+        current += seconds
+
+    listener.wait.side_effect = wait
+    monkeypatch.setattr(utils.time, "monotonic", lambda: current)
+    monkeypatch.setattr(utils.time, "sleep", sleep)
+    supervisor.stop_started_services()
+
+    assert len(waits) == 1 and 0 < waits[0] < 3
+    listener.kill.assert_called_once()
+    assert not root.exists()
+
+
 def test_reaper_thread_start_failure_leaves_scratch_queued(tmp_path, monkeypatch):
     supervisor = _supervisor(tmp_path, {})
     retired = tmp_path / "generation"

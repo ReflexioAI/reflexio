@@ -17,6 +17,7 @@ import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 NATIVE_SCRATCH_PREFIX = "reflexio-native-cli-"
 _NATIVE_LAUNCH_PENDING = "native-launch-{}.pending"
+PRELAUNCH_REJECTED = 75
 
 
 def private_scratch_root(root: Path) -> os.stat_result:
@@ -104,7 +106,10 @@ def retire_embedded_scratch(root: Path) -> bool:
                             break
                         leases.enter_context(lease)
                     else:
-                        if any(attempt.glob(_NATIVE_LAUNCH_PENDING.format("*"))):
+                        if any(
+                            fnmatchcase(entry.name, _NATIVE_LAUNCH_PENDING.format("*"))
+                            for entry in attempt.iterdir()
+                        ):
                             # With both available leases held and the listener
                             # gone, no remaining owner can confirm this launch.
                             retained = True
@@ -222,27 +227,28 @@ def _run(
 
 def native_cli_main(
     directory_name: str, counter: int, deadline: float, supervised: bool = False
-) -> None:
+) -> int | None:
     """Publish a terminal receipt only after native exit and stream retirement."""
     directory = Path(directory_name)
     if supervised:
         lease = try_scratch_lease(directory, "broker")
         if lease is None:
-            return
+            return PRELAUNCH_REJECTED
         with lease:
             # Cleanup may have won admission while this helper was starting.
-            if directory.is_dir():
-                _execute_cli_request(directory, counter, deadline, supervised=True)
-        return
-    _execute_cli_request(directory, counter, deadline, supervised=False)
+            return _execute_cli_request(directory, counter, deadline, supervised=True)
+    return _execute_cli_request(directory, counter, deadline, supervised=False)
 
 
 def _execute_cli_request(
     directory: Path, counter: int, deadline: float, *, supervised: bool
-) -> None:
+) -> int | None:
     uncertain = directory / _NATIVE_LAUNCH_PENDING.format(counter)
     if supervised:
-        uncertain.touch(exist_ok=False)
+        try:
+            uncertain.touch(exist_ok=False)
+        except OSError:
+            return PRELAUNCH_REJECTED
     execution = _NativeExecution()
     try:
         with (directory / f"request-{counter}.pickle").open("rb") as stream:
@@ -262,13 +268,16 @@ def _execute_cli_request(
         # Keep the real handle reachable. Interrupting this wait exits without
         # a terminal receipt, so the parent still retains admission and files.
         threading.Event().wait()
-        return
+        return None
     _publish(directory / f"retired-{counter}.pickle", (counter, status, result))
     if supervised:
         uncertain.unlink()
+    return None
 
 
 if __name__ == "__main__":
-    native_cli_main(
-        sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), len(sys.argv) == 5
+    sys.exit(
+        native_cli_main(
+            sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), len(sys.argv) == 5
+        )
     )

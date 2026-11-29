@@ -821,8 +821,12 @@ class _ServiceSupervisor:
             with contextlib.suppress(OSError):
                 proc.terminate()
         deadline = time.monotonic() + 3.0
+        child_deadline = deadline
+        if liveness is not None and liveness.scratch_root is not None:
+            # Keep one existing monitor interval for cleanup after a forced stop.
+            child_deadline -= _SERVICE_MONITOR_POLL_INTERVAL_SECS
         for proc in self.processes.values():
-            remaining = max(0, deadline - time.monotonic())
+            remaining = max(0, child_deadline - time.monotonic())
             try:
                 proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:

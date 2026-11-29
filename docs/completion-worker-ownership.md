@@ -46,11 +46,13 @@ removed it and can retry a disappearing directory within the attempt deadline.
 A completion and its native broker each hold their own guard while using the
 attempt directory. After the exact listener exits, the launcher removes an
 attempt when both guards are available and the broker has confirmed native
-process and stream retirement. A retained pending marker keeps the files
-when native exit is unconfirmed. A delayed broker cannot recreate a
+process and stream retirement. A broker that rejects before launching can
+release admission with a dedicated exit status. A pending marker keeps the
+files when native exit is unconfirmed or the marker cannot be checked. A delayed broker cannot recreate a
 retired lease. One background cleanup pass at a time keeps scratch I/O
 off the listener watchdog. Supervised attempt files have no automatic
-Python exit cleanup. Shutdown retries held scratch within its existing deadline.
+Python exit cleanup. Shutdown reserves part of its existing deadline for cleanup
+after a forced stop and retries any held leases that may still clear.
 Attempts whose leases remain held or whose retirement is unconfirmed can stay
 on disk.
 
