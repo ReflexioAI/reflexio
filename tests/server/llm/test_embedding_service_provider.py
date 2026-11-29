@@ -29,6 +29,7 @@ class _Response:
         self.status_code = status_code
         self.request = httpx.Request("GET", "http://inference/health")
         self.text = str(body)
+        self.headers = httpx.Headers()
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
@@ -237,6 +238,61 @@ def test_embedding_request_sizes_use_the_cached_receiver_contract(
             [float(i)] for i in range(40)
         ]
     assert posted == expected
+
+
+def test_explicit_model_learns_batch_guidance_without_health(monkeypatch):
+    from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
+
+    _reset_cache(monkeypatch)
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "local_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://explicit-receiver")
+    monkeypatch.delenv(
+        "REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", raising=False
+    )
+    model = "local/minilm-l6-v2"
+    texts = [str(index) for index in range(12)]
+    posted = []
+    advertise = True
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        payload = json.loads(request.content)
+        batch = payload["input"]
+        posted.append((payload["model"], payload["priority"], len(batch)))
+        return httpx.Response(
+            200,
+            headers={PREFERRED_EMBEDDING_BATCH_SIZE_HEADER: "4"} if advertise else {},
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(text)]}
+                    for index, text in enumerate(batch)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        expected = [[float(index)] for index in range(12)]
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted == [(model, "bulk", 12)]
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted[1:] == [(model, "bulk", 4)] * 3
+        assert get_service_embeddings(texts, model=model, purpose="query") == expected
+        assert posted[-1] == (model, "interactive", 12)
+        other = "local/independent"
+        assert get_service_embeddings(texts, model=other) == expected
+        assert posted[-1] == (other, "bulk", 12)
+        monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", "5")
+        before = len(posted)
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted[before:] == [(model, "bulk", size) for size in (5, 5, 2)]
+        monkeypatch.delenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST")
+        advertise = False
+        before = len(posted)
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted[before:] == [(model, "bulk", 4)] * 3
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted[-1] == (model, "bulk", 12)
 
 
 def test_cached_capability_keeps_independent_immutable_batch_guidance():

@@ -18,6 +18,7 @@ from collections import deque
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from ipaddress import ip_address
 from time import monotonic
 from types import MappingProxyType
@@ -27,7 +28,9 @@ from urllib.parse import urlsplit
 import httpx
 
 from reflexio.embedding_requests import (
+    PREFERRED_EMBEDDING_BATCH_SIZE_HEADER,
     embedding_request_max_texts,
+    parse_preferred_embedding_batch_size_header,
     parse_preferred_embedding_batch_sizes,
     rejected_embedding_input_limit,
 )
@@ -641,6 +644,12 @@ def validate_query_embedding_service(
     return query_url
 
 
+@lru_cache(maxsize=32)
+def _embedding_batch_guidance(_pid: int, _url: str, _model: str) -> dict[str, int]:
+    """Keep successful response advice scoped to the actual encoder route."""
+    return {}
+
+
 def get_service_embeddings(
     texts: list[str],
     *,
@@ -685,18 +694,25 @@ def get_service_embeddings(
     url = f"{base}/v1/embeddings"
     timeout = embedding_service_timeout_seconds(mode)
 
-    capabilities = _configured_model_cache.get((os.getpid(), base))
-    preferred = capabilities.preferred_embedding_batch_sizes if capabilities else None
-    if separate:
-        chunk_size = 1
-    elif preferred and _embedding_batch_is_interactive(texts, purpose):
-        chunk_size = embedding_request_max_texts(preferred.get("interactive"))
-    elif preferred and not any(_query_prefixed(text) for text in texts):
-        chunk_size = embedding_request_max_texts(preferred.get("bulk"))
-    else:
-        # Keep the established groups for mixed inputs. Moving a boundary
-        # across a prefix change can otherwise reclassify foreground work.
-        chunk_size = embedding_request_max_texts()
+    preferred = None
+    # Keep the established groups for mixed inputs. Moving a boundary
+    # across a prefix change can otherwise reclassify foreground work.
+    if not separate:
+        priority = None
+        if _embedding_batch_is_interactive(texts, purpose):
+            priority = "interactive"
+        elif not any(_query_prefixed(text) for text in texts):
+            priority = "bulk"
+        if priority is not None:
+            pid = os.getpid()
+            preferred = _embedding_batch_guidance(pid, url, model).get(priority)
+            if preferred is None:
+                capabilities = _configured_model_cache.get((pid, base))
+                if capabilities and capabilities.preferred_embedding_batch_sizes:
+                    preferred = capabilities.preferred_embedding_batch_sizes.get(
+                        priority
+                    )
+    chunk_size = 1 if separate else embedding_request_max_texts(preferred)
 
     embeddings: list[list[float]] = []
     receiver_limits: dict[str, int] = {}
@@ -888,6 +904,14 @@ def _request_embedding_vectors(
                     raise ValueError("Query worker returned invalid vectors")
                 increment("search.embedding.query_worker")
             time_left(timeout)
+            guidance = _embedding_batch_guidance(os.getpid(), url, payload["model"])
+            size = parse_preferred_embedding_batch_size_header(
+                response.headers.get(PREFERRED_EMBEDDING_BATCH_SIZE_HEADER)
+            )
+            if size is None:
+                guidance.pop(payload["priority"], None)
+            else:
+                guidance[payload["priority"]] = size
             return vectors
         except (
             httpx.ConnectError,
