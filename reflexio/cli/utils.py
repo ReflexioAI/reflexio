@@ -19,6 +19,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -454,13 +455,17 @@ class _EmbeddedServiceOutput:
         self.finished = False
         self.stream = sys.stdout
         self.encoding = getattr(self.stream, "encoding", None) or "utf-8"
-        # The daemon must not hold Python's buffered stdout lock at exit.
-        # Actual pipes use an independent raw descriptor. Test/redirected
-        # in-memory streams can still consume the same line interface.
-        try:
-            self.fd = os.dup(self.stream.fileno())
-        except (AttributeError, OSError):
-            self.fd = None
+        # Avoid Python's buffered stdout lock in the daemon. Keep the raw
+        # console adapter when present, including Windows Unicode output.
+        self.console = (
+            getattr(getattr(self.stream, "buffer", None), "raw", None)
+            if self.stream.isatty()
+            else None
+        )
+        self.fd: int | None = None
+        if self.console is None:
+            with contextlib.suppress(AttributeError, OSError):
+                self.fd = os.dup(self.stream.fileno())
         self.thread = threading.Thread(target=self._forward, daemon=True)
         try:
             self.thread.start()
@@ -495,16 +500,36 @@ class _EmbeddedServiceOutput:
             self.pending_bytes -= len(record)
             return record
 
+    def _write_record(self, record: bytes) -> None:
+        write_binary: Callable[[memoryview], int | None]
+        if self.fd is not None:
+            write_binary = partial(os.write, self.fd)
+        elif self.console is not None:
+            write_binary = self.console.write
+        else:
+            self.stream.write(record.decode(self.encoding))
+            self.stream.flush()
+            return
+
+        remaining = memoryview(record)
+        while remaining:
+            try:
+                sent = write_binary(remaining)
+            except BlockingIOError:
+                sent = None
+            if sent:
+                remaining = remaining[sent:]
+            else:
+                with self.changed:
+                    # Keep this record in order if the pipe becomes writable,
+                    # without spinning or making shutdown wait on the reader.
+                    if self.changed.wait_for(lambda: self.finished, timeout=0.05):
+                        return
+
     def _forward(self) -> None:
         try:
             while (record := self._take()) is not None:
-                if self.fd is None:
-                    self.stream.write(record.decode(self.encoding))
-                    self.stream.flush()
-                else:
-                    remaining = memoryview(record)
-                    while remaining:
-                        remaining = remaining[os.write(self.fd, remaining) :]
+                self._write_record(record)
         except OSError:
             # The child and its supervisor can continue without a log sink.
             pass

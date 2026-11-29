@@ -689,6 +689,79 @@ def test_embedded_output_does_not_wait_for_a_blocked_sink(monkeypatch):
     assert not output.thread.is_alive()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX nonblocking pipe regression")
+def test_embedded_output_resumes_after_a_nonblocking_pipe_fills(monkeypatch):
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    os.set_blocking(writer, False)
+
+    class Sink:
+        encoding = "utf-8"
+
+        def fileno(self):
+            return writer
+
+        def isatty(self):
+            return False
+
+    attempted = threading.Event()
+    real_write = os.write
+
+    def observe_write(fd, data):
+        try:
+            return real_write(fd, data)
+        except BlockingIOError:
+            attempted.set()
+            raise
+
+    try:
+        with pytest.raises(BlockingIOError):
+            while True:
+                real_write(writer, b"x" * 4096)
+        monkeypatch.setattr(utils.sys, "stdout", Sink())
+        monkeypatch.setattr(utils.os, "write", observe_write)
+        output = utils._EmbeddedServiceOutput()
+        try:
+            output.submit("first recovered record")
+            assert attempted.wait(timeout=1)
+            received = bytearray()
+            deadline = utils.time.monotonic() + 2
+            while b"first recovered record\n" not in received:
+                remaining = deadline - utils.time.monotonic()
+                assert remaining > 0 and select.select([reader], [], [], remaining)[0]
+                received.extend(os.read(reader, 8192))
+            assert output.thread.is_alive()
+        finally:
+            output.close()
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+def test_embedded_output_uses_the_raw_console_adapter(monkeypatch):
+    class Buffer:
+        raw = io.BytesIO()
+
+    class Console:
+        encoding = "utf-8"
+        buffer = Buffer()
+
+        def isatty(self):
+            return True
+
+        def fileno(self):
+            pytest.fail("the raw console adapter already owns the descriptor")
+
+    sink = Console()
+    monkeypatch.setattr(utils.sys, "stdout", sink)
+    output = utils._EmbeddedServiceOutput()
+    try:
+        output.submit("Ready — 日本語")
+    finally:
+        output.close()
+    assert sink.buffer.raw.getvalue().decode("utf-8") == "Ready — 日本語\n"
+
+
 def test_embedded_output_keeps_complete_long_records(monkeypatch):
     sink = io.StringIO()
     monkeypatch.setattr(utils.sys, "stdout", sink)
