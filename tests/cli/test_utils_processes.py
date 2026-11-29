@@ -19,6 +19,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -257,6 +258,266 @@ def _supervisor(tmp_path: Path, configs: dict[str, utils.ServiceConfig]):
         pidfile=tmp_path / "services.json",
         stop_request_paths={name: tmp_path / f"{name}.stop" for name in configs},
     )
+
+
+def test_retired_scratch_cannot_block_the_supervisor(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    supervisor = _supervisor(tmp_path, {})
+    entered = threading.Event()
+    release = threading.Event()
+    retired = tmp_path / "generation"
+    supervisor.retired_scratch.add(retired)
+    reaped = []
+
+    def reap(root):
+        reaped.append(root)
+        entered.set()
+        assert release.wait(5)
+        return True
+
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", reap)
+    supervisor.reap_retired_scratch()
+    worker = supervisor.scratch_reaper
+    assert worker is not None
+    try:
+        assert entered.wait(5)
+        supervisor.reap_retired_scratch()
+        assert supervisor.scratch_reaper is worker
+        assert reaped == [retired]
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    supervisor.reap_retired_scratch()
+    assert not supervisor.retired_scratch
+
+
+def test_reaper_backoff_is_per_generation(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    old = tmp_path / "held"
+    new = tmp_path / "new"
+    calls = []
+    now = 10.0
+    monkeypatch.setattr(utils.time, "monotonic", lambda: now)
+
+    def reap(root):
+        calls.append(root)
+        return root == new
+
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", reap)
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.retired_scratch.add(old)
+    supervisor.reap_retired_scratch()
+    worker = supervisor.scratch_reaper
+    assert worker is not None
+    worker.join(2)
+
+    supervisor.retired_scratch.add(new)
+    supervisor.reap_retired_scratch()
+    worker = supervisor.scratch_reaper
+    assert worker is not None
+    worker.join(2)
+    assert calls == [old, new]
+
+    now += 1
+    supervisor.reap_retired_scratch()
+    worker = supervisor.scratch_reaper
+    assert worker is not None
+    worker.join(2)
+    assert calls == [old, new, old]
+
+    now += 0.5
+    supervisor.reap_retired_scratch()
+    assert calls == [old, new, old]
+
+
+def test_shutdown_does_not_reap_scratch_when_listener_kill_fails(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    reaper = Mock()
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", reaper)
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.required_service = "listener"
+    listener = Mock(spec=subprocess.Popen)
+    listener.wait.side_effect = subprocess.TimeoutExpired("listener", 3)
+    listener.kill.side_effect = PermissionError("synthetic denied signal")
+    listener.poll.return_value = None
+    supervisor.processes["listener"] = listener
+    liveness = utils._ListenerLiveness.open()
+    liveness.scratch_root = tmp_path / "still-owned"
+    supervisor.listener_liveness = liveness
+
+    supervisor.stop_started_services()
+
+    assert not supervisor.retired_scratch
+    reaper.assert_not_called()
+
+
+def test_shutdown_reaps_new_root_after_previous_pass_finishes(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.required_service = "listener"
+    listener = Mock(spec=subprocess.Popen)
+    listener.poll.return_value = 0
+    supervisor.processes["listener"] = listener
+    liveness = utils._ListenerLiveness.open()
+    current = liveness.scratch_root = tmp_path / "current"
+    supervisor.listener_liveness = liveness
+    previous = tmp_path / "previous"
+    supervisor.retired_scratch.add(previous)
+    entered = threading.Event()
+    release = threading.Event()
+    reaped = []
+
+    def reap(root):
+        reaped.append(root)
+        if root == previous:
+            entered.set()
+            assert release.wait(5)
+        return True
+
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", reap)
+    supervisor.reap_retired_scratch()
+    old_worker = supervisor.scratch_reaper
+    assert old_worker is not None
+    original_join = old_worker.join
+
+    def release_and_join(timeout=None):
+        release.set()
+        original_join(timeout)
+
+    monkeypatch.setattr(old_worker, "join", release_and_join)
+    try:
+        assert entered.wait(5)
+        supervisor.stop_started_services()
+        assert reaped == [previous, current]
+    finally:
+        release.set()
+        original_join(5)
+
+
+def test_shutdown_retries_scratch_after_native_lease_releases(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
+    attempt.mkdir()
+    scratch.prepare_scratch_leases(attempt)
+    lease = scratch.try_scratch_lease(attempt, "broker")
+    assert lease is not None
+
+    real_reap = scratch.retire_embedded_scratch
+
+    def reap(retired):
+        settled = real_reap(retired)
+        if not lease.closed:
+            assert not settled and attempt.exists()
+            lease.close()
+        return settled
+
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", reap)
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.retired_scratch.add(root)
+    with lease:
+        supervisor.stop_started_services()
+    assert not root.exists()
+
+
+def test_forced_listener_stop_reserves_time_to_reap_scratch(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
+    attempt.mkdir()
+    scratch.prepare_scratch_leases(attempt)
+    lease = scratch.try_scratch_lease(attempt, "broker")
+    assert lease is not None
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.required_service = "listener"
+    liveness = utils._ListenerLiveness.open()
+    liveness.scratch_root = root
+    supervisor.listener_liveness = liveness
+    listener = Mock(spec=subprocess.Popen)
+    listener.poll.return_value = -9
+    supervisor.processes["listener"] = listener
+    current = 0.0
+    waits = []
+
+    def wait(timeout=None):
+        nonlocal current
+        if timeout is not None:
+            waits.append(timeout)
+            current += timeout
+            raise subprocess.TimeoutExpired("listener", timeout)
+        return -9
+
+    def sleep(seconds):
+        nonlocal current
+        current += seconds
+        if not lease.closed:
+            assert attempt.exists()
+            lease.close()
+
+    listener.wait.side_effect = wait
+    monkeypatch.setattr(utils.time, "monotonic", lambda: current)
+    monkeypatch.setattr(utils.time, "sleep", sleep)
+    with lease:
+        supervisor.stop_started_services()
+
+    assert len(waits) == 1 and 0 < waits[0] < 3
+    listener.kill.assert_called_once()
+    assert not root.exists()
+
+
+def test_reaper_thread_start_failure_leaves_scratch_queued(tmp_path, monkeypatch):
+    supervisor = _supervisor(tmp_path, {})
+    retired = tmp_path / "generation"
+    supervisor.retired_scratch.add(retired)
+    worker = Mock(spec=threading.Thread)
+    worker.start.side_effect = RuntimeError("synthetic exhausted thread quota")
+    monkeypatch.setattr(utils.threading, "Thread", Mock(return_value=worker))
+
+    supervisor.reap_retired_scratch()
+
+    assert supervisor.scratch_reaper is None
+    assert supervisor.retired_scratch == {retired}
+
+
+def test_listener_setup_failure_retires_scratch_through_shutdown(tmp_path, monkeypatch):
+    name = "backend"
+    service = utils.ServiceConfig(name, ["unused"], watch_listener_startup=True)
+    supervisor = _supervisor(tmp_path, {name: service})
+    supervisor.required_service = name
+    listener = Mock(spec=subprocess.Popen, stdout=object())
+    listener.poll.return_value = 0
+    bad_output_thread = Mock(spec=threading.Thread)
+    bad_output_thread.start.side_effect = RuntimeError(
+        "synthetic output thread failure"
+    )
+    monkeypatch.setattr(utils.tempfile, "tempdir", str(tmp_path))
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(utils.subprocess, "Popen", Mock(return_value=listener))
+        scoped.setattr(utils.threading, "Thread", Mock(return_value=bad_output_thread))
+        with pytest.raises(RuntimeError, match="synthetic output thread"):
+            supervisor.start_service(service)
+
+    assert supervisor.processes[name] is listener
+    assert supervisor.listener_liveness is not None
+    root = supervisor.listener_liveness.scratch_root
+    assert root is not None and root.is_dir()
+
+    supervisor.stop_started_services()
+
+    listener.wait.assert_called_once()
+    assert not root.exists()
 
 
 class TestSupervisorRespawn:

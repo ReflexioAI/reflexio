@@ -337,6 +337,7 @@ _SERVICE_READY_TIMEOUT_SECS = 60.0
 _LOCAL_INFERENCE_READY_TIMEOUT_SECS = 300.0
 _SERVICE_READY_POLL_INTERVAL_SECS = 0.1
 _SERVICE_MONITOR_POLL_INTERVAL_SECS = 0.5
+_SCRATCH_REAP_MAX_RETRY_SECS = 30.0
 _SERVICE_HEALTHY_WINDOW_SECS = 30.0
 _SERVICE_MAX_RAPID_FAILURES = 5
 _SERVICE_RESPAWN_DELAY_SECS = 2.0
@@ -386,6 +387,9 @@ class _ListenerLiveness:
     draining: bool = False
     kill_requested: bool = False
 
+    scratch_root: Path | None = None
+    scratch_identity: tuple[int, int] | None = None
+
     @classmethod
     def open(cls) -> _ListenerLiveness:
         transport = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -398,10 +402,24 @@ class _ListenerLiveness:
             raise
 
     def arguments(self) -> list[str]:
+        if self.scratch_root is None:
+            from reflexio.server.llm._native_cli_process import (
+                record_scratch_generation,
+            )
+
+            self.scratch_root = Path(tempfile.mkdtemp(prefix="reflexio-embedded-"))
+            identity = record_scratch_generation(self.scratch_root)
+            self.scratch_identity = (identity.st_dev, identity.st_ino)
+        if self.scratch_identity is None:
+            raise RuntimeError("Embedded scratch identity was not recorded")
         return [
             "--supervisor-heartbeat",
             str(self.transport.getsockname()[1]),
             self.generation.hex(),
+            "--supervisor-native-scratch",
+            str(self.scratch_root),
+            str(self.scratch_identity[0]),
+            str(self.scratch_identity[1]),
         ]
 
     def poll(self) -> bool:
@@ -619,6 +637,12 @@ class _ServiceSupervisor:
     required_service_starting: bool = False
     listener_startup: _ListenerStartup | None = None
     listener_liveness: _ListenerLiveness | None = None
+    retired_scratch: set[Path] = dataclasses.field(default_factory=set)
+    settled_scratch: set[Path] = dataclasses.field(default_factory=set)
+    scratch_reaper: threading.Thread | None = None
+    scratch_retry: dict[Path, tuple[float, float]] = dataclasses.field(
+        default_factory=dict
+    )
     embedded_output: _EmbeddedServiceOutput | None = None
 
     def report_starting(self, starting: bool) -> None:
@@ -713,11 +737,17 @@ class _ServiceSupervisor:
             thread.start()
             self.threads[svc.name] = thread
         except (OSError, RuntimeError):
+            if liveness is not None and proc is not None:
+                # Shutdown owns the exact child and its scratch after Popen.
+                raise
             self.processes.pop(svc.name, None)
             self.ready_events.pop(svc.name, None)
             if liveness is not None:
                 liveness.transport.close()
                 self.listener_liveness = None
+                if proc is None and liveness.scratch_root is not None:
+                    self.retired_scratch.add(liveness.scratch_root)
+                    self.reap_retired_scratch()
             if proc is not None:
                 with contextlib.suppress(OSError):
                     proc.terminate()
@@ -772,22 +802,90 @@ class _ServiceSupervisor:
             self.write_output(format_service_line(name, "listener startup timed out"))
             self.record_terminal_exit(name)
 
+    def reap_retired_scratch(self, *, shutdown: bool = False) -> None:
+        if self.scratch_reaper is not None and self.scratch_reaper.is_alive():
+            return
+        self.retired_scratch.difference_update(self.settled_scratch)
+        self.settled_scratch.clear()
+        now = time.monotonic()
+        roots = tuple(
+            root
+            for root in self.retired_scratch
+            if shutdown or now >= self.scratch_retry.get(root, (0.0, 0.0))[0]
+        )
+        if not roots:
+            return
+
+        from reflexio.server.llm._native_cli_process import retire_embedded_scratch
+
+        def reap() -> None:
+            for root in roots:
+                if retire_embedded_scratch(root):
+                    self.settled_scratch.add(root)
+                    self.scratch_retry.pop(root, None)
+                elif not shutdown:
+                    _, previous = self.scratch_retry.get(root, (0.0, 0.0))
+                    delay = min(
+                        max(_SERVICE_MONITOR_POLL_INTERVAL_SECS, previous * 2),
+                        _SCRATCH_REAP_MAX_RETRY_SECS,
+                    )
+                    self.scratch_retry[root] = (time.monotonic() + delay, delay)
+
+        worker = threading.Thread(target=reap, daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            # Cleanup is opportunistic. Keep the roots for the next attempt.
+            return
+        self.scratch_reaper = worker
+
     def stop_started_services(self) -> None:
-        if self.listener_liveness is not None:
-            self.listener_liveness.transport.close()
+        liveness = self.listener_liveness
+        if liveness is not None:
+            liveness.transport.close()
             self.listener_liveness = None
         for proc in self.processes.values():
             with contextlib.suppress(OSError):
                 proc.terminate()
-        deadline = time.time() + 3.0
+        deadline = time.monotonic() + 3.0
+        child_deadline = deadline
+        if liveness is not None and liveness.scratch_root is not None:
+            # Keep one existing monitor interval for cleanup after a forced stop.
+            child_deadline -= _SERVICE_MONITOR_POLL_INTERVAL_SECS
         for proc in self.processes.values():
-            remaining = max(0, deadline - time.time())
+            remaining = max(0, child_deadline - time.monotonic())
             try:
                 proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 with contextlib.suppress(OSError):
                     proc.kill()
                     proc.wait()
+        listener = self.processes.get(self.required_service or "")
+        if (
+            liveness is not None
+            and liveness.scratch_root is not None
+            and listener is not None
+            and listener.poll() is not None
+        ):
+            self.retired_scratch.add(liveness.scratch_root)
+        if self.scratch_reaper is not None:
+            self.scratch_reaper.join(timeout=max(0, deadline - time.monotonic()))
+        self.reap_retired_scratch(shutdown=True)
+        while self.retired_scratch:
+            remaining = max(0, deadline - time.monotonic())
+            if self.scratch_reaper is not None:
+                self.scratch_reaper.join(timeout=remaining)
+                if self.scratch_reaper.is_alive():
+                    break
+            if self.retired_scratch <= self.settled_scratch:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, _SERVICE_READY_POLL_INTERVAL_SECS))
+            if time.monotonic() >= deadline:
+                break
+            self.reap_retired_scratch(shutdown=True)
         for thread in self.threads.values():
             thread.join(timeout=1.0)
 
@@ -812,6 +910,8 @@ class _ServiceSupervisor:
                     self.required_service_stalls = 0
             liveness.transport.close()
             self.listener_liveness = None
+            if liveness.scratch_root is not None:
+                self.retired_scratch.add(liveness.scratch_root)
         self.write_output(format_service_line(name, f"exited with code {ret}"))
         del self.processes[name]
         self.threads.pop(name, None)
@@ -876,11 +976,12 @@ class _ServiceSupervisor:
                 self.start_service(self.service_configs[name], respawn=True)
                 self.write_current_pidfile()
             except (OSError, RuntimeError) as exc:
-                self.ready_events.pop(name, None)
-                proc = self.processes.pop(name, None)
-                if proc is not None:
-                    with contextlib.suppress(OSError):
-                        proc.terminate()
+                if name != self.required_service or self.listener_liveness is None:
+                    self.ready_events.pop(name, None)
+                    proc = self.processes.pop(name, None)
+                    if proc is not None:
+                        with contextlib.suppress(OSError):
+                            proc.terminate()
                 self.write_output(
                     format_service_line(name, f"respawn failed; marked degraded: {exc}")
                 )
@@ -998,6 +1099,7 @@ def run_services(
                 if ret is not None:
                     supervisor.handle_service_exit(name, ret)
             supervisor.check_required_listener()
+            supervisor.reap_retired_scratch()
             if supervisor.required_service_exit is not None:
                 break
             if supervisor.processes or supervisor.pending_respawns:

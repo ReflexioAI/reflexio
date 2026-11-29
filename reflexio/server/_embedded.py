@@ -7,6 +7,7 @@ import os
 import socket
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import uvicorn
 
@@ -73,6 +74,7 @@ def main() -> None:
         metavar=("PORT", "TOKEN"),
         help=argparse.SUPPRESS,
     )
+    parser.add_argument("--supervisor-native-scratch", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
     initialize_server_runtime()
     reject_removed_env(os.environ, canonical="services start")
@@ -83,6 +85,11 @@ def main() -> None:
         )
 
         configure_embedded_completion_workers()
+        if args.supervisor_native_scratch is not None:
+            from reflexio.server.llm._native_cli import use_embedded_scratch
+
+            path, device, inode = args.supervisor_native_scratch
+            use_embedded_scratch(Path(path), (int(device), int(inode)))
     config = uvicorn.Config(
         "reflexio.server.api:app",
         host=args.host,

@@ -26,12 +26,52 @@ from pathlib import Path
 from typing import Any
 
 from reflexio.server.llm._litellm_types import LLMHardTimeoutError
-from reflexio.server.llm._native_cli_process import _publish
+from reflexio.server.llm._native_cli_process import (
+    NATIVE_SCRATCH_PREFIX,
+    PRELAUNCH_REJECTED,
+    _publish,
+    ensure_scratch_generation,
+    prepare_embedded_scratch,
+    private_scratch_root,
+    remove_embedded_scratch,
+)
 from reflexio.server.llm._provider_concurrency import retain_current_provider_slot
 
 logger = logging.getLogger(__name__)
 NATIVE_CLI_REQUEST = "native_cli"
 _NATIVE_OWNER_SCRIPT = Path(__file__).with_name("_native_cli_process.py")
+_embedded_scratch: _EmbeddedScratch | None = None
+
+
+class _EmbeddedScratch:
+    def __init__(self, root: Path, identity: tuple[int, int] | None = None):
+        self.root = root
+        self.identity = identity
+        self.lock = threading.Lock()
+
+    def prepare(self, deadline: float) -> Path:
+        if not self.lock.acquire(
+            timeout=min(remaining_native_time(deadline), threading.TIMEOUT_MAX)
+        ):
+            raise LLMHardTimeoutError("Native CLI request deadline expired")
+        try:
+            try:
+                self.root.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            else:
+                created = private_scratch_root(self.root)
+                self.identity = (created.st_dev, created.st_ino)
+            identity = ensure_scratch_generation(self.root, self.identity)
+            self.identity = (identity.st_dev, identity.st_ino)
+        finally:
+            self.lock.release()
+        return prepare_embedded_scratch(self.root, identity)
+
+
+def use_embedded_scratch(root: Path, identity: tuple[int, int] | None = None) -> None:
+    global _embedded_scratch
+    _embedded_scratch = _EmbeddedScratch(root, identity)
 
 
 def native_owner_identity() -> dict[str, str]:
@@ -43,6 +83,7 @@ def native_owner_identity() -> dict[str, str]:
 class NativeCLIContext:
     directory: str
     response_socket: socket.socket
+    supervised: bool = False
 
 
 @dataclass
@@ -218,9 +259,23 @@ class NativeCLIOwner:
 
     def __init__(self, deadline: float):
         self.deadline = deadline
-        self._scratch = tempfile.TemporaryDirectory(prefix="reflexio-native-cli-")
-        self._sender, receiver = socket.socketpair()
-        self.context = NativeCLIContext(self._scratch.name, receiver)
+        embedded = _embedded_scratch
+        if embedded is None:
+            scratch = tempfile.TemporaryDirectory(prefix=NATIVE_SCRATCH_PREFIX)
+            attempt = Path(scratch.name)
+            self._remove_scratch = scratch.cleanup
+        else:
+            try:
+                attempt = embedded.prepare(deadline)
+            except FileNotFoundError:
+                attempt = embedded.prepare(deadline)
+            self._remove_scratch = lambda: remove_embedded_scratch(attempt)
+        try:
+            self._sender, receiver = socket.socketpair()
+        except BaseException:
+            self._remove_scratch()
+            raise
+        self.context = NativeCLIContext(str(attempt), receiver, embedded is not None)
         self._lock = threading.Lock()
         self._closed = False
         self._worker_exited = False
@@ -238,6 +293,7 @@ class NativeCLIOwner:
             run_embedded_completion,
             self.context.directory,
             self.context.response_socket,
+            self.context.supervised,
         )
 
     def send_embedded_input(self, payload: bytes) -> None:
@@ -306,7 +362,7 @@ class NativeCLIOwner:
             self._sender.close()
             self.context.response_socket.close()
             try:
-                self._scratch.cleanup()
+                self._remove_scratch()
             except OSError:
                 logger.exception("Native CLI scratch cleanup failed; owner retained")
             else:
@@ -390,16 +446,19 @@ class NativeCLIOwner:
             # The helper needs only stdlib: use the underlying interpreter, not
             # a venv redirector, and never re-execute an embedding app's main.
             python = vars(sys).get("_base_executable") or sys.executable
+            command = [
+                python,
+                "-I",
+                "-S",
+                str(_NATIVE_OWNER_SCRIPT),
+                self.context.directory,
+                str(counter),
+                repr(self.deadline),
+            ]
+            if self.context.supervised:
+                command.append("supervised")
             broker = subprocess.Popen(  # noqa: S603 — owned stdlib-only helper
-                [
-                    python,
-                    "-I",
-                    "-S",
-                    str(_NATIVE_OWNER_SCRIPT),
-                    self.context.directory,
-                    str(counter),
-                    repr(self.deadline),
-                ],
+                command,
                 stdin=subprocess.DEVNULL,
                 close_fds=True,
             )
@@ -407,7 +466,10 @@ class NativeCLIOwner:
             task.exit_confirmed = True
             raise
         task.process = broker
-        broker.wait()
+        returncode = broker.wait()
+        if self.context.supervised and returncode == PRELAUNCH_REJECTED:
+            task.exit_confirmed = True
+            raise RuntimeError("Native launch owner rejected the request before launch")
         receipt = Path(self.context.directory) / f"retired-{counter}.pickle"
         if not receipt.is_file():
             raise RuntimeError(
