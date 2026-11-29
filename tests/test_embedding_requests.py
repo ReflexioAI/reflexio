@@ -113,7 +113,10 @@ def test_recognizes_only_a_matching_input_list_length_rejection(
 
 
 @pytest.mark.parametrize("list_node", ["list[str]", "list[constrained-str]"])
-def test_accepts_only_the_expected_string_or_list_validation_alternatives(list_node):
+@pytest.mark.parametrize("string_node", ["str", "constrained-str"])
+def test_accepts_only_the_expected_string_or_list_validation_alternatives(
+    list_node, string_node
+):
     import json
 
     from reflexio.embedding_requests import rejected_embedding_input_limit
@@ -124,7 +127,7 @@ def test_accepts_only_the_expected_string_or_list_validation_alternatives(list_n
         "loc": ["body", "input", list_node],
         "ctx": {"field_type": "List", "max_length": 2, "actual_length": 3},
     }
-    scalar = {"type": "string_type", "loc": ["body", "input", "str"]}
+    scalar = {"type": "string_type", "loc": ["body", "input", string_node]}
     for detail in ([scalar, issue], [issue, scalar]):
         assert rejected_embedding_input_limit(json.dumps({"detail": detail}), 3) == 2
     item_issue = {**issue, "loc": [*issue["loc"], 0]}

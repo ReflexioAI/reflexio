@@ -43,33 +43,34 @@ def rejected_embedding_input_limit(body: str, sent_count: int) -> int | None:
         return None
     location = ["body", "input"]
     issue = detail[0]
+    scalar_location = None
     if len(detail) == 2:
-        # Exclusive string-or-list validation rejects the scalar alternative
-        # for the submitted array. No other simultaneous errors are allowed.
-        scalar_location = [*location, "str"]
-        if isinstance(detail[1], dict) and detail[1].get("loc") == scalar_location:
-            scalar, issue = detail[1], detail[0]
-        else:
-            scalar, issue = detail
+        # The submitted array cannot satisfy the string alternative. Use the
+        # error type and input path, independent of Pydantic's schema labels.
+        scalar, issue = detail
+        if isinstance(issue, dict) and issue.get("type") == "string_type":
+            scalar, issue = issue, scalar
+        if not isinstance(scalar, dict) or scalar.get("type") != "string_type":
+            return None
+        scalar_location = scalar.get("loc")
         if (
-            not isinstance(scalar, dict)
-            or scalar.get("type") != "string_type"
-            or scalar.get("loc") != scalar_location
+            not isinstance(scalar_location, list)
+            or len(scalar_location) != 3
+            or scalar_location[:2] != location
+            or not isinstance(scalar_location[2], str)
         ):
             return None
     if not isinstance(issue, dict) or issue.get("type") != "too_long":
         return None
     error_location = issue.get("loc")
-    if len(detail) == 2:
-        # Pydantic labels the list alternative with its item schema. An
-        # extra index would locate an item rather than the submitted list.
+    if scalar_location is not None:
+        # An extra index would locate an item rather than the submitted list.
         if (
             not isinstance(error_location, list)
             or len(error_location) != 3
             or error_location[:2] != location
             or not isinstance(error_location[2], str)
-            or not error_location[2].startswith("list[")
-            or not error_location[2].endswith("]")
+            or error_location == scalar_location
         ):
             return None
     elif error_location != location:
