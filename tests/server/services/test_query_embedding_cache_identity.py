@@ -32,6 +32,7 @@ def embed(storage, query):
 @pytest.fixture(autouse=True)
 def isolated_cache(monkeypatch):
     search._embedding_cache.clear()
+    monkeypatch.setattr(search, "_embedding_cache_next_pressure_check", 0.0)
     monkeypatch.setattr(search, "_EMBEDDING_CACHE_TTL_SECONDS", 300)
     monkeypatch.setattr(search, "available_memory_for_optional_work", lambda: 1_000_000)
     yield
@@ -147,6 +148,69 @@ def test_pressure_releases_cached_vectors_and_serves_uncached(monkeypatch):
     assert not search._embedding_cache
     assert embed(owner, "warm") == [1.0, 0.0]
     assert owner.calls == [("warm", "query"), ("cold", "query"), ("warm", "query")]
+
+
+@pytest.mark.parametrize("response", ["hit", "empty"])
+def test_pressure_reclaims_without_successful_admission(monkeypatch, response):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    samples = []
+    room = [1_000_000]
+
+    def sample():
+        samples.append(clock[0])
+        return room[0]
+
+    monkeypatch.setattr(search, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(search, "available_memory_for_optional_work", sample)
+    storage = RecordingStorage([1.0, 0.0])
+    assert embed(storage, "warm") == [1.0, 0.0]
+    for _ in range(10):
+        assert embed(storage, "warm") == [1.0, 0.0]
+    assert samples == [0.0]
+
+    room[0] = 0
+    clock[0] = 2.0
+    storage.result = []
+    if response == "hit":
+        assert embed(storage, "warm") == [1.0, 0.0]
+        assert storage.calls == [("warm", "query")]
+    else:
+        assert embed(storage, "missing") == []
+    assert not search._embedding_cache
+    assert samples == [0.0, 2.0]
+
+
+def test_cache_hit_can_finish_while_pressure_sample_is_waiting(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    sample_started, release_sample = Event(), Event()
+    monkeypatch.setattr(search, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    storage = RecordingStorage([1.0, 0.0])
+    assert embed(storage, "warm") == [1.0, 0.0]
+    clock[0] = 2.0
+
+    def sample():
+        sample_started.set()
+        assert release_sample.wait(2.0)
+        return 0
+
+    monkeypatch.setattr(search, "available_memory_for_optional_work", sample)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(embed, storage, "warm")
+        try:
+            assert sample_started.wait(2.0)
+            second = executor.submit(embed, storage, "warm")
+            assert second.result(timeout=2.0) == [1.0, 0.0]
+        finally:
+            release_sample.set()
+        assert first.result(timeout=2.0) == [1.0, 0.0]
+    assert storage.calls == [("warm", "query")]
+    assert not search._embedding_cache
 
 
 def test_oversize_vector_does_not_evict_a_useful_entry(monkeypatch):
