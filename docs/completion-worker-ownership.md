@@ -46,7 +46,8 @@ completion payload, including routing rules and the loaded limits that
 LiteLLM preserves separately from runtime model registrations. The child
 restores the listener’s accepted catalog through the installed implementation
 without revalidating its normalized rows as a new fetch. Provider memberships
-include removals from the bundled catalog. The child reuses the configured tracing
+include removals from the bundled catalog. A refresh observed during capture
+causes a retry within the same completion deadline. The child reuses the configured tracing
 policy and qualified capability fallback before dispatch. Private calls
 continue to suppress provider observability. This adds no caller setting.
 

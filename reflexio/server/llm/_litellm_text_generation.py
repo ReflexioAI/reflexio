@@ -739,7 +739,7 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
         from reflexio.server.llm._embedded_completion import capture_embedded_call
 
         process_context = multiprocessing.get_context("spawn")
-        payload = capture_embedded_call(params)
+        payload = capture_embedded_call(params, deadline)
         native_owner = NativeCLIOwner(deadline)
         process, result_queue = native_owner.create_embedded_worker(
             process_context, payload

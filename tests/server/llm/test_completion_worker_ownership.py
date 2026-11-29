@@ -201,6 +201,74 @@ def test_embedded_catalog_preserves_provider_rows_and_rules(monkeypatch):
     assert restored[4]["model_list_set"] == litellm.model_list_set
 
 
+def test_embedded_catalog_retries_across_a_concurrent_publication(monkeypatch):
+    from litellm.litellm_core_utils import fallback_generalizations as generalizations
+    from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+
+    from reflexio.server.llm._embedded_completion import capture_embedded_call
+    from reflexio.server.llm._litellm_subprocess import litellm
+
+    before = {"gpt-4o": {"max_input_tokens": 100}}
+    after = {"gpt-4o": {"max_input_tokens": 200}}
+    initial_rules: list[dict] = []
+    updated_rules = [
+        {"pattern": "^probe-", "model_info": {"litellm_provider": "openai"}}
+    ]
+    current = SimpleNamespace(loaded=before, rules=initial_rules)
+    capturing_rules = threading.Event()
+    updated = threading.Event()
+    monkeypatch.setattr(litellm, "model_cost", before)
+    monkeypatch.setattr(
+        GetModelCostMap, "loaded_model_cost_map", lambda: current.loaded
+    )
+
+    def capture_rules():
+        if not capturing_rules.is_set():
+            capturing_rules.set()
+            assert updated.wait(2)
+        return current.rules
+
+    monkeypatch.setattr(
+        generalizations, "get_fallback_generalization_rules", capture_rules
+    )
+
+    def publish():
+        if capturing_rules.wait(2):
+            current.loaded = after
+            litellm.model_cost = after
+            current.rules = updated_rules
+            updated.set()
+
+    loader = threading.Thread(target=publish)
+    loader.start()
+    try:
+        payload = capture_embedded_call({"model": "gpt-4o"}, time.monotonic() + 5)
+    finally:
+        loader.join(timeout=3)
+    assert not loader.is_alive()
+    snapshot = pickle.loads(payload)  # noqa: S301 — captured test transport
+    assert snapshot[1:4] == (after, after, updated_rules)
+
+
+def test_embedded_catalog_capture_respects_the_attempt_deadline(monkeypatch):
+    from litellm.litellm_core_utils import fallback_generalizations as generalizations
+
+    from reflexio.server.llm import _embedded_completion as embedded
+    from reflexio.server.llm._litellm_types import LLMHardTimeoutError
+
+    clock = iter((0.0, 5.0))
+    monkeypatch.setattr(
+        embedded,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None),
+    )
+    monkeypatch.setattr(
+        generalizations, "get_fallback_generalization_rules", lambda: []
+    )
+    with pytest.raises(LLMHardTimeoutError, match="capturing its catalog"):
+        embedded.capture_embedded_call({"model": "gpt-4o"}, 5.0)
+
+
 @pytest.fixture
 def provider_permit(monkeypatch):
     semaphore = threading.BoundedSemaphore(1)

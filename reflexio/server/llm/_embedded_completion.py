@@ -6,6 +6,7 @@ import os
 import pickle
 import socket
 import threading
+import time
 from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
 from typing import Any
@@ -31,7 +32,7 @@ def watch_embedded_listener() -> None:
     ).start()
 
 
-def capture_embedded_call(params: dict[str, Any]) -> bytes:
+def capture_embedded_call(params: dict[str, Any], deadline: float) -> bytes:
     """Send the listener's catalog and routing state together with the request."""
     import litellm
     from litellm.litellm_core_utils.fallback_generalizations import (
@@ -39,27 +40,51 @@ def capture_embedded_call(params: dict[str, Any]) -> bytes:
     )
     from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 
-    loaded = {
-        key: dict(entry)
-        for key, entry in GetModelCostMap.loaded_model_cost_map().items()
-    }
-    memberships = {
-        name: models.copy()
-        for name, models in vars(litellm).items()
-        if isinstance(models, set)
-        and (name.endswith("_models") or name == "model_list_set")
-    }
-    return bytes(
-        ForkingPickler.dumps(
-            (
-                params,
-                loaded,
-                litellm.model_cost.copy(),
-                get_fallback_generalization_rules(),
-                memberships,
-                litellm.models_by_provider,
+    from reflexio.server.llm._litellm_types import LLMHardTimeoutError
+
+    while time.monotonic() < deadline:
+        loaded = GetModelCostMap.loaded_model_cost_map()
+        active = litellm.model_cost
+        rules = get_fallback_generalization_rules()
+        memberships = {
+            name: models.copy()
+            for name, models in vars(litellm).items()
+            if isinstance(models, set)
+            and (name.endswith("_models") or name == "model_list_set")
+        }
+        providers = {
+            name: models.copy() for name, models in litellm.models_by_provider.items()
+        }
+        rows = active.copy()
+        payload = bytes(
+            ForkingPickler.dumps(
+                (
+                    params,
+                    {key: dict(row) for key, row in loaded.items()},
+                    rows,
+                    rules,
+                    memberships,
+                    providers,
+                )
             )
         )
+        # LiteLLM can publish a refreshed catalog after startup. Do not freeze
+        # fields taken from opposite sides of that publication in one child.
+        if (
+            loaded is GetModelCostMap.loaded_model_cost_map()
+            and active is litellm.model_cost
+            and rules is get_fallback_generalization_rules()
+            and rows == active
+            and providers == litellm.models_by_provider
+            and all(
+                getattr(litellm, name) == captured
+                for name, captured in memberships.items()
+            )
+        ):
+            return payload
+        time.sleep(0)
+    raise LLMHardTimeoutError(
+        "LLM request deadline expired while capturing its catalog"
     )
 
 
