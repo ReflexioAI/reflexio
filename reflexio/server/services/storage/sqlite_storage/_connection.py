@@ -133,6 +133,10 @@ _bounded_search_reads: ContextVar[bool] = ContextVar(
 )
 
 
+def _bounded_search_scope() -> search_runtime.SearchScope | None:
+    return search_runtime.current() if _bounded_search_reads.get() else None
+
+
 class SQLiteConnectionMixin:
     """Connection ownership, the commit scope and low-level query helpers."""
 
@@ -347,7 +351,7 @@ class SQLiteConnectionMixin:
 
     @contextlib.contextmanager
     def _read_connection(self) -> Generator[None, None, None]:
-        scope = search_runtime.current() if _bounded_search_reads.get() else None
+        scope = _bounded_search_scope()
         if scope is None or scope.deadline is None:
             with self._lock:
                 yield

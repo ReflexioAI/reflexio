@@ -12,8 +12,8 @@ from typing import Any
 from reflexio.models.config_schema import (
     SearchMode,
 )
-from reflexio.server import search_runtime
 
+from ._connection import _bounded_search_scope
 from ._row_mappers import _json_loads
 
 logger = logging.getLogger(__name__)
@@ -139,9 +139,11 @@ def _rank_unicode_lexical_rows(
     limit: int,
 ) -> list[Any]:
     """Rank an already-bounded indexed candidate set by query-term coverage."""
+    scope = _bounded_search_scope()
     scored: list[tuple[float, int, Any]] = []
     for index, row in enumerate(rows):
-        search_runtime.checkpoint()
+        if scope is not None:
+            scope.remaining(float("inf"))
         document = " ".join(str(row[column] or "") for column in text_columns)
         score = _unicode_lexical_score(document, query)
         if score > 0:
@@ -257,16 +259,19 @@ def _vector_rank_rows(
     Returns:
         Top ``match_count`` rows sorted by cosine similarity descending.
     """
+    scope = _bounded_search_scope()
     scored: list[tuple[Any, float]] = []
     for row in rows:
-        search_runtime.checkpoint()
+        if scope is not None:
+            scope.remaining(float("inf"))
         raw_emb = row["embedding"] if "embedding" in row.keys() else None  # noqa: SIM118
         emb = _json_loads(raw_emb) if raw_emb else None
         if emb:
             sim = _cosine_similarity(query_embedding, emb)
             scored.append((row, sim))
 
-    search_runtime.checkpoint()
+    if scope is not None:
+        scope.remaining(float("inf"))
     scored.sort(key=lambda x: x[1], reverse=True)
     # Diagnostic: log the full pre-cut score distribution so retrieval
     # misses are debuggable. Without this, the only signal callers see is
