@@ -992,7 +992,31 @@ class LineageGCScheduler(ThreadedScheduler):
             else:
                 self._evidence_attempts.pop(key, None)
 
+    def _continue_evidence_tick(self, pending: dict[str, set[str | None]]) -> None:
+        if self.org_id_provider is not None:
+            # Use the current authoritative roster, before opening tenant
+            # storage. If discovery raises, the bounded retry owns recovery.
+            eligible = set(self.org_id_provider())
+            for org_id in pending.keys() - eligible:
+                for project_id in pending.pop(org_id):
+                    self._record_evidence_result(org_id, project_id, False)
+        self._gc_tick(
+            list(pending),
+            max_workers=self._sweep_workers,
+            sweep_org=lambda org_id: self._continue_evidence(org_id, pending[org_id]),
+        )
+
     def _continue_evidence(self, org_id: str, projects: set[str | None]) -> None:
+        eligible = set(self._project_ids_for(org_id))
+        # An empty project roster can also represent a failed lookup. Preserve
+        # pending work without writing until the provider confirms eligibility.
+        if not eligible:
+            return
+        for project_id in projects - eligible:
+            self._record_evidence_result(org_id, project_id, False)
+        projects &= eligible
+        if not projects:
+            return
         try:
             ctx = self.request_context_factory(org_id)
         except Exception as exc:
@@ -1053,13 +1077,7 @@ class LineageGCScheduler(ThreadedScheduler):
                 )
         if pending and full_due is not None:
             try:
-                self._gc_tick(
-                    list(pending),
-                    max_workers=self._sweep_workers,
-                    sweep_org=lambda org_id: self._continue_evidence(
-                        org_id, pending[org_id]
-                    ),
-                )
+                self._continue_evidence_tick(pending)
             except Exception:
                 logger.exception("event=lineage_gc_retrieval_evidence_tick_failed")
             return self._evidence_wait(max(0.0, full_due - time.monotonic()))

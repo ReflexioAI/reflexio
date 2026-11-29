@@ -178,6 +178,9 @@ def test_evidence_follow_up_only_revisits_pending_projects(
     monkeypatch.setattr(
         scheduler, "_run_always_global_sweeps", lambda: global_sweeps.append(now)
     )
+    monkeypatch.setattr(
+        gc_scheduler, "_project_id_provider_hook", lambda _: ["project-1"]
+    )
     monkeypatch.setattr(gc_scheduler, "bind_work_scope", bind)
     monkeypatch.setattr(gc_scheduler, "sweep_retention_caps", sweep)
 
@@ -237,6 +240,29 @@ def test_unconfirmed_evidence_survives_a_full_tick_with_bounded_retries(
     now += retry
     assert scheduler._run_once() == retry
     assert continuations == [["48"]] * (budget + 1)
+
+
+def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
+    fanout_scheduler, monkeypatch
+):
+    orgs = ["48", "49"]
+    opened = []
+    build, _ = fanout_scheduler
+
+    def context(org_id):
+        opened.append(org_id)
+        return _ctx(org_id)
+
+    scheduler = build(orgs, factory=context)
+    monkeypatch.setattr(gc_scheduler, "_project_id_provider_hook", lambda _: ["kept"])
+    scheduler._record_evidence_result("48", "project", True)
+    scheduler._record_evidence_result("49", "removed", True)
+    orgs.remove("48")
+
+    scheduler._continue_evidence_tick({"48": {"project"}, "49": {"removed"}})
+
+    assert not opened
+    assert scheduler._evidence_wait(_DAY) == _DAY
 
 
 def test_a_straggler_failing_late_does_not_fail_the_next_tick(fanout_scheduler):
