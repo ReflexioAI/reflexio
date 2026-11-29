@@ -11,11 +11,11 @@ Covers:
 7. Version-based auto-invalidation: stale entries are evicted on next get
 """
 
-import importlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -299,10 +299,10 @@ class TestGetCacheStats:
     """Tests for get_cache_stats."""
 
     def test_returns_expected_keys(self):
-        """Stats dict contains current_size, max_size, and ttl_seconds."""
+        """Stats dict contains current_size, retained_bytes, and ttl_seconds."""
         stats = get_cache_stats()
         assert "current_size" in stats
-        assert "max_size" in stats
+        assert "retained_bytes" in stats
         assert "ttl_seconds" in stats
 
     def test_empty_cache_current_size_is_zero(self):
@@ -320,11 +320,8 @@ class TestGetCacheStats:
         get_reflexio("org-2")
         assert get_cache_stats()["current_size"] == 2
 
-    def test_max_size_matches_constant(self):
-        """max_size matches the module-level REFLEXIO_CACHE_MAX_SIZE constant."""
-        from reflexio.server.cache.reflexio_cache import REFLEXIO_CACHE_MAX_SIZE
-
-        assert get_cache_stats()["max_size"] == REFLEXIO_CACHE_MAX_SIZE
+    def test_empty_cache_retains_no_weight(self):
+        assert get_cache_stats()["retained_bytes"] == 0
 
     def test_ttl_matches_constant(self):
         """ttl_seconds reports the independent instance turnover bound."""
@@ -473,39 +470,102 @@ class TestVersionBasedInvalidation:
 
 
 # =============================================================================
-# Env-tunable cache max size
+# Memory-pressure admission and resizing
 # =============================================================================
 
 
-def test_cache_max_size_env_override(monkeypatch: pytest.MonkeyPatch):
-    """REFLEXIO_CACHE_MAX_SIZE is read from the environment at import time."""
-    import reflexio.server.cache.reflexio_cache as cache_mod
+def test_admission_and_project_growth_respect_available_bytes(monkeypatch):
+    from reflexio.models.config_schema import Config
+    from reflexio.server.cache import reflexio_cache as cache
 
-    monkeypatch.setenv("REFLEXIO_CACHE_MAX_SIZE", "400")
-    try:
-        cache_mod = importlib.reload(cache_mod)
-        assert cache_mod.REFLEXIO_CACHE_MAX_SIZE == 400
-        assert cache_mod.get_cache_stats()["max_size"] == 400
-    finally:
-        # Restore the module-global cache to its default sizing so the
-        # resized cache doesn't leak into other tests.
-        monkeypatch.delenv("REFLEXIO_CACHE_MAX_SIZE", raising=False)
-        importlib.reload(cache_mod)
+    available = [100_000]
+    monkeypatch.setattr(
+        cache, "available_memory_for_optional_work", lambda: available[0]
+    )
+    created = []
+
+    def build(**_kwargs):
+        instance = _stub_reflexio(("db", 1))
+        config = Config(storage_config=None)
+        cfg = instance.request_context.configurator
+        cfg.retained_configurations.return_value = (config,)
+        created.append(instance)
+        return instance
+
+    monkeypatch.setattr(cache, "Reflexio", build)
+    first = get_reflexio("org")
+    entry = cache._reflexio_cache[("org", None)]
+    expires = entry.expires_at
+    cfg = cast(MagicMock, first.request_context.configurator)
+    (org_config,) = cfg.retained_configurations.return_value
+    listener = cfg.set_retention_listener.call_args.args[0]
+    small = org_config.model_copy(update={"agent_context_prompt": "a" * 2048})
+    cfg.retained_configurations.return_value = (org_config, small)
+    before = get_cache_stats()["retained_bytes"]
+    listener()
+    assert before < get_cache_stats()["retained_bytes"] <= available[0]
+    assert cache._reflexio_cache[("org", None)].expires_at == expires
+
+    # The borrower can keep using its configuration after cache eviction.
+    big = org_config.model_copy(update={"agent_context_prompt": "a" * available[0]})
+    cfg.retained_configurations.return_value = (org_config, big)
+    listener()
+    assert get_cache_stats()["current_size"] == 0
+    replacement = get_reflexio("org")
+    assert replacement is not first
+    assert cfg.retained_configurations.return_value[1] is big
+    listener()
+    assert get_reflexio("org") is replacement
+
+    available[0] = 0
+    assert get_reflexio("new") is created[-1]
+    assert get_cache_stats()["current_size"] == 0
+    assert get_cache_stats()["retained_bytes"] == 0
 
 
-def test_cache_max_size_defaults_to_512(monkeypatch: pytest.MonkeyPatch):
-    """Without the env var set, the max size falls back to 512.
+def test_stalled_overlay_sizing_does_not_hold_cache_lock_or_replace_new_weight(
+    monkeypatch,
+):
+    from reflexio.models.config_schema import Config
+    from reflexio.server.cache import reflexio_cache as cache
 
-    512 = 100 (outbox scheduler page) + 100 (incremental aggregation
-    page) + request-path headroom. Below the schedulers' combined
-    working set, fleet sweeps would continuously evict warm
-    request-path entries.
-    """
-    import reflexio.server.cache.reflexio_cache as cache_mod
+    base = Config(storage_config=None)
+    old = base.model_copy(update={"agent_context_prompt": "a" * 3000})
+    newer = base.model_copy(update={"agent_context_prompt": "b" * 6000})
+    instance = _stub_reflexio(("db", 1))
+    cfg = instance.request_context.configurator
+    cfg.retained_configurations.return_value = (base,)
+    monkeypatch.setattr(cache, "Reflexio", lambda **_: instance)
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
+    assert get_reflexio("org") is instance
+    before = get_cache_stats()["retained_bytes"]
+    listener = cfg.set_retention_listener.call_args.args[0]
+    original_weight = cache._entry_weight
+    entered = threading.Event()
+    released = threading.Event()
 
-    monkeypatch.delenv("REFLEXIO_CACHE_MAX_SIZE", raising=False)
-    cache_mod = importlib.reload(cache_mod)
-    assert cache_mod.REFLEXIO_CACHE_MAX_SIZE == 512
+    def weight(key, entry, snapshots):
+        if snapshots[-1] is old:
+            entered.set()
+            assert released.wait(timeout=5)
+        return original_weight(key, entry, snapshots)
+
+    monkeypatch.setattr(cache, "_entry_weight", weight)
+    cfg.retained_configurations.return_value = (base, old)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        stale = workers.submit(listener)
+        try:
+            assert entered.wait(timeout=5)
+            cfg.retained_configurations.return_value = (base, newer)
+            workers.submit(listener).result(timeout=2)
+            latest = get_cache_stats()["retained_bytes"]
+            assert latest > before
+        finally:
+            released.set()
+        stale.result(timeout=2)
+
+    assert get_cache_stats()["retained_bytes"] == latest
+    assert get_reflexio("org") is instance
 
 
 # =============================================================================

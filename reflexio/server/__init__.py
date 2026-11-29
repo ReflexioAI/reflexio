@@ -17,7 +17,7 @@ from reflexio.durable_learning_policy import (
     validate_discovery_timing_env,
 )
 from reflexio.pending_tool_policy import warn_retired_resume_timing
-from reflexio.removed_env import reject_removed_env
+from reflexio.removed_env import reject_removed_env, warn_retired_cache_capacity
 from reflexio.server.env_utils import env_str, env_truthy
 from reflexio.server.ops_log import OPS_LOGGER_NAME
 
@@ -540,6 +540,7 @@ def initialize_server_runtime() -> LoggingReport:
                 reflexio_home() / "data"
             )
             report = configure_logging(**resolve_logging_env())  # type: ignore[arg-type]
+            warn_retired_cache_capacity(os.environ)
             _runtime_state = _ServerRuntime(api_key, storage_path, report)
             return report
         finally:

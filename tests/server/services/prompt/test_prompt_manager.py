@@ -2,8 +2,10 @@
 Unit tests for PromptManager
 """
 
+import gc
 import tempfile
 from pathlib import Path
+from weakref import ref
 
 import pytest
 
@@ -194,6 +196,41 @@ class TestPromptManager:
         result1 = prompt_manager._get_prompt("test_prompt")
         result2 = prompt_manager._get_prompt("test_prompt")
         assert result1 is result2
+
+    def test_identical_prompt_assets_share_lifetime_without_hiding_edits(
+        self, prompt_manager, temp_prompt_bank
+    ):
+        peer = PromptManager(temp_prompt_bank)
+        initial = prompt_manager._get_prompt("test_prompt")
+        assert initial is not None
+        assert peer._get_prompt("test_prompt") is initial
+        assert initial.variables == ("variable1", "variable2")
+        with pytest.raises(ValueError, match="frozen"):
+            initial.content = "cannot modify shared content"
+        identity = peer.get_prompt_template_identity("test_prompt")
+
+        bank = Path(temp_prompt_bank) / "test_prompt"
+        _write_prompt_md(
+            bank,
+            "1.0.0",
+            "Edited prompt with {variable1}",
+            ["variable1"],
+            active=True,
+        )
+        assert peer._get_prompt("test_prompt") is initial
+        changed = PromptManager(temp_prompt_bank)._get_prompt("test_prompt")
+        assert changed is not None and changed is not initial
+        assert changed.variables == ("variable1",)
+        with pytest.raises(ValueError, match="Frozen prompt template drifted"):
+            peer.render_prompt_from_identity(
+                "test_prompt", {"variable1": "one", "variable2": "two"}, identity
+            )
+
+        prior = ref(initial)
+        prompt_manager._cache.clear()
+        del initial, peer
+        gc.collect()
+        assert prior() is None
 
     def test_version_override_bypasses_cache(self, temp_prompt_bank):
         """Test that explicit version requests bypass the cache."""
