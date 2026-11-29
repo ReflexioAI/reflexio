@@ -89,7 +89,9 @@ def wait_until(predicate: Callable[[], bool], timeout: float = 15.0) -> None:
 
 
 @pytest.fixture()
-def live() -> Iterator[LiveServer]:
+def live(monkeypatch: pytest.MonkeyPatch) -> Iterator[LiveServer]:
+    # Poll real receipts without making each case wait for the production cadence.
+    monkeypatch.setattr(playbooks, "_AGGREGATION_RECEIPT_POLL_SECONDS", 0.02)
     org_id = f"client-live-{uuid.uuid4().hex[:12]}"
     # The expensive-operation routes share one in-process rate limiter.
     limiter.reset()
@@ -529,7 +531,6 @@ def test_upgrades_promote_pending_rows(live):
 
 def test_run_playbook_aggregation_returns_blocking_result(live, monkeypatch):
     monkeypatch.setenv("DEPLOYMENT_MODE", "self_host")
-    monkeypatch.setattr(playbooks, "_AGGREGATION_RECEIPT_POLL_SECONDS", 0.02)
     scheduler = ensure_local_playbook_aggregation_scheduler(live.context)
     assert scheduler is not None
     try:
