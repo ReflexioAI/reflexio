@@ -46,7 +46,13 @@ def run_embedded_completion(
         import reflexio.provider_bootstrap  # noqa: F401
 
         # isort: split
-        from litellm.litellm_core_utils.get_model_cost_map import adopt_model_cost_map
+        from litellm.litellm_core_utils.fallback_generalizations import (
+            set_fallback_generalizations,
+        )
+        from litellm.litellm_core_utils.get_model_cost_map import (
+            GetModelCostMap,
+            adopt_model_cost_map,
+        )
 
         from reflexio.server.llm._litellm_subprocess import _litellm_completion_worker
         from reflexio.server.llm._model_compat import (
@@ -60,8 +66,10 @@ def run_embedded_completion(
         else:
             os.environ[catalog_setting] = prior_setting
 
-    params, catalog = pickle.loads(payload)  # noqa: S301 — owned spawn transport
-    adopt_model_cost_map(catalog)
+    params, loaded, active, rules = pickle.loads(payload)  # noqa: S301 — owned spawn transport
+    GetModelCostMap._snapshot_loaded_catalog(loaded)
+    set_fallback_generalizations(rules)
+    adopt_model_cost_map(active)
     ensure_model_capabilities(params["model"])
     if not params.get("reflexio_private_provider_io"):
         enable_configured_braintrust()
