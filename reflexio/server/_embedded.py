@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import contextlib
-import os
 import socket
 import time
 from collections.abc import Callable
@@ -11,7 +10,6 @@ from pathlib import Path
 
 import uvicorn
 
-from reflexio.removed_env import reject_removed_env
 from reflexio.server import initialize_server_runtime
 from reflexio.server.__main__ import _prepare_local_backend
 from reflexio.server.uvicorn_logging import UVICORN_LOG_CONFIG
@@ -77,7 +75,6 @@ def main() -> None:
     parser.add_argument("--supervisor-native-scratch", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
     initialize_server_runtime()
-    reject_removed_env(os.environ, canonical="services start")
     _prepare_local_backend(args.host, args.port, require_sqlite=True)
     if args.supervisor_heartbeat is not None:
         from reflexio.server.llm._litellm_text_generation import (

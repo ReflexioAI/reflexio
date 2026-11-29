@@ -29,6 +29,7 @@ from reflexio.server.services.lineage.gc_scheduler import (
     LineageGCScheduler,
     set_project_id_provider,
 )
+from reflexio.server.services.storage.retention_sweep import RetentionSweepResult
 
 _ORG = "org-1"
 
@@ -188,7 +189,7 @@ def test_project_sweep_failures_are_scoped_per_project(transient_failure_classif
         mp.setattr(
             gc_scheduler,
             "sweep_retention_caps",
-            lambda *_args: types.SimpleNamespace(failed=False),
+            lambda *_args: RetentionSweepResult(deleted=0),
         )
         scheduler._sweep_org(_ORG)
         scheduler._sweep_org(_ORG)

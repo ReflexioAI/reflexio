@@ -88,6 +88,67 @@ def test_a_disabled_limit_issues_no_probe(storage, granted_lock, anomalies):
     assert anomalies == []
 
 
+@pytest.mark.parametrize("outcome", [(0, True), None, RuntimeError("scan failed")])
+def test_retrieval_evidence_falls_back_only_when_index_is_pending(
+    storage, granted_lock, monkeypatch, outcome
+):
+    reclaim = (
+        MagicMock(side_effect=outcome)
+        if isinstance(outcome, Exception)
+        else MagicMock(return_value=outcome)
+    )
+    monkeypatch.setattr(
+        type(storage), "reclaim_orphaned_retrieval_logs", reclaim, raising=False
+    )
+    storage.count_retention_target_rows.return_value = 20
+    storage.delete_oldest_retention_target_rows.return_value = 4
+    with _limits(playbook_retrieval_logs=20):
+        result = sweep_retention_caps(_ORG, storage)
+    reclaim.assert_called_once_with(storage, limit=retention_sweep.AGE_ROWS_PER_TARGET)
+    if outcome is None:
+        assert result.deleted == 4
+        storage.delete_oldest_retention_target_rows.assert_called_once_with(
+            "playbook_retrieval_logs", 4
+        )
+    else:
+        assert result.deleted == 0
+        storage.delete_oldest_retention_target_rows.assert_not_called()
+    assert result.failed is isinstance(outcome, Exception)
+    assert result.evidence_pending is (
+        True if isinstance(outcome, tuple) else None if result.failed else False
+    )
+
+
+def test_evidence_continuation_does_not_run_other_retention_work(
+    storage, granted_lock, monkeypatch
+):
+    reclaim = MagicMock(return_value=(2, False))
+    monkeypatch.setattr(
+        type(storage), "reclaim_orphaned_retrieval_logs", reclaim, raising=False
+    )
+    with patch.object(retention_sweep, "get_row_retention_limits") as limits:
+        result = sweep_retention_caps(_ORG, storage, evidence_only=True)
+    reclaim.assert_called_once_with(storage, limit=retention_sweep.AGE_ROWS_PER_TARGET)
+    assert result == retention_sweep.RetentionSweepResult(2, evidence_pending=False)
+    limits.assert_not_called()
+    storage.count_retention_target_rows.assert_not_called()
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_transient_failure_leaves_evidence_progress_unconfirmed(
+    storage, granted_lock, monkeypatch, locked
+):
+    granted_lock.return_value.acquire_simple_lock.return_value = locked
+    reclaim = MagicMock(side_effect=RuntimeError("temporary scan failure"))
+    monkeypatch.setattr(
+        type(storage), "reclaim_orphaned_retrieval_logs", reclaim, raising=False
+    )
+    assert sweep_retention_caps(
+        _ORG, storage, evidence_only=True
+    ) == retention_sweep.RetentionSweepResult(0, failed=locked)
+    assert reclaim.call_count == int(locked)
+
+
 def test_a_count_below_the_limit_deletes_nothing(storage, granted_lock, anomalies):
     storage.count_retention_target_rows.return_value = 100
 

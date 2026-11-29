@@ -10,6 +10,7 @@ persistent outage there would need days of consecutive failures to page.
 import ast
 import inspect
 import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from reflexio.models.config_schema import LineageGCConfig
 from reflexio.server.services.lineage import gc_scheduler
 from reflexio.server.services.lineage.gc_scheduler import LineageGCScheduler
+from reflexio.server.services.storage.retention_sweep import RetentionSweepResult
 
 
 def _calls(node: ast.AST) -> set[str]:
@@ -129,6 +131,138 @@ def test_a_real_org_failure_still_takes_the_fast_retry(fanout_scheduler):
     scheduler = build(["good", "bad"], factory=factory)
 
     assert scheduler._run_once() == gc_scheduler._FAILED_TICK_RETRY_SECONDS
+
+
+def test_evidence_follow_up_only_revisits_pending_projects(
+    fanout_scheduler, monkeypatch
+):
+    build, _ = fanout_scheduler
+    scheduler = build(["48", "49"])
+
+    def continuation_context(org_id):
+        ctx = _ctx(org_id)
+        ctx.storage = object()
+        return ctx
+
+    scheduler.request_context_factory = continuation_context
+    now = 0.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(gc_scheduler, "time", clock)
+    full_sweeps = set()
+    followed = []
+    sweep_outcomes = iter(
+        (
+            RetentionSweepResult(0, failed=True),
+            RetentionSweepResult(deleted=1, evidence_pending=False),
+        )
+    )
+    global_sweeps = []
+
+    def full_sweep(org_id):
+        full_sweeps.add(org_id)
+        if org_id == "48":
+            scheduler._record_evidence_result(org_id, "project-1", True)
+
+    @contextmanager
+    def bind(scope):
+        followed.append((scope.org_id, scope.project_id))
+        yield
+
+    def sweep(org_id, storage, *, evidence_only):
+        assert org_id == "48"
+        assert storage is not None
+        assert evidence_only
+        return next(sweep_outcomes)
+
+    monkeypatch.setattr(scheduler, "_sweep_org", full_sweep)
+    monkeypatch.setattr(
+        scheduler, "_run_always_global_sweeps", lambda: global_sweeps.append(now)
+    )
+    monkeypatch.setattr(
+        gc_scheduler, "_project_id_provider_hook", lambda _: ["project-1"]
+    )
+    monkeypatch.setattr(gc_scheduler, "bind_work_scope", bind)
+    monkeypatch.setattr(gc_scheduler, "sweep_retention_caps", sweep)
+
+    retry = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    assert scheduler._run_once() == retry
+    assert full_sweeps == {"48", "49"}
+    assert not followed
+    full_sweeps.clear()
+    now += retry
+    assert scheduler._run_once() == retry
+    assert followed == [("48", "project-1")]
+    now += retry
+    assert scheduler._run_once() == _DAY - retry * 2
+    assert followed == [("48", "project-1"), ("48", "project-1")]
+    assert not full_sweeps
+    assert global_sweeps == [0.0]
+
+
+def test_unconfirmed_evidence_survives_a_full_tick_with_bounded_retries(
+    fanout_scheduler, monkeypatch
+):
+    build, _ = fanout_scheduler
+    scheduler = build(["48", "49"])
+    now = 0.0
+    monkeypatch.setattr(
+        gc_scheduler, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    )
+    full_sweeps = []
+    continuations = []
+
+    def tick(org_ids, *, max_workers, sweep_org=None):
+        assert max_workers == 2
+        if sweep_org is None:
+            full_sweeps.append(org_ids)
+            if len(full_sweeps) == 1:
+                scheduler._record_evidence_result("48", "project-1", True)
+            # Later full passes simulate a busy project lease: no confirmation.
+        else:
+            continuations.append(org_ids)
+            # Simulate fan-out saturation: the callback never gets a slot.
+
+    monkeypatch.setattr(scheduler, "_gc_tick", tick)
+    retry = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    budget = gc_scheduler._MAX_CONSECUTIVE_FAST_RETRIES
+
+    wait = scheduler._run_once()
+    for _ in range(budget):
+        assert wait == retry
+        now += wait
+        wait = scheduler._run_once()
+    assert continuations == [["48"]] * budget
+    assert wait == _DAY - retry * budget
+
+    now += wait
+    assert scheduler._run_once() == retry
+    assert full_sweeps == [["48", "49"]] * 2
+    now += retry
+    assert scheduler._run_once() == retry
+    assert continuations == [["48"]] * (budget + 1)
+
+
+def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
+    fanout_scheduler, monkeypatch
+):
+    orgs = ["48", "49"]
+    opened = []
+    build, _ = fanout_scheduler
+
+    def context(org_id):
+        opened.append(org_id)
+        return _ctx(org_id)
+
+    scheduler = build(orgs, factory=context)
+    monkeypatch.setattr(gc_scheduler, "_project_id_provider_hook", lambda _: ["kept"])
+    scheduler._record_evidence_result("48", "project", True)
+    scheduler._record_evidence_result("49", "removed", True)
+    orgs.remove("48")
+
+    scheduler._continue_evidence_tick({"48": {"project"}, "49": {"removed"}})
+
+    assert not opened
+    assert scheduler._evidence_wait(_DAY) == _DAY
 
 
 def test_a_straggler_failing_late_does_not_fail_the_next_tick(fanout_scheduler):

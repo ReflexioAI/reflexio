@@ -1068,6 +1068,16 @@ A backend with project credentials can use this one boundary to pin cleanup's
 credential and refuse an incompatible active transaction before any SQL,
 instead of relying on ambient defaults separately in every retention hook.
 
+Projects with a retrieval-evidence collector reclaim orphaned retrieval logs
+under this same lease. A ready collector owns the lifetime of retrieval logs,
+including during a transient scan failure. Older adapters and databases waiting
+on the cursor index inherit `REFLEXIO_OPERATIONAL_ROW_LIMIT`. Unfinished scans
+resume for affected projects between full sweeps. After the maintenance retry
+budget is spent without scan progress, the project waits for the next full sweep.
+Remove explicit values of
+`REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS` from launch environments. The
+blank shipped in older environment files is treated as unset.
+
 Cleanup's simple lock is acquired atomically and released only with its holder's
 token. If storage raises during release, the manager retains that token for an
 explicit retry. A definitive release result forgets the token, including when a

@@ -1,4 +1,5 @@
 import os
+from io import StringIO
 
 import pytest
 
@@ -67,6 +68,15 @@ def test_load_drops_blank_assignments(tmp_path, monkeypatch):
     assert os.getenv("BLANK") is None
     assert os.getenv("WS") is None
     assert os.environ["REAL"] == "value"
+
+
+def test_old_launch_file_can_keep_the_shipped_blank_retrieval_cap(monkeypatch):
+    key = "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS"
+    monkeypatch.delenv(key, raising=False)
+    env_loader._load_dotenv_pruned(StringIO(f"{key}=\n"))
+    assert key not in os.environ
+    with pytest.raises(ValueError, match=key):
+        env_loader._load_dotenv_pruned(StringIO(f"{key}=0\n"))
 
 
 def test_blank_assignment_does_not_clobber_process_env(tmp_path, monkeypatch):

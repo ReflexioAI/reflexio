@@ -5,7 +5,7 @@ import os
 import pytest
 
 from reflexio.cli import env_loader
-from reflexio.removed_env import REMOVED_ENV_ALIASES, reject_removed_env
+from reflexio.removed_env import REMOVED_ENV, REMOVED_ENV_ALIASES, reject_removed_env
 
 
 @pytest.fixture(autouse=True)
@@ -30,8 +30,15 @@ def test_old_process_target_fails_before_a_dotenv_target_is_loaded(
     assert "private-prod-target" not in str(error.value)
 
 
-@pytest.mark.parametrize("name", list(REMOVED_ENV_ALIASES))
-@pytest.mark.parametrize("value", ["", " ", "private-value"])
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        (record.name, value)
+        for record in REMOVED_ENV
+        for value in ("", " ", "private-value")
+        if value.strip() or not record.shipped_blank
+    ],
+)
 def test_removed_names_rejected_in_process_and_file(monkeypatch, tmp_path, name, value):
     with pytest.raises(ValueError, match=name):
         reject_removed_env({name: value})

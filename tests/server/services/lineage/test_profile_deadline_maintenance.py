@@ -2,7 +2,6 @@
 
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +20,7 @@ from reflexio.server.services.profile.lifecycle import (
     new_features,
 )
 from reflexio.server.services.profile.maintenance import purge_due_profile_payloads
+from reflexio.server.services.storage.retention_sweep import RetentionSweepResult
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 
 NOW = 2_000_000_000
@@ -72,7 +72,7 @@ def test_idle_deadline_payload_is_maintained_with_all_optional_gc_off(
     assert storage.profile_lifecycle_due_users(now=NOW - 1) == []
     monkeypatch.setattr(gc_scheduler.time, "time", lambda: NOW)
     monkeypatch.setattr(
-        gc_scheduler, "sweep_retention_caps", lambda *_: SimpleNamespace(failed=False)
+        gc_scheduler, "sweep_retention_caps", lambda *_: RetentionSweepResult(deleted=0)
     )
     cfg = Config(
         storage_config=StorageConfigSQLite(db_path=storage.db_path),
