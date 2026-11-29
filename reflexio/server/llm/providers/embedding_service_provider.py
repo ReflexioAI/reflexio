@@ -14,10 +14,12 @@ import math
 import os
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from ipaddress import ip_address
+from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -696,7 +698,7 @@ def _post_embedding_batch(
     purpose: Literal["document", "query"] = "document",
 ) -> list[list[float]]:
     """POST one bounded batch of texts to the embedding service."""
-    payload: dict[str, Any] = {"model": model, "input": texts}
+    payload: dict[str, Any] = {"model": model}
     if purpose == "query":
         payload["purpose"] = "query"
     interactive = (
@@ -714,25 +716,95 @@ def _post_embedding_batch(
     if dimensions:
         payload["dimensions"] = dimensions
 
+    deadline = monotonic() + timeout
+    splitting = False
+    pending = deque([texts])
+    embeddings: list[list[float]] = []
+    while pending:
+        chunk = pending.popleft()
+        try:
+            embeddings.extend(
+                _request_embedding_vectors(
+                    url,
+                    payload={**payload, "input": chunk},
+                    count=len(chunk),
+                    dimensions=dimensions,
+                    timeout=timeout,
+                    mode=mode,
+                    purpose=purpose,
+                    split_deadline=deadline if splitting else None,
+                )
+            )
+        except httpx.HTTPStatusError:
+            # Only an explicit, permanent size refusal reaches this handler.
+            # The receiver accepted no work from this batch. Children inherit
+            # its purpose and priority, and share the original batch deadline.
+            splitting = True
+            half = len(chunk) // 2
+            pending.appendleft(chunk[half:])
+            pending.appendleft(chunk[:half])
+    return embeddings
+
+
+def _request_embedding_vectors(
+    url: str,
+    *,
+    payload: dict[str, Any],
+    count: int,
+    dimensions: int | None,
+    timeout: float,
+    mode: EmbeddingProviderMode,
+    purpose: Literal["document", "query"],
+    split_deadline: float | None,
+) -> list[list[float]]:
+    def time_left(budget: float) -> float:
+        left = remaining(budget)
+        if split_deadline is not None:
+            left = min(left, split_deadline - monotonic())
+            if left <= 0:
+                raise EmbeddingUnavailableError(
+                    "Embedding request split deadline exceeded"
+                )
+        return left
+
     last_error: Exception | None = None
     for attempt in range(2):
         try:
-            checkpoint()
-            payload["timeout_ms"] = max(1, min(600_000, int(remaining(timeout) * 1000)))
+            time_left(timeout)
             from reflexio.server.llm.compute_admission import (
                 admit_external_compute,
                 record_compute_result,
             )
 
             admit_external_compute()
-            response = _http_client().post(
-                url, json=payload, timeout=remaining(timeout)
-            )
-            checkpoint()
+            client = _http_client()
+            left = time_left(timeout)
+            if split_deadline is None:
+                payload["timeout_ms"] = max(1, min(600_000, int(left * 1000)))
+                response = client.post(url, json=payload, timeout=left)
+            else:
+                # Serialize the potentially large input first. Only the small
+                # timeout field is appended after taking the worker budget.
+                encoded = json.dumps(
+                    payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode("utf-8")
+                worker_ms = max(1, min(600_000, int(time_left(timeout) * 1000)))
+                timeout_field = f',"timeout_ms":{worker_ms}}}'.encode("ascii")
+                request = client.build_request(
+                    "POST",
+                    url,
+                    content=b"".join((memoryview(encoded)[:-1], timeout_field)),
+                    headers={"Content-Type": "application/json"},
+                )
+                request.extensions["timeout"] = httpx.Timeout(
+                    time_left(timeout)
+                ).as_dict()
+                response = client.send(request)
+            time_left(timeout)
             response.raise_for_status()
             record_compute_result()
             body = response.json()
-            vectors = _ordered_embeddings_from_response(body.get("data"), len(texts))
+            vectors = _ordered_embeddings_from_response(body.get("data"), count)
             if purpose == "query" and query_embedding_service_url():
                 expected = (
                     dimensions
@@ -751,7 +823,7 @@ def _post_embedding_batch(
                 ):
                     raise ValueError("Query worker returned invalid vectors")
                 increment("search.embedding.query_worker")
-            checkpoint()
+            time_left(timeout)
             return vectors
         except (
             httpx.ConnectError,
@@ -771,9 +843,16 @@ def _post_embedding_batch(
                     attempt=attempt + 1,
                     max_attempts=2,
                 ):
-                    time.sleep(remaining(_EMBEDDING_RETRY_BACKOFF_SECONDS))
-                    checkpoint()
+                    time.sleep(time_left(_EMBEDDING_RETRY_BACKOFF_SECONDS))
+                    time_left(timeout)
         except (httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
+            if (
+                count > 1
+                and isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code == 413
+                and "retry-after" not in exc.response.headers
+            ):
+                raise
             # The server already received the request: a read timeout means it
             # is still encoding, and retrying would queue a second identical
             # encode behind the first and amplify load on an already-saturated
