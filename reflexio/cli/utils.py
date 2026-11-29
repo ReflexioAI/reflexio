@@ -351,6 +351,8 @@ class _ListenerStartup:
     migration_started: float | None = None
     last_poll: float | None = None
     observed_silence: float = 0.0
+    first_progress: float | None = None
+    stable_progress: bool = False
     draining: bool = False
 
     def observe(self, line: str, *, ready: bool = False) -> None:
@@ -358,8 +360,14 @@ class _ListenerStartup:
             if ready:
                 self.ready.set()
             if line == EMBEDDED_BACKEND_PROGRESS:
+                now = time.monotonic()
+                if self.first_progress is None:
+                    self.first_progress = now
+                self.stable_progress = (
+                    now - self.first_progress >= _SERVICE_HEALTHY_WINDOW_SECS
+                )
                 self.observed_silence = 0.0
-                self.last_poll = time.monotonic()
+                self.last_poll = now
             elif line == EMBEDDED_BACKEND_DRAINING:
                 self.draining = True
             elif line == SQLITE_MIGRATION_STARTED and self.migration_started is None:
@@ -471,6 +479,7 @@ class _ServiceSupervisor:
     shutting_down: bool = False
     required_service_exit: Literal["stopped", "failed"] | None = None
     required_service_unready_failures: int = 0
+    required_service_stalls: int = 0
     required_service_starting: bool = False
     listener_startup: _ListenerStartup | None = None
 
@@ -563,8 +572,22 @@ class _ServiceSupervisor:
                 and not self.stop_request_paths[name].exists()
                 and listener.liveness_expired(output_blocked=self.output_lock.locked())
             ):
+                # A replacement that stalls at its first tick outlives the
+                # rapid-crash window. Carry its fault budget across launches.
+                if listener.stable_progress:
+                    self.required_service_stalls = 0
+                self.required_service_stalls += 1
+                if self.required_service_stalls >= _SERVICE_MAX_RAPID_FAILURES:
+                    self.write_output(
+                        format_service_line(
+                            name, "repeated listener stalls; will not respawn"
+                        )
+                    )
+                    self.record_terminal_exit(name)
+                    return
+
                 # This handle belongs to the exact direct child being monitored.
-                # The ordinary exit path owns reaping and bounded respawns.
+                # The ordinary exit path owns reaping and respawning.
                 with contextlib.suppress(ProcessLookupError):
                     self.processes[name].kill()
                 self.write_output(

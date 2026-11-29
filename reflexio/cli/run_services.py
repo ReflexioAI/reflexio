@@ -24,7 +24,6 @@ from reflexio.cli.utils import (
     run_services,
 )
 from reflexio.inference_launch import ordinary_inference_launch
-from reflexio.startup_signals import EMBEDDED_BACKEND_PROGRESS
 
 logger = logging.getLogger(__name__)
 
@@ -461,8 +460,8 @@ def _execute(
                     str(ports["backend"]),
                 ],
                 env=local_worker_env(),
-                # The server reports its first event-loop tick after bind.
-                ready_marker=EMBEDDED_BACKEND_PROGRESS,
+                # Uvicorn completes lifespan before binding the socket.
+                ready_marker="Uvicorn running on",
                 watch_listener_startup=True,
             )
         )

@@ -536,32 +536,38 @@ def test_run_services_reaps_sibling_when_required_child_cannot_return(
 
 @pytest.mark.parametrize(
     ("message", "should_be_ready"),
-    [
-        (b"Application startup complete", False),
-        (b"Uvicorn running on", False),
-        (utils.EMBEDDED_BACKEND_PROGRESS.encode(), True),
-    ],
+    [(b"Application startup complete", False), (b"Uvicorn running on", True)],
 )
 def test_embedded_readiness_requires_the_listener(message, should_be_ready) -> None:
     process = _FakeProcess(pid=1000, polls_to_exit=None)
     process.stdout = io.BytesIO(message + b"\n")
     ready = threading.Event()
     utils._stream_output(
-        process.stdout,
-        "backend",
-        threading.Lock(),
-        ready,
-        utils.EMBEDDED_BACKEND_PROGRESS,
+        process.stdout, "backend", threading.Lock(), ready, "Uvicorn running on"
     )
     assert ready.is_set() is should_be_ready
 
 
+@pytest.mark.parametrize("all_replacements_stall", [False, True])
 def test_ready_embedded_child_without_event_loop_progress_is_replaced(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, all_replacements_stall
 ):
     pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
     monkeypatch.setattr(utils, "_SERVICE_HEALTHY_WINDOW_SECS", 2.0)
     attempts = []
+
+    class InlineReader:
+        def __init__(self, *, target, args, daemon):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+        def join(self, timeout):
+            pass
+
+    monkeypatch.setattr(utils.threading, "Thread", InlineReader)
 
     class Listener(_FakeProcess):
         def kill(self) -> None:
@@ -582,26 +588,34 @@ def test_ready_embedded_child_without_event_loop_progress_is_replaced(
 
     def limit_test(seconds):
         real_sleep(seconds)
-        if len(attempts) == 2:
+        if not all_replacements_stall and len(attempts) == 2:
             (tmp_path / "backend_8071.stop").touch()
-        if utils.time.monotonic() > 10:
+        if utils.time.monotonic() > 24:
             pytest.fail("watchdog never replaced the unresponsive listener")
 
     monkeypatch.setattr(utils.time, "sleep", limit_test)
-    utils.run_services(
-        [
-            utils.ServiceConfig(
-                name="backend",
-                command=["backend"],
-                ready_marker=utils.EMBEDDED_BACKEND_PROGRESS,
-                watch_listener_startup=True,
-            )
-        ],
-        {"backend": 8071},
-        required_service="backend",
-    )
 
-    assert len(attempts) == 2
+    def supervise():
+        utils.run_services(
+            [
+                utils.ServiceConfig(
+                    name="backend",
+                    command=["backend"],
+                    ready_marker="Uvicorn running on",
+                    watch_listener_startup=True,
+                )
+            ],
+            {"backend": 8071},
+            required_service="backend",
+        )
+
+    if all_replacements_stall:
+        with pytest.raises(RuntimeError, match="Required service backend stopped"):
+            supervise()
+        assert len(attempts) == utils._SERVICE_MAX_RAPID_FAILURES
+    else:
+        supervise()
+        assert len(attempts) == 2
     assert attempts[0].terminated
     assert not pidfile.exists()
 
@@ -612,6 +626,7 @@ def test_listener_progress_tolerates_delayed_sampling_and_drain(monkeypatch):
     monkeypatch.setattr(utils, "_SERVICE_HEALTHY_WINDOW_SECS", 2.0)
     listener = utils._ListenerStartup(deadline=0.0)
     listener.observe(utils.EMBEDDED_BACKEND_PROGRESS, ready=True)
+    assert not listener.stable_progress
 
     clock[0] += 600.0
     assert not listener.liveness_expired(output_blocked=False)
@@ -622,6 +637,7 @@ def test_listener_progress_tolerates_delayed_sampling_and_drain(monkeypatch):
         clock[0] += 0.5
         assert not listener.liveness_expired(output_blocked=False)
     listener.observe(utils.EMBEDDED_BACKEND_PROGRESS)
+    assert listener.stable_progress
     for _ in range(3):
         clock[0] += 0.5
         assert not listener.liveness_expired(output_blocked=False)
