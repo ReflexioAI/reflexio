@@ -111,6 +111,9 @@ _reflexio_cache: TLRUCache[CacheKey, _CacheEntry] = TLRUCache(
     getsizeof=lambda entry: entry.retained_bytes,
 )
 _reflexio_cache_lock = threading.Lock()
+# Managed processes without any file-backed context need no descriptor probe.
+_seen_file_backed_sqlite = False
+_SQLITE_WAL_FILE_COUNT = 3
 _REFLEXIO_CONSTRUCTION_LOCK_STRIPES = 64
 _reflexio_construction_locks = tuple(
     threading.Lock() for _ in range(_REFLEXIO_CONSTRUCTION_LOCK_STRIPES)
@@ -228,7 +231,7 @@ def _sqlite_retention_slots(entry: _CacheEntry) -> int | None:
         return None
     free_fds = available_file_descriptors()
     # A SQLite WAL context can hold the database, WAL and shared-memory file.
-    return free_fds // 3 if free_fds is not None else None
+    return free_fds // _SQLITE_WAL_FILE_COUNT if free_fds is not None else None
 
 
 def _collect_released_sqlite_connections(sqlite_slots: int | None) -> None:
@@ -239,31 +242,50 @@ def _collect_released_sqlite_connections(sqlite_slots: int | None) -> None:
         gc.collect()
 
 
+def _cached_sqlite_files() -> list[tuple[float, CacheKey]]:
+    """Inspect cached files without promoting entries in the LRU order."""
+    return [
+        (item.expires_at, key)
+        for key in _reflexio_cache
+        if (item := Cache.__getitem__(_reflexio_cache, key)).file_backed_sqlite
+    ]
+
+
+def _reclaim_sqlite_descriptors_before_construction() -> None:
+    if not _seen_file_backed_sqlite:
+        return
+    free_fds = available_file_descriptors()
+    slots = free_fds // _SQLITE_WAL_FILE_COUNT if free_fds is not None else None
+    if slots is None or slots > 2:
+        return
+    with _reflexio_cache_lock, _reflexio_cache.timer:
+        for _, key in _cached_sqlite_files():
+            del _reflexio_cache[key]
+    _collect_released_sqlite_connections(slots)
+
+
 def _retain_entry(
     cache_key: CacheKey, entry: _CacheEntry, budget: int, sqlite_slots: int | None
 ) -> bool:
     """Retain optional configuration within observed headroom, with the cache locked."""
+    global _seen_file_backed_sqlite  # noqa: PLW0603 - sticky process capability
     with _reflexio_cache.timer as now:
+        while _reflexio_cache.currsize > budget:
+            _reflexio_cache.popitem()
         if sqlite_slots is not None:
-            # Inspect entries without promoting each of them in the LRU order.
-            file_entries = [
-                (item.expires_at, key)
-                for key in _reflexio_cache
-                if (item := Cache.__getitem__(_reflexio_cache, key)).file_backed_sqlite
-            ]
+            file_entries = _cached_sqlite_files()
             excess = len(file_entries) + 1 - sqlite_slots
             if excess > 0:
                 for _, key in sorted(file_entries, key=lambda pair: pair[0])[:excess]:
                     del _reflexio_cache[key]
             if sqlite_slots == 0:
                 return False
-        while _reflexio_cache.currsize > budget:
-            _reflexio_cache.popitem()
         if entry.retained_bytes > budget or now >= entry.expires_at:
             return False
         while _reflexio_cache.currsize + entry.retained_bytes > budget:
             _reflexio_cache.popitem()
         _reflexio_cache[cache_key] = entry
+        _seen_file_backed_sqlite |= entry.file_backed_sqlite
         return True
 
 
@@ -359,6 +381,7 @@ def get_reflexio(org_id: str, storage_base_dir: str | None = None) -> Reflexio:
             storage_base_dir,
         )
         with profile_step("reflexio.cache.construct"):
+            _reclaim_sqlite_descriptors_before_construction()
             reflexio = Reflexio(org_id=org_id, storage_base_dir=storage_base_dir)
         with profile_step("reflexio.cache.version_probe", cache_state="miss") as span:
             new_version = reflexio.loaded_config_version()

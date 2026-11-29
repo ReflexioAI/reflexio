@@ -598,10 +598,14 @@ def test_file_backed_sqlite_retention_preserves_descriptor_headroom(monkeypatch)
     from reflexio.server.cache import reflexio_cache as cache
 
     capacity = [15]
+    memory = [100_000]
+    monkeypatch.setattr(cache, "_seen_file_backed_sqlite", False)
     monkeypatch.setattr(cache, "available_file_descriptors", lambda: capacity[0])
-    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: memory[0])
 
     def create(*, org_id, **_kwargs):
+        if org_id == "third":
+            assert get_cache_stats()["current_size"] == 1
         instance = _stub_reflexio(("db", 1))
         instance.request_context.configurator.retained_configurations.return_value = ()
         if org_id != "cloud":
@@ -629,6 +633,11 @@ def test_file_backed_sqlite_retention_preserves_descriptor_headroom(monkeypatch)
     get_reflexio("fourth")
     assert get_cache_stats()["current_size"] == 1
     assert get_reflexio("cloud") is cloud
+
+    memory[0] = 0
+    get_reflexio("fifth")
+    assert get_cache_stats()["retained_bytes"] == 0
+    assert get_cache_stats()["current_size"] == 0
 
 
 # =============================================================================
