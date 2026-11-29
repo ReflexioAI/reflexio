@@ -3,6 +3,7 @@
 import contextlib
 import functools
 import logging
+import math
 import sqlite3
 import threading
 from collections.abc import Callable, Generator
@@ -367,18 +368,29 @@ class SQLiteConnectionMixin:
         if not self._lock.acquire(timeout=scope.remaining(float("inf"))):
             raise search_runtime.SearchDeadlineError()
         try:
-            scope.remaining(float("inf"))
-            # SQLite calls this during the statement on the owning thread. Clear
-            # it before a writer or a different request can reuse the connection.
-            self.conn.set_progress_handler(deadline_expired, 1000)
+            busy_timeout = self.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            request_timeout = math.ceil(scope.remaining(float("inf")) * 1000)
+            bounded_busy_wait = request_timeout < busy_timeout
+            if bounded_busy_wait:
+                self.conn.execute(f"PRAGMA busy_timeout={request_timeout}")
+            # The progress handler watches statement execution. SQLite does not
+            # invoke it while waiting on a file lock, where the busy timeout applies.
             try:
-                yield
-            except sqlite3.OperationalError as error:
-                if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
-                    scope.remaining(float("inf"))
-                raise
+                self.conn.set_progress_handler(deadline_expired, 1000)
+                try:
+                    yield
+                except sqlite3.OperationalError as error:
+                    if (getattr(error, "sqlite_errorcode", 0) & 0xFF) in (
+                        sqlite3.SQLITE_BUSY,
+                        sqlite3.SQLITE_INTERRUPT,
+                    ):
+                        scope.remaining(float("inf"))
+                    raise
+                finally:
+                    self.conn.set_progress_handler(None, 0)
             finally:
-                self.conn.set_progress_handler(None, 0)
+                if bounded_busy_wait:
+                    self.conn.execute(f"PRAGMA busy_timeout={busy_timeout}")
         finally:
             self._lock.release()
 

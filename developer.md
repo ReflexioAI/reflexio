@@ -1238,8 +1238,8 @@ Retiring the independent queue policy removes one supported environment input.
 No fixed queue timeout replaces it.
 
 Scoped SQLite unified search runs its entity reads on the existing request
-worker. A read waiting for the connection uses the remaining request budget.
-Cancellation can interrupt an active SQLite read. SQLite releases the connection
+worker. A read waiting for the connection or SQLite's file lock uses the remaining
+request budget. Cancellation can interrupt an active SQLite read. SQLite releases the connection
 after fetching rows so writes can proceed during Python ranking, which checks
 the request budget between candidates. Unscoped SDK calls and remote stores still use the fanout
 executor.

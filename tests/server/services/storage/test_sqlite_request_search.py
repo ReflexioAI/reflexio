@@ -1,6 +1,8 @@
 """Bounded HTTP search shares the existing SQLite connection with writers."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 from threading import Event
 from unittest.mock import Mock
@@ -275,4 +277,34 @@ def test_expired_sqlite_request_interrupts_active_select(search_client, monkeypa
     finally:
         storage.conn.set_trace_callback(None)
     monkeypatch.setattr(storage, "search_user_profile", original_search)
+    _assert_refund_results(_search_refund(client, "fts"))
+
+
+@pytest.mark.parametrize("search_client", ["1"], indirect=True)
+def test_expired_sqlite_request_releases_file_lock_wait(search_client, monkeypatch):
+    client, storage = search_client
+    storage.conn.execute("PRAGMA journal_mode=DELETE")
+    storage.conn.execute("PRAGMA busy_timeout=4200")
+    original_search = storage.search_user_profile
+    stopped = Event()
+
+    def observed_search(*args, **kwargs):
+        try:
+            return original_search(*args, **kwargs)
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(storage, "search_user_profile", observed_search)
+    with (
+        closing(sqlite3.connect(storage.db_path)) as another_connection,
+        ThreadPoolExecutor(max_workers=1) as caller,
+    ):
+        another_connection.execute("BEGIN EXCLUSIVE")
+        try:
+            response = caller.submit(_search_refund, client, "fts").result(timeout=3)
+            assert response.status_code == 504, response.text
+            assert stopped.wait(1), "SQLite remained in its file-lock busy wait"
+        finally:
+            another_connection.rollback()
+    assert storage.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 4200
     _assert_refund_results(_search_refund(client, "fts"))
