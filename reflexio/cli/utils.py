@@ -337,6 +337,7 @@ _SERVICE_READY_TIMEOUT_SECS = 60.0
 _LOCAL_INFERENCE_READY_TIMEOUT_SECS = 300.0
 _SERVICE_READY_POLL_INTERVAL_SECS = 0.1
 _SERVICE_MONITOR_POLL_INTERVAL_SECS = 0.5
+_SCRATCH_REAP_MAX_RETRY_SECS = 30.0
 _SERVICE_HEALTHY_WINDOW_SECS = 30.0
 _SERVICE_MAX_RAPID_FAILURES = 5
 _SERVICE_RESPAWN_DELAY_SECS = 2.0
@@ -628,6 +629,9 @@ class _ServiceSupervisor:
     retired_scratch: set[Path] = dataclasses.field(default_factory=set)
     settled_scratch: set[Path] = dataclasses.field(default_factory=set)
     scratch_reaper: threading.Thread | None = None
+    scratch_retry: dict[Path, tuple[float, float]] = dataclasses.field(
+        default_factory=dict
+    )
     embedded_output: _EmbeddedServiceOutput | None = None
 
     def report_starting(self, starting: bool) -> None:
@@ -787,22 +791,34 @@ class _ServiceSupervisor:
             self.write_output(format_service_line(name, "listener startup timed out"))
             self.record_terminal_exit(name)
 
-    def reap_retired_scratch(self) -> None:
+    def reap_retired_scratch(self, *, shutdown: bool = False) -> None:
         if self.scratch_reaper is not None and self.scratch_reaper.is_alive():
             return
         self.retired_scratch.difference_update(self.settled_scratch)
         self.settled_scratch.clear()
-        if not self.retired_scratch:
+        now = time.monotonic()
+        roots = tuple(
+            root
+            for root in self.retired_scratch
+            if shutdown or now >= self.scratch_retry.get(root, (0.0, 0.0))[0]
+        )
+        if not roots:
             return
 
         from reflexio.server.llm._native_cli_process import retire_embedded_scratch
 
-        roots = tuple(self.retired_scratch)
-
         def reap() -> None:
-            self.settled_scratch.update(
-                root for root in roots if retire_embedded_scratch(root)
-            )
+            for root in roots:
+                if retire_embedded_scratch(root):
+                    self.settled_scratch.add(root)
+                    self.scratch_retry.pop(root, None)
+                elif not shutdown:
+                    _, previous = self.scratch_retry.get(root, (0.0, 0.0))
+                    delay = min(
+                        max(_SERVICE_MONITOR_POLL_INTERVAL_SECS, previous * 2),
+                        _SCRATCH_REAP_MAX_RETRY_SECS,
+                    )
+                    self.scratch_retry[root] = (time.monotonic() + delay, delay)
 
         worker = threading.Thread(target=reap, daemon=True)
         try:
@@ -843,7 +859,7 @@ class _ServiceSupervisor:
             self.retired_scratch.add(liveness.scratch_root)
         if self.scratch_reaper is not None:
             self.scratch_reaper.join(timeout=max(0, deadline - time.monotonic()))
-        self.reap_retired_scratch()
+        self.reap_retired_scratch(shutdown=True)
         while self.retired_scratch:
             remaining = max(0, deadline - time.monotonic())
             if self.scratch_reaper is not None:
@@ -858,7 +874,7 @@ class _ServiceSupervisor:
             time.sleep(min(remaining, _SERVICE_READY_POLL_INTERVAL_SECS))
             if time.monotonic() >= deadline:
                 break
-            self.reap_retired_scratch()
+            self.reap_retired_scratch(shutdown=True)
         for thread in self.threads.values():
             thread.join(timeout=1.0)
 

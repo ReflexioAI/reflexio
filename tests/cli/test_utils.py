@@ -604,6 +604,16 @@ def test_ready_embedded_child_without_event_loop_progress_is_replaced(
                 )
             assert select.select([self.receiver], [], [], 1)[0]
 
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    def retire_empty_generation(root):
+        # Listener processes and the clock in this test are synthetic.
+        root.rmdir()
+        return True
+
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", retire_empty_generation)
+    monkeypatch.setattr(utils.tempfile, "tempdir", str(tmp_path))
+
     def fake_popen(command, **_kwargs):
         assert command[1] == "--supervisor-heartbeat"
         process = Listener(pid=1000 + len(attempts), polls_to_exit=None)

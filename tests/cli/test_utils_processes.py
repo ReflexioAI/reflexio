@@ -293,6 +293,46 @@ def test_retired_scratch_cannot_block_the_supervisor(tmp_path, monkeypatch):
     assert not supervisor.retired_scratch
 
 
+def test_reaper_backoff_is_per_generation(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    old = tmp_path / "held"
+    new = tmp_path / "new"
+    calls = []
+    now = 10.0
+    monkeypatch.setattr(utils.time, "monotonic", lambda: now)
+
+    def reap(root):
+        calls.append(root)
+        return root == new
+
+    monkeypatch.setattr(scratch, "retire_embedded_scratch", reap)
+    supervisor = _supervisor(tmp_path, {})
+    supervisor.retired_scratch.add(old)
+    supervisor.reap_retired_scratch()
+    worker = supervisor.scratch_reaper
+    assert worker is not None
+    worker.join(2)
+
+    supervisor.retired_scratch.add(new)
+    supervisor.reap_retired_scratch()
+    worker = supervisor.scratch_reaper
+    assert worker is not None
+    worker.join(2)
+    assert calls == [old, new]
+
+    now += 1
+    supervisor.reap_retired_scratch()
+    worker = supervisor.scratch_reaper
+    assert worker is not None
+    worker.join(2)
+    assert calls == [old, new, old]
+
+    now += 0.5
+    supervisor.reap_retired_scratch()
+    assert calls == [old, new, old]
+
+
 def test_shutdown_does_not_reap_scratch_when_listener_kill_fails(tmp_path, monkeypatch):
     from reflexio.server.llm import _native_cli_process as scratch
 

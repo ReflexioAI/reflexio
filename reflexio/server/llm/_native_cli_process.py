@@ -165,8 +165,11 @@ def retire_embedded_scratch(root: Path) -> bool:
             ],
             cwd=root,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             close_fds=True,
             check=False,
+            timeout=1.0,
         )
         if not os.path.samestat(identity, root.lstat()):
             # The helper used the old directory. Never schedule the replacement.
@@ -176,7 +179,7 @@ def retire_embedded_scratch(root: Path) -> bool:
         return completed.returncode in (_REAP_EMPTY, _REAP_RETAINED)
     except FileNotFoundError:
         return not root.exists()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 

@@ -205,6 +205,30 @@ def test_reaper_keeps_its_generation_when_path_is_replaced(tmp_path, monkeypatch
     assert (root / name / "data").is_file()
 
 
+def test_isolated_scratch_reaper_times_out_without_capturing_launcher_streams(
+    tmp_path, monkeypatch
+):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    script = tmp_path / "stalled-reaper.py"
+    script.write_text("import time; time.sleep(20)\n")
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(scratch, "__file__", str(script))
+    run = scratch.subprocess.run
+
+    def observe_run(command, **kwargs):
+        assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        assert kwargs["timeout"] > 0
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(scratch.subprocess, "run", observe_run)
+    started = time.monotonic()
+    assert not scratch.retire_embedded_scratch(root)
+    assert time.monotonic() - started < 8
+    assert root.exists()
+
+
 def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypatch):
     from reflexio.server.llm import _native_cli
 
