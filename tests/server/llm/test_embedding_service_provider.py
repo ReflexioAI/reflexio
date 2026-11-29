@@ -483,7 +483,10 @@ def test_only_permanent_size_refusal_splits_the_unaccepted_batch(
             assert accepted == texts[:3]
 
 
-def test_size_refusal_never_dispatches_a_child_after_the_batch_deadline(monkeypatch):
+@pytest.mark.parametrize("caller_budget", [None, 1.0])
+def test_size_refusal_never_dispatches_a_child_after_the_batch_deadline(
+    monkeypatch, caller_budget
+):
     from reflexio.server.llm import call_deadline
 
     now = 100.0
@@ -503,6 +506,52 @@ def test_size_refusal_never_dispatches_a_child_after_the_batch_deadline(monkeypa
 
     with httpx.Client(transport=httpx.MockTransport(receive)) as client:
         monkeypatch.setattr(provider, "_http_client", lambda: client)
-        with pytest.raises(call_deadline.CallDeadlineExceededError):
-            get_service_embeddings(["first", "second"], model=CUSTOM_EMBEDDING_MODEL)
+        if caller_budget is None:
+            with pytest.raises(
+                EmbeddingUnavailableError, match="split deadline exceeded"
+            ):
+                get_service_embeddings(
+                    ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+                )
+        else:
+            with (
+                call_deadline.model_deadline(now + caller_budget),
+                pytest.raises(call_deadline.CallDeadlineExceededError),
+            ):
+                get_service_embeddings(
+                    ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+                )
     assert attempts == 1
+
+
+def test_split_worker_budget_uses_time_after_admission(monkeypatch):
+    from reflexio.server.llm import compute_admission
+
+    now = 100.0
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_BULK_TIMEOUT_MS", "2000")
+    monkeypatch.setattr(provider, "monotonic", lambda: now)
+    budgets = []
+
+    def admit() -> None:
+        nonlocal now
+        now += 0.25
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        nonlocal now
+        payload = json.loads(request.content)
+        budgets.append((payload["timeout_ms"], request.extensions["timeout"]["read"]))
+        if len(payload["input"]) == 2:
+            now += 0.5
+            return httpx.Response(413)
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]})
+
+    monkeypatch.setattr(compute_admission, "admit_external_compute", admit)
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        assert get_service_embeddings(
+            ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+        ) == [[1.0], [1.0]]
+    assert budgets == [(2000, 2.0), (1000, 1.0), (750, 0.75)]

@@ -16,7 +16,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from ipaddress import ip_address
 from time import monotonic
@@ -32,7 +32,7 @@ from reflexio.inference_launch import (
 )
 from reflexio.removed_env import reject_removed_env
 from reflexio.server.env_utils import env_str, positive_int_env
-from reflexio.server.llm.call_deadline import model_deadline, remaining_call_time
+from reflexio.server.llm.call_deadline import remaining_call_time
 from reflexio.server.search_runtime import (
     checkpoint as _search_checkpoint,
 )
@@ -723,18 +723,18 @@ def _post_embedding_batch(
     while pending:
         chunk = pending.popleft()
         try:
-            with model_deadline(deadline) if splitting else nullcontext():
-                embeddings.extend(
-                    _request_embedding_vectors(
-                        url,
-                        payload={**payload, "input": chunk},
-                        count=len(chunk),
-                        dimensions=dimensions,
-                        timeout=timeout,
-                        mode=mode,
-                        purpose=purpose,
-                    )
+            embeddings.extend(
+                _request_embedding_vectors(
+                    url,
+                    payload={**payload, "input": chunk},
+                    count=len(chunk),
+                    dimensions=dimensions,
+                    timeout=timeout,
+                    mode=mode,
+                    purpose=purpose,
+                    split_deadline=deadline if splitting else None,
                 )
+            )
         except httpx.HTTPStatusError:
             # Only an explicit, permanent size refusal reaches this handler.
             # The receiver accepted no work from this batch. Children inherit
@@ -755,22 +755,32 @@ def _request_embedding_vectors(
     timeout: float,
     mode: EmbeddingProviderMode,
     purpose: Literal["document", "query"],
+    split_deadline: float | None,
 ) -> list[list[float]]:
+    def time_left(budget: float) -> float:
+        left = remaining(budget)
+        if split_deadline is not None:
+            left = min(left, split_deadline - monotonic())
+            if left <= 0:
+                raise EmbeddingUnavailableError(
+                    "Embedding request split deadline exceeded"
+                )
+        return left
+
     last_error: Exception | None = None
     for attempt in range(2):
         try:
-            checkpoint()
-            payload["timeout_ms"] = max(1, min(600_000, int(remaining(timeout) * 1000)))
+            time_left(timeout)
             from reflexio.server.llm.compute_admission import (
                 admit_external_compute,
                 record_compute_result,
             )
 
             admit_external_compute()
-            response = _http_client().post(
-                url, json=payload, timeout=remaining(timeout)
-            )
-            checkpoint()
+            left = time_left(timeout)
+            payload["timeout_ms"] = max(1, min(600_000, int(left * 1000)))
+            response = _http_client().post(url, json=payload, timeout=left)
+            time_left(timeout)
             response.raise_for_status()
             record_compute_result()
             body = response.json()
@@ -793,7 +803,7 @@ def _request_embedding_vectors(
                 ):
                     raise ValueError("Query worker returned invalid vectors")
                 increment("search.embedding.query_worker")
-            checkpoint()
+            time_left(timeout)
             return vectors
         except (
             httpx.ConnectError,
@@ -813,8 +823,8 @@ def _request_embedding_vectors(
                     attempt=attempt + 1,
                     max_attempts=2,
                 ):
-                    time.sleep(remaining(_EMBEDDING_RETRY_BACKOFF_SECONDS))
-                    checkpoint()
+                    time.sleep(time_left(_EMBEDDING_RETRY_BACKOFF_SECONDS))
+                    time_left(timeout)
         except (httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
             if (
                 count > 1
