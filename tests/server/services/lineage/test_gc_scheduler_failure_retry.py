@@ -242,8 +242,9 @@ def test_unconfirmed_evidence_survives_a_full_tick_with_bounded_retries(
     assert continuations == [["48"]] * (budget + 1)
 
 
-def test_continuation_failure_uses_separate_background_scope(
-    fanout_scheduler, monkeypatch
+@pytest.mark.parametrize("retry_left", [True, False])
+def test_continuation_failure_reports_the_next_real_retry(
+    fanout_scheduler, monkeypatch, retry_left
 ):
     build, _ = fanout_scheduler
     scheduler = build(["48"])
@@ -252,6 +253,10 @@ def test_continuation_failure_uses_separate_background_scope(
     )
     scheduler._next_full_sweep = _DAY
     scheduler._record_evidence_result("48", "project-1", True)
+    if not retry_left:
+        scheduler._evidence_attempts[("48", "project-1")] = (
+            gc_scheduler._MAX_CONSECUTIVE_FAST_RETRIES - 1
+        )
     failure = RuntimeError("temporary maintenance failure")
     reported = []
 
@@ -262,19 +267,22 @@ def test_continuation_failure_uses_separate_background_scope(
     monkeypatch.setattr(scheduler, "_continue_evidence_tick", fail_once)
     monkeypatch.setattr(
         gc_scheduler,
-        "report_background_failure",
-        lambda _logger, event, exc, *, scope: reported.append((event, exc, scope)),
+        "report_failure_at_interval",
+        lambda _logger, event, exc, *, scope, interval_seconds: reported.append(
+            (event, exc, scope, interval_seconds)
+        ),
     )
     monkeypatch.setattr(gc_scheduler, "report_background_success", reported.append)
 
-    retry = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    wait = gc_scheduler._FAILED_TICK_RETRY_SECONDS if retry_left else _DAY
     scope = "lineage-gc-retrieval-evidence-tick"
-    assert scheduler._run_once() == retry
-    assert scheduler._run_once() == retry
+    assert scheduler._run_once() == wait
     assert reported == [
-        ("lineage_gc_retrieval_evidence_tick_failed", failure, scope),
-        scope,
+        ("lineage_gc_retrieval_evidence_tick_failed", failure, scope, wait),
     ]
+    if retry_left:
+        assert scheduler._run_once() == wait
+        assert reported[-1] == scope
 
 
 def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
