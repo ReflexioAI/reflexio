@@ -33,12 +33,15 @@ and processes; no paid provider or deployed qualification is implied.
 
 ## Embedded listener loss
 
-The replaceable embedded listener starts completion workers with a clean spawn
-context so they cannot retain its listening socket. Each worker observes that
-exact listener's multiprocessing sentinel until it exits, including while its
-queue feeder finishes writing a result. If the listener dies, the worker exits
-without waiting on a reader that no longer exists. Other callers use their
-ordinary process context and retirement path.
+The replaceable embedded listener keeps the platform's normal completion
+worker context and its model catalog, registrations, and tracing behavior.
+On fork hosts, it binds the sockets passed to Uvicorn before serving and
+closes the child copies after each fork. Every fork child also closes the
+listener's end of a private lifetime socket. This lets a worker observe
+listener death even when a sibling is still active. Workers created through
+other contexts observe their multiprocessing parent sentinel. Both paths
+track listener lifetime through result queue shutdown. A worker exits when
+its listener dies. Other callers keep their ordinary retirement path.
 
 ## Immediate native CLI ownership
 

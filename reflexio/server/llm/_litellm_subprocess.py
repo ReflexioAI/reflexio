@@ -27,6 +27,7 @@ import logging
 import multiprocessing
 import os
 import pickle
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -418,12 +419,18 @@ def _register_local_cli_providers() -> None:
     register_openclaw()
 
 
-def run_embedded_completion_worker(worker: Callable[..., None], *args: Any) -> None:
+def run_embedded_completion_worker(
+    fork_lifetime: socket.socket | None, worker: Callable[..., None], *args: Any
+) -> None:
     """Retire the physical worker if its replaceable listener disappears."""
-    parent = multiprocessing.parent_process()
-    if parent is None:
-        raise RuntimeError("An embedded completion requires an owning listener")
-    sentinel = parent.sentinel
+    sentinel: int | socket.socket
+    if fork_lifetime is None:
+        parent = multiprocessing.parent_process()
+        if parent is None:
+            raise RuntimeError("An embedded completion requires an owning listener")
+        sentinel = parent.sentinel
+    else:
+        sentinel = fork_lifetime
 
     def watch_listener() -> None:
         wait([sentinel])

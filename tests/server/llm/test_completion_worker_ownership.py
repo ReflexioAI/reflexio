@@ -45,7 +45,7 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
                 result = spawn.Queue()
                 worker = spawn.Process(
                     target=run_embedded_completion_worker,
-                    args=(finish_with_large_result, int(sys.argv[1]), result),
+                    args=(None, finish_with_large_result, int(sys.argv[1]), result),
                 )
                 worker.start()
                 sys.stdin.read()
