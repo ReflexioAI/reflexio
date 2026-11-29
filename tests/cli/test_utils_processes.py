@@ -404,6 +404,7 @@ def test_shutdown_retries_scratch_after_native_lease_releases(tmp_path, monkeypa
 
     root = tmp_path / "retired"
     root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
     attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
     attempt.mkdir()
     scratch.prepare_scratch_leases(attempt)
@@ -432,6 +433,7 @@ def test_forced_listener_stop_reserves_time_to_reap_scratch(tmp_path, monkeypatc
 
     root = tmp_path / "retired"
     root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
     attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
     attempt.mkdir()
     scratch.prepare_scratch_leases(attempt)

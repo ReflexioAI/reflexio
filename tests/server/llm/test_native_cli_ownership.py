@@ -30,6 +30,7 @@ def test_watchdog_scratch_cleanup_requires_retired_native_output(tmp_path):
     root = tmp_path / "generation"
     attempt = root / (scratch.NATIVE_SCRATCH_PREFIX + "attempt")
     root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
     attempt.mkdir()
     scratch.prepare_scratch_leases(attempt)
     output = attempt / "output"
@@ -57,6 +58,7 @@ def test_recovery_reaps_guards_left_after_listener_removed_attempt(tmp_path):
 
     root = tmp_path / "retired"
     root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
     attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}interrupted"
     attempt.mkdir()
     scratch.prepare_scratch_leases(attempt)
@@ -65,7 +67,7 @@ def test_recovery_reaps_guards_left_after_listener_removed_attempt(tmp_path):
     unrelated.touch()
 
     assert not scratch.retire_embedded_scratch(root)
-    assert list(root.iterdir()) == [unrelated]
+    assert set(root.iterdir()) == {unrelated, root / scratch._SCRATCH_OWNER}
 
     unrelated.unlink()
     assert scratch.retire_embedded_scratch(root)
@@ -82,14 +84,14 @@ def test_supervised_scratch_survives_python_exit(tmp_path):
             "use_embedded_scratch(Path(sys.argv[1]));"
             "owner = NativeCLIOwner(time.monotonic() + 1);"
             "(Path(owner.context.directory) / 'still-owned').touch()",
-            str(tmp_path),
+            str(tmp_path / "generation"),
         ],
         timeout=20,
         capture_output=True,
         check=True,
     )
     assert proc.returncode == 0
-    assert len(list(tmp_path.glob("*/still-owned"))) == 1
+    assert len(list(tmp_path.glob("generation/*/still-owned"))) == 1
 
 
 def test_scratch_continues_reaping_after_one_attempt_fails(tmp_path, monkeypatch):
@@ -179,6 +181,7 @@ def test_reaper_keeps_its_generation_when_path_is_replaced(tmp_path, monkeypatch
         attempt.mkdir()
         (attempt / "data").touch()
         scratch.prepare_scratch_leases(attempt)
+    scratch.record_scratch_generation(root)
     helper = tmp_path / "replace_after_verification.py"
     helper.write_text(
         dedent(f"""
@@ -195,7 +198,7 @@ def test_reaper_keeps_its_generation_when_path_is_replaced(tmp_path, monkeypatch
             return reap(anchored)
 
         run.__globals__["_retire_scratch_entries"] = replace_then_reap
-        sys.exit(run(int(sys.argv[2]), int(sys.argv[3])))
+        sys.exit(run(Path(sys.argv[2])))
     """)
     )
     monkeypatch.setattr(scratch, "__file__", str(helper))
@@ -215,18 +218,47 @@ def test_isolated_scratch_reaper_times_out_without_capturing_launcher_streams(
     root = tmp_path / "retired"
     root.mkdir(mode=0o700)
     monkeypatch.setattr(scratch, "__file__", str(script))
-    run = scratch.subprocess.run
+    popen = scratch.subprocess.Popen
 
-    def observe_run(command, **kwargs):
+    def observe_popen(command, **kwargs):
         assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
-        assert kwargs["timeout"] > 0
-        return run(command, **kwargs)
+        assert "cwd" not in kwargs
+        return popen(command, **kwargs)
 
-    monkeypatch.setattr(scratch.subprocess, "run", observe_run)
+    monkeypatch.setattr(scratch.subprocess, "Popen", observe_popen)
     started = time.monotonic()
     assert not scratch.retire_embedded_scratch(root)
     assert time.monotonic() - started < 8
     assert root.exists()
+
+
+def test_reaper_refuses_private_replacement_before_lookup(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    attempt = scratch.prepare_embedded_scratch(root)
+    root.rename(tmp_path / "moved")
+    unrelated = tmp_path / "unrelated"
+    foreign_attempt = scratch.prepare_embedded_scratch(unrelated)
+    unrelated.rename(root)
+
+    assert scratch.retire_embedded_scratch(root)
+    assert (root / foreign_attempt.name).is_dir()
+    assert (tmp_path / "moved" / attempt.name).is_dir()
+    with pytest.raises(PermissionError, match="generation changed"):
+        scratch.prepare_embedded_scratch(root)
+
+
+def test_reaper_does_not_wait_unbounded_for_killed_helper(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    process = Mock(spec=subprocess.Popen)
+    process.wait.side_effect = subprocess.TimeoutExpired("reaper", 1)
+    monkeypatch.setattr(scratch.subprocess, "Popen", lambda *_args, **_kwargs: process)
+
+    assert scratch.retire_embedded_scratch(tmp_path / "wedged")
+    process.kill.assert_called_once()
+    assert [call.kwargs["timeout"] for call in process.wait.call_args_list] == [1, 0.05]
 
 
 def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypatch):
@@ -288,6 +320,7 @@ def test_reaper_preserves_scratch_after_temp_cleaner_unlinks_held_lease(tmp_path
 
     root = tmp_path / "retired"
     root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
     attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
     attempt.mkdir()
     output = attempt / "synthetic-output"

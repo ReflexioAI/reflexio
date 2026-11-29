@@ -608,6 +608,7 @@ def test_ready_embedded_child_without_event_loop_progress_is_replaced(
 
     def retire_empty_generation(root):
         # Listener processes and the clock in this test are synthetic.
+        (root / scratch._SCRATCH_OWNER).unlink()
         root.rmdir()
         return True
 

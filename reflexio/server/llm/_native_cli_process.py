@@ -25,6 +25,7 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 
+_SCRATCH_OWNER = ".generation"
 NATIVE_SCRATCH_PREFIX = "reflexio-native-cli-"
 _BROKER_RETIRED = b"R"
 _BROKER_UNCONFIRMED = b"U"
@@ -108,10 +109,23 @@ def _scratch_entry_exists(path: Path) -> bool:
     return True
 
 
+def record_scratch_generation(root: Path) -> None:
+    """Record ownership only after this caller creates the directory."""
+    with (root / _SCRATCH_OWNER).open("x", encoding="ascii") as owner:
+        owner.write(root.name)
+
+
 def prepare_embedded_scratch(root: Path) -> Path:
     """Publish an attempt only after its complete retirement record exists."""
-    root.mkdir(mode=0o700, exist_ok=True)
+    try:
+        root.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        record_scratch_generation(root)
     identity = private_scratch_root(root)
+    if (root / _SCRATCH_OWNER).read_text(encoding="ascii") != root.name:
+        raise PermissionError("Embedded native scratch generation changed")
     attempt = root / f"{NATIVE_SCRATCH_PREFIX}{uuid4().hex}"
     published = False
     try:
@@ -148,38 +162,28 @@ def remove_embedded_scratch(attempt: Path) -> None:
 
 
 def retire_embedded_scratch(root: Path) -> bool:
-    """Reap in a fresh process whose current directory anchors the generation."""
+    """Run filesystem operations outside the supervisor's cleanup thread."""
+    python = vars(sys).get("_base_executable") or sys.executable
     try:
-        identity = private_scratch_root(root)
-        python = vars(sys).get("_base_executable") or sys.executable
-        script = Path(__file__).resolve(strict=True)
-        completed = subprocess.run(  # noqa: S603 — isolated stdlib reaper
-            [
-                python,
-                "-I",
-                "-S",
-                str(script),
-                "--retire-scratch",
-                str(identity.st_dev),
-                str(identity.st_ino),
-            ],
-            cwd=root,
+        helper = subprocess.Popen(  # noqa: S603 — isolated stdlib reaper
+            [python, "-I", "-S", __file__, "--retire-scratch", str(root)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
-            check=False,
-            timeout=1.0,
         )
-        if not os.path.samestat(identity, root.lstat()):
-            # The helper used the old directory. Never schedule the replacement.
+    except OSError:
+        return False
+    try:
+        return helper.wait(timeout=1.0) in (_REAP_EMPTY, _REAP_RETAINED)
+    except subprocess.TimeoutExpired:
+        try:
+            helper.kill()
+            helper.wait(timeout=0.05)
+        except (OSError, subprocess.TimeoutExpired):
+            # A kernel can keep an I/O-blocked helper alive after a kill.
+            # Leave its generation fenced and let later generations proceed.
             return True
-        if completed.returncode == _REAP_EMPTY:
-            root.rmdir()
-        return completed.returncode in (_REAP_EMPTY, _REAP_RETAINED)
-    except FileNotFoundError:
-        return not root.exists()
-    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -237,20 +241,37 @@ def _retire_scratch_entries(root: Path) -> int:
             return _REAP_RETRY
         if retained:
             return _REAP_RETAINED
-        return _REAP_RETRY if any(root.iterdir()) else _REAP_EMPTY
+        return (
+            _REAP_RETRY
+            if any(entry.name != _SCRATCH_OWNER for entry in root.iterdir())
+            else _REAP_EMPTY
+        )
     except OSError:
         return _REAP_RETRY
 
 
-def _retire_current_generation(expected_device: int, expected_inode: int) -> int:
+def _retire_current_generation(path: Path) -> int:
     root = Path()
     try:
-        actual = private_scratch_root(root)
-    except OSError:
-        return _REAP_RETRY
-    if (actual.st_dev, actual.st_ino) != (expected_device, expected_inode):
+        initial = private_scratch_root(path)
+        os.chdir(path)
+        if not os.path.samestat(initial, private_scratch_root(root)):
+            return _REAP_RETAINED
+        if (root / _SCRATCH_OWNER).read_text(encoding="ascii") != path.name:
+            return _REAP_RETAINED
+
+        outcome = _retire_scratch_entries(root)
+        if outcome == _REAP_EMPTY:
+            (root / _SCRATCH_OWNER).unlink()
+            # Windows requires leaving the directory before removing it.
+            os.chdir(path.parent)
+            if os.path.samestat(initial, private_scratch_root(path)):
+                path.rmdir()
+        return outcome
+    except FileNotFoundError:
         return _REAP_RETAINED
-    return _retire_scratch_entries(root)
+    except (OSError, UnicodeError):
+        return _REAP_RETRY
 
 
 def _publish(path: Path, value: Any) -> None:
@@ -392,7 +413,7 @@ def _execute_cli_request(
 
 if __name__ == "__main__":
     if sys.argv[1] == "--retire-scratch":
-        sys.exit(_retire_current_generation(int(sys.argv[2]), int(sys.argv[3])))
+        sys.exit(_retire_current_generation(Path(sys.argv[2])))
     sys.exit(
         native_cli_main(
             sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), len(sys.argv) == 5

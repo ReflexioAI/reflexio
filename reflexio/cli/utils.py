@@ -402,7 +402,12 @@ class _ListenerLiveness:
 
     def arguments(self) -> list[str]:
         if self.scratch_root is None:
+            from reflexio.server.llm._native_cli_process import (
+                record_scratch_generation,
+            )
+
             self.scratch_root = Path(tempfile.mkdtemp(prefix="reflexio-embedded-"))
+            record_scratch_generation(self.scratch_root)
         return [
             "--supervisor-heartbeat",
             str(self.transport.getsockname()[1]),
