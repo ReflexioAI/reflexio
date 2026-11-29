@@ -12,6 +12,7 @@ from typing import Any
 from reflexio.models.config_schema import (
     SearchMode,
 )
+from reflexio.server import search_runtime
 
 from ._row_mappers import _json_loads
 
@@ -140,6 +141,7 @@ def _rank_unicode_lexical_rows(
     """Rank an already-bounded indexed candidate set by query-term coverage."""
     scored: list[tuple[float, int, Any]] = []
     for index, row in enumerate(rows):
+        search_runtime.checkpoint()
         document = " ".join(str(row[column] or "") for column in text_columns)
         score = _unicode_lexical_score(document, query)
         if score > 0:
@@ -257,12 +259,14 @@ def _vector_rank_rows(
     """
     scored: list[tuple[Any, float]] = []
     for row in rows:
+        search_runtime.checkpoint()
         raw_emb = row["embedding"] if "embedding" in row.keys() else None  # noqa: SIM118
         emb = _json_loads(raw_emb) if raw_emb else None
         if emb:
             sim = _cosine_similarity(query_embedding, emb)
             scored.append((row, sim))
 
+    search_runtime.checkpoint()
     scored.sort(key=lambda x: x[1], reverse=True)
     # Diagnostic: log the full pre-cut score distribution so retrieval
     # misses are debuggable. Without this, the only signal callers see is

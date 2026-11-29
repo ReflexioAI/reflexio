@@ -15,15 +15,19 @@ from reflexio.models.api_schema.service_schemas import (
     UserPlaybook,
     UserProfile,
 )
+from reflexio.server import search_runtime
 from reflexio.server.api import create_app
 from reflexio.server.services import unified_search_service
 from reflexio.server.services.storage.error import StorageError
-from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+from reflexio.server.services.storage.sqlite_storage import (
+    SQLiteStorage,
+    _search_ranking,
+)
 from reflexio.server.services.storage.sqlite_storage.profiles import _search
 
 
 @pytest.fixture
-def search_client(tmp_path, monkeypatch):
+def search_client(tmp_path, monkeypatch, request):
     embedding = [1.0, *([0.0] * 511)]
     monkeypatch.setattr(SQLiteStorage, "_get_embedding", lambda *_: embedding)
     monkeypatch.setattr(
@@ -31,7 +35,9 @@ def search_client(tmp_path, monkeypatch):
         "_get_cached_query_embedding",
         lambda *_, **__: embedding,
     )
-    monkeypatch.setenv("REFLEXIO_SEARCH_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv(
+        "REFLEXIO_SEARCH_TIMEOUT_SECONDS", getattr(request, "param", "10")
+    )
     storage = SQLiteStorage(
         org_id="bounded-sqlite", db_path=str(tmp_path / "search.db")
     )
@@ -118,6 +124,7 @@ def _assert_refund_results(response):
     assert [p["content"] for p in result["user_playbooks"]] == ["refund steps"]
 
 
+@pytest.mark.parametrize("search_client", ["1"], indirect=True)
 def test_locked_sqlite_search_returns_deadline_and_recovers(search_client, monkeypatch):
     client, storage = search_client
     entered, finished = Event(), Event()
@@ -178,3 +185,89 @@ def test_sqlite_search_does_not_start_later_arms_after_fatal_failure(
     response = _search_refund(client, "fts")
     assert response.status_code == 503, response.text
     user_arm.assert_not_called()
+
+
+@pytest.mark.parametrize("search_client", ["1"], indirect=True)
+def test_expired_sqlite_request_stops_vector_ranking(search_client, monkeypatch):
+    client, storage = search_client
+    storage.add_user_profile(
+        "owner",
+        [
+            UserProfile(
+                user_id="owner",
+                profile_id="p2",
+                content="second refund procedure",
+                last_modified_timestamp=int(datetime.now(UTC).timestamp()),
+                generated_from_request_id="r2",
+                profile_time_to_live=ProfileTimeToLive.INFINITY,
+            )
+        ],
+    )
+    first_row, allow_ranking, exit_ranking = Event(), Event(), Event()
+    original_rank = _search._vector_rank_rows
+    similarity = Mock()
+
+    def hold_similarity(*_):
+        first_row.set()
+        assert allow_ranking.wait(3)
+        return 1.0
+
+    def observe_ranking(*args, **kwargs):
+        try:
+            return original_rank(*args, **kwargs)
+        except search_runtime.SearchDeadlineError:
+            exit_ranking.set()
+            raise
+
+    similarity.side_effect = hold_similarity
+    monkeypatch.setattr(_search, "_vector_rank_rows", observe_ranking)
+    monkeypatch.setattr(_search_ranking, "_cosine_similarity", similarity)
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        pending = caller.submit(_search_refund, client, "vector")
+        try:
+            assert first_row.wait(1)
+            response = pending.result(timeout=3)
+            assert response.status_code == 504, response.text
+        finally:
+            allow_ranking.set()
+        assert exit_ranking.wait(1)
+    assert similarity.call_count == 1
+
+
+@pytest.mark.parametrize("search_client", ["1"], indirect=True)
+def test_expired_sqlite_request_interrupts_active_select(search_client, monkeypatch):
+    client, storage = search_client
+    statement_started, reader_stopped = Event(), Event()
+    original_search = storage.search_user_profile
+    long_select = """
+        WITH RECURSIVE ticks(n) AS (
+            VALUES (1) UNION ALL SELECT n+1 FROM ticks WHERE n < 50000000
+        )
+        SELECT SUM(n) FROM ticks
+    """
+
+    def trace(statement):
+        if statement == long_select:
+            statement_started.set()
+
+    def slow_search(*_args, **_kwargs):
+        try:
+            storage._fetchall(long_select)
+        except search_runtime.SearchDeadlineError:
+            reader_stopped.set()
+            raise
+        raise AssertionError("The active SELECT finished without cancellation")
+
+    monkeypatch.setattr(storage, "search_user_profile", slow_search)
+    storage.conn.set_trace_callback(trace)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            pending = caller.submit(_search_refund, client, "fts")
+            assert statement_started.wait(1)
+            response = pending.result(timeout=3)
+            assert response.status_code == 504, response.text
+            assert reader_stopped.wait(1)
+    finally:
+        storage.conn.set_trace_callback(None)
+    monkeypatch.setattr(storage, "search_user_profile", original_search)
+    _assert_refund_results(_search_refund(client, "fts"))

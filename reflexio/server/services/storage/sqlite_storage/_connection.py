@@ -133,10 +133,6 @@ _bounded_search_reads: ContextVar[bool] = ContextVar(
 )
 
 
-class _ReadAdmissionExpired(search_runtime.SearchDeadlineError):
-    """A read left the connection queue before executing any SQL."""
-
-
 class SQLiteConnectionMixin:
     """Connection ownership, the commit scope and low-level query helpers."""
 
@@ -155,10 +151,12 @@ class SQLiteConnectionMixin:
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
                 return func(*args, **kwargs)
-            except _ReadAdmissionExpired:
-                raise
             except Exception as e:
-                args[0]._rollback_owned_transaction()
+                if not (
+                    _bounded_search_reads.get()
+                    and isinstance(e, search_runtime.SearchDeadlineError)
+                ):
+                    args[0]._rollback_owned_transaction()
                 # The request's own search deadline is not a storage fault:
                 # wrapping it would hide it from callers that degrade on it.
                 if isinstance(e, (StorageError, search_runtime.SearchDeadlineError)):
@@ -354,18 +352,15 @@ class SQLiteConnectionMixin:
             with self._lock:
                 yield
             return
+        if not self._lock.acquire(timeout=scope.remaining(float("inf"))):
+            raise search_runtime.SearchDeadlineError()
         try:
-            remaining = scope.remaining(float("inf"))
-        except search_runtime.SearchDeadlineError as error:
-            raise _ReadAdmissionExpired() from error
-        if not self._lock.acquire(timeout=remaining):
-            raise _ReadAdmissionExpired()
-        try:
-            try:
-                scope.remaining(float("inf"))
-            except search_runtime.SearchDeadlineError as error:
-                raise _ReadAdmissionExpired() from error
-            yield
+            with search_runtime.connection(self.conn.interrupt):
+                yield
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                search_runtime.checkpoint()
+            raise
         finally:
             self._lock.release()
 
