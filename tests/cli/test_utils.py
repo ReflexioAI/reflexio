@@ -543,9 +543,7 @@ def test_embedded_readiness_requires_the_listener(message, should_be_ready) -> N
     process = _FakeProcess(pid=1000, polls_to_exit=None)
     process.stdout = io.BytesIO(message + b"\n")
     ready = threading.Event()
-    utils._stream_output(
-        process.stdout, "backend", threading.Lock(), ready, "Uvicorn running on"
-    )
+    utils._stream_output(process.stdout, "backend", print, ready, "Uvicorn running on")
     assert ready.is_set() is should_be_ready
 
 
@@ -568,7 +566,14 @@ def test_ready_embedded_child_without_event_loop_progress_is_replaced(
         def join(self, timeout):
             pass
 
-    monkeypatch.setattr(utils.threading, "Thread", InlineReader)
+    real_thread = utils.threading.Thread
+
+    def reader_thread(*, target, args=(), daemon):
+        if target is utils._stream_output:
+            return InlineReader(target=target, args=args, daemon=daemon)
+        return real_thread(target=target, args=args, daemon=daemon)
+
+    monkeypatch.setattr(utils.threading, "Thread", reader_thread)
 
     channels = []
     open_channel = utils._ListenerLiveness.open
@@ -656,6 +661,32 @@ def test_ready_embedded_child_without_event_loop_progress_is_replaced(
     assert not pidfile.exists()
 
 
+def test_embedded_output_does_not_wait_for_a_blocked_sink(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Sink(io.StringIO):
+        def write(self, message):
+            entered.set()
+            assert release.wait(timeout=5)
+            return super().write(message)
+
+    monkeypatch.setattr(utils.sys, "stdout", Sink())
+    output = utils._EmbeddedServiceOutput()
+    try:
+        output.submit("first")
+        assert entered.wait(timeout=1)
+        for _ in range(output.messages.maxsize + 1):
+            output.submit("queued")
+        assert output.messages.full()
+        output.close()
+        assert output.thread.is_alive()
+    finally:
+        release.set()
+        output.close()
+    assert not output.thread.is_alive()
+
+
 def test_listener_progress_ignores_other_generations_and_tolerates_pauses(monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(utils.time, "monotonic", lambda: clock[0])
@@ -738,10 +769,14 @@ def test_listener_readiness_is_visible_even_while_the_log_is_forwarded(monkeypat
             return super().write(message)
 
     monkeypatch.setattr(utils.sys, "stdout", Output())
+
+    def write(message: str) -> None:
+        utils.sys.stdout.write(message + "\n")
+
     utils._stream_output(
         process.stdout,
         "backend",
-        threading.Lock(),
+        write,
         startup.ready,
         "Uvicorn running on",
         startup,

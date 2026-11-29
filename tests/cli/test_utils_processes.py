@@ -239,7 +239,7 @@ class TestStreamOutput:
         ready = threading.Event()
         try:
             assert proc.stdout is not None
-            utils._stream_output(proc.stdout, "backend", threading.Lock(), ready)
+            utils._stream_output(proc.stdout, "backend", print, ready)
         finally:
             proc.wait(timeout=10)
             assert proc.stdout is not None

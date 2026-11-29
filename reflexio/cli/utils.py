@@ -8,6 +8,7 @@ import errno
 import hashlib
 import json
 import os
+import queue
 import re
 import secrets
 import signal
@@ -439,10 +440,65 @@ class _ListenerLiveness:
         )
 
 
+class _EmbeddedServiceOutput:
+    """Keep the embedded supervisor and pipe readers independent of the log sink."""
+
+    def __init__(self) -> None:
+        self.messages: queue.Queue[str] = queue.Queue(maxsize=256)
+        self.finished = threading.Event()
+        self.stream = sys.stdout
+        # The daemon must not hold Python's buffered stdout lock at exit.
+        # Actual pipes use an independent raw descriptor. Test/redirected
+        # in-memory streams can still consume the same line interface.
+        try:
+            self.fd = os.dup(self.stream.fileno())
+        except (AttributeError, OSError):
+            self.fd = None
+        self.thread = threading.Thread(target=self._forward, daemon=True)
+        try:
+            self.thread.start()
+        except BaseException:
+            if self.fd is not None:
+                os.close(self.fd)
+            raise
+
+    def submit(self, message: str) -> None:
+        with contextlib.suppress(queue.Full):
+            self.messages.put_nowait(message[:8192])
+
+    def _forward(self) -> None:
+        try:
+            while not self.finished.is_set() or not self.messages.empty():
+                try:
+                    message = self.messages.get(timeout=0.1) + "\n"
+                except queue.Empty:
+                    continue
+                if self.fd is None:
+                    self.stream.write(message)
+                    self.stream.flush()
+                else:
+                    encoding = self.stream.encoding or "utf-8"
+                    remaining = memoryview(
+                        message.encode(encoding, errors="backslashreplace")
+                    )
+                    while remaining:
+                        remaining = remaining[os.write(self.fd, remaining) :]
+        except OSError:
+            # The child and its supervisor can continue without a log sink.
+            pass
+        finally:
+            if self.fd is not None:
+                os.close(self.fd)
+
+    def close(self) -> None:
+        self.finished.set()
+        self.thread.join(timeout=0.2)
+
+
 def _stream_output(
     stream: Iterable[bytes],
     service_name: str,
-    lock: threading.Lock,
+    write: Callable[[str], None],
     ready_event: threading.Event,
     ready_marker: str | None = None,
     listener_startup: _ListenerStartup | None = None,
@@ -452,7 +508,7 @@ def _stream_output(
     Args:
         stream: Output pipe of the child process.
         service_name: Name of the service for prefixing.
-        lock: Lock to prevent interleaved partial lines.
+        write: Deliver one formatted log line to the supervisor's output.
         ready_event: Event to set when the service is ready.
         ready_marker: Specific readiness line expected from this child.
     """
@@ -468,10 +524,7 @@ def _stream_output(
             listener_startup.observe(line, ready=ready)
         elif ready:
             ready_event.set()
-        formatted = format_service_line(service_name, line)
-        with lock:
-            sys.stdout.write(formatted + "\n")
-            sys.stdout.flush()
+        write(format_service_line(service_name, line))
 
 
 def _wait_for_all_ready(
@@ -519,6 +572,7 @@ class _ServiceSupervisor:
     required_service_starting: bool = False
     listener_startup: _ListenerStartup | None = None
     listener_liveness: _ListenerLiveness | None = None
+    embedded_output: _EmbeddedServiceOutput | None = None
 
     def report_starting(self, starting: bool) -> None:
         if self.required_service_starting == starting:
@@ -531,7 +585,22 @@ class _ServiceSupervisor:
         if name == self.required_service:
             self.required_service_exit = "stopped" if stopped else "failed"
 
+    def prepare_output(self) -> None:
+        service = self.service_configs.get(self.required_service or "")
+        if service is not None and service.watch_listener_startup:
+            self.embedded_output = _EmbeddedServiceOutput()
+
+    def finish(self) -> None:
+        try:
+            self.report_starting(False)
+        finally:
+            if self.embedded_output is not None:
+                self.embedded_output.close()
+
     def write_output(self, message: str) -> None:
+        if self.embedded_output is not None:
+            self.embedded_output.submit(message)
+            return
         with self.output_lock:
             sys.stdout.write(message + "\n")
             sys.stdout.flush()
@@ -585,7 +654,7 @@ class _ServiceSupervisor:
                 args=(
                     proc.stdout,
                     svc.name,
-                    self.output_lock,
+                    self.write_output,
                     ready_event,
                     svc.ready_marker,
                     startup,
@@ -820,6 +889,7 @@ def run_services(
             return
         ensure_requested_ports_available(ports)
         owns_records = True
+        supervisor.prepare_output()
         for path in set(supervisor.stop_request_paths.values()).difference(
             (required_stop,)
         ):
@@ -896,7 +966,7 @@ def run_services(
         finally:
             for signum, handler in handlers.items():
                 signal.signal(signum, handler)
-            supervisor.report_starting(False)
+            supervisor.finish()
 
 
 def stop_services(
