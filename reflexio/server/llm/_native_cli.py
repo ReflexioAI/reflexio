@@ -230,16 +230,32 @@ class NativeCLIOwner:
         with _live_owners_lock:
             _live_owners.add(self)
 
+    def create_embedded_worker(self, context: Any, payload: bytes) -> tuple[Any, Any]:
+        from reflexio.server.llm._embedded_completion import run_embedded_completion
+
+        return self._create_worker(
+            context,
+            run_embedded_completion,
+            payload,
+            self.context.directory,
+            self.context.response_socket,
+        )
+
     def create_worker(
         self, context: Any, target: Any, params: dict[str, Any]
     ) -> tuple[Any, Any]:
         """Create the isolated worker and retire all resources on factory failure."""
+        return self._create_worker(context, target, params, self.context)
+
+    def _create_worker(
+        self, context: Any, target: Any, payload: Any, *native: Any
+    ) -> tuple[Any, Any]:
         result_queue = None
         try:
             result_queue = context.Queue(maxsize=1)
             process = context.Process(
                 target=target,
-                args=(params, result_queue, self.deadline, self.context),
+                args=(payload, result_queue, self.deadline, *native),
                 daemon=True,
             )
             return process, result_queue

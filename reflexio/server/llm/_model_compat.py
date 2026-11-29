@@ -17,6 +17,7 @@ import reflexio.provider_bootstrap  # noqa: F401
 
 # isort: split
 
+import os
 from collections.abc import Mapping
 from typing import Any
 
@@ -85,6 +86,17 @@ def qualified_model_id(model: str) -> str | None:
     if name in ANTHROPIC_MODELS and provider in ("", "anthropic"):
         return name
     return None
+
+
+def enable_configured_braintrust() -> bool:
+    """Install the configured completion callback once in this process."""
+    if not os.environ.get("BRAINTRUST_API_KEY") or "braintrust" in (
+        litellm.callbacks or []
+    ):
+        return False
+    litellm.callbacks = litellm.callbacks or []
+    litellm.callbacks.append("braintrust")
+    return True
 
 
 def ensure_model_capabilities(model: str) -> None:

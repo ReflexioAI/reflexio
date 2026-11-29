@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+import pickle
 import socket
 import subprocess
 import sys
@@ -28,11 +29,10 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
             import socket
             import sys
 
-            from reflexio.server.llm._litellm_subprocess import (
-                run_embedded_completion_worker,
-            )
+            from reflexio.server.llm._embedded_completion import watch_embedded_listener
 
             def finish_with_large_result(port, result):
+                watch_embedded_listener()
                 # Keep the probe open through multiprocessing's queue-feeder
                 # shutdown, where flushing requires the listener to read.
                 global probe
@@ -44,8 +44,8 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
                 spawn = multiprocessing.get_context("spawn")
                 result = spawn.Queue()
                 worker = spawn.Process(
-                    target=run_embedded_completion_worker,
-                    args=(None, finish_with_large_result, int(sys.argv[1]), result),
+                    target=finish_with_large_result,
+                    args=(int(sys.argv[1]), result),
                 )
                 worker.start()
                 sys.stdin.read()
@@ -73,6 +73,41 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
                 if listener.poll() is None:
                     listener.kill()
                 listener.wait(timeout=10)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_embedded_completion_installs_accepted_model_and_tracing(
+    tmp_path, monkeypatch, private
+):
+    from reflexio.server.llm import _embedded_completion as embedded
+    from reflexio.server.llm import _litellm_subprocess as process
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "false")
+    monkeypatch.setenv("BRAINTRUST_API_KEY", "synthetic")
+    monkeypatch.setattr(process.litellm, "callbacks", [])
+    monkeypatch.setattr(embedded, "watch_embedded_listener", lambda: None)
+    register_model = Mock()
+    monkeypatch.setattr(process.litellm, "register_model", register_model)
+
+    params = {"model": "openai/gpt-4o", "reflexio_private_provider_io": private}
+    entries = {"gpt-4o": {"litellm_provider": "openai", "max_input_tokens": 123}}
+    result_queue = object()
+    caller, worker = socket.socketpair()
+    with caller, worker:
+
+        def verify_dispatch(request, result, deadline, native_context):
+            assert request == params
+            assert result is result_queue and deadline == 123.0
+            assert native_context.directory == str(tmp_path)
+            assert native_context.response_socket is worker
+            assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "false"
+            assert process.litellm.callbacks == ([] if private else ["braintrust"])
+
+        monkeypatch.setattr(process, "_litellm_completion_worker", verify_dispatch)
+        embedded.run_embedded_completion(
+            pickle.dumps((params, entries)), result_queue, 123.0, str(tmp_path), worker
+        )
+    register_model.assert_called_once_with(entries, persist_across_reloads=False)
 
 
 @pytest.fixture

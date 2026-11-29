@@ -34,12 +34,11 @@ import multiprocessing
 import os
 import queue
 import re
-import socket
 import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import partial
+from multiprocessing.reduction import ForkingPickler
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
@@ -53,7 +52,6 @@ from reflexio.server.llm._litellm_subprocess import (
     _raise_completion_error,
     require_private_provider_rules,
     retire_completion_worker,
-    run_embedded_completion_worker,
     start_completion_worker,
 )
 from reflexio.server.llm._litellm_types import (
@@ -77,6 +75,7 @@ from reflexio.server.llm._minimax_quota import (
 from reflexio.server.llm._model_compat import (
     apply_model_request_policy,
     ensure_model_capabilities,
+    qualified_model_id,
     reasoning_exhausted_retry_extra_body,
 )
 from reflexio.server.llm._native_cli import (
@@ -725,27 +724,41 @@ def record_terminal_llm_failure() -> None:
     record_health("llm.failures")
 
 
-_embedded_worker_entrypoint: Callable[..., None] | None = None
+_embedded_completion_workers = False
 
 
-def configure_embedded_completion_workers(
-    fork_lifetime: socket.socket | None,
-) -> None:
+def configure_embedded_completion_workers() -> None:
     """Select physical worker ownership for this dedicated listener process."""
-    global _embedded_worker_entrypoint
-    _embedded_worker_entrypoint = partial(run_embedded_completion_worker, fork_lifetime)
+    global _embedded_completion_workers
+    _embedded_completion_workers = True
 
 
 def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
     """Own physical execution until receipt or the single attempt deadline."""
     provider_timeout = params.get("timeout")
     hard_timeout = deadline - time.monotonic()
-    worker = _litellm_completion_worker
-    if _embedded_worker_entrypoint is not None:
-        worker = partial(_embedded_worker_entrypoint, worker)
-    process_context = multiprocessing.get_context()
-    native_owner = NativeCLIOwner(deadline)
-    process, result_queue = native_owner.create_worker(process_context, worker, params)
+    if _embedded_completion_workers:
+        from reflexio.server.llm._litellm_subprocess import litellm
+
+        process_context = multiprocessing.get_context("spawn")
+        model = params["model"]
+        model_keys = {model, model.partition("/")[2], qualified_model_id(model)}
+        entries = {
+            key: litellm.model_cost[key]
+            for key in model_keys
+            if key and key in litellm.model_cost
+        }
+        payload = bytes(ForkingPickler.dumps((params, entries)))
+        native_owner = NativeCLIOwner(deadline)
+        process, result_queue = native_owner.create_embedded_worker(
+            process_context, payload
+        )
+    else:
+        process_context = multiprocessing.get_context()
+        native_owner = NativeCLIOwner(deadline)
+        process, result_queue = native_owner.create_worker(
+            process_context, _litellm_completion_worker, params
+        )
     try:
         if time.monotonic() >= deadline:
             raise LLMHardTimeoutError("LLM request deadline expired before startup")

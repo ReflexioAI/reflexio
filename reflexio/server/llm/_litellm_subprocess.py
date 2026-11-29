@@ -27,14 +27,11 @@ import logging
 import multiprocessing
 import os
 import pickle
-import socket
 import threading
 import time
-from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime
-from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any, NoReturn
@@ -417,32 +414,6 @@ def _register_local_cli_providers() -> None:
 
     register_native_cli()
     register_openclaw()
-
-
-def run_embedded_completion_worker(
-    fork_lifetime: socket.socket | None, worker: Callable[..., None], *args: Any
-) -> None:
-    """Retire the physical worker if its replaceable listener disappears."""
-    sentinel: int | socket.socket
-    if fork_lifetime is None:
-        parent = multiprocessing.parent_process()
-        if parent is None:
-            raise RuntimeError("An embedded completion requires an owning listener")
-        sentinel = parent.sentinel
-    else:
-        sentinel = fork_lifetime
-
-    def watch_listener() -> None:
-        wait([sentinel])
-        # Keep watching while the queue feeder flushes. A dead listener cannot drain it.
-        os._exit(1)
-
-    if wait([sentinel], timeout=0):
-        os._exit(1)
-    threading.Thread(
-        target=watch_listener, name="reflexio-completion-listener", daemon=True
-    ).start()
-    worker(*args)
 
 
 def _litellm_completion_worker(

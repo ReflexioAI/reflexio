@@ -3,8 +3,6 @@
 import argparse
 import asyncio
 import contextlib
-import errno
-import multiprocessing
 import os
 import socket
 import time
@@ -23,44 +21,6 @@ from reflexio.startup_signals import (
 )
 
 
-def _prepare_fork_listener(
-    config: uvicorn.Config, stack: contextlib.ExitStack
-) -> tuple[list[socket.socket], socket.socket]:
-    # Own the actual socket objects so a forked child can close its copies.
-    # Binding here reserves the port. Uvicorn starts listening after lifespan.
-    addresses = socket.getaddrinfo(
-        config.host, config.port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
-    )
-    listeners = []
-    for family, kind, protocol, _, address in dict.fromkeys(addresses):
-        listener = stack.enter_context(socket.socket(family, kind, protocol))
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if family == socket.AF_INET6:
-            listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        try:
-            listener.bind(address)
-        except OSError as exc:
-            if exc.errno != errno.EADDRNOTAVAIL:
-                raise
-            listener.close()
-        else:
-            listeners.append(listener)
-    if not listeners:
-        raise OSError(errno.EADDRNOTAVAIL, "No address available for embedded listener")
-
-    receiver, writer = socket.socketpair()
-    stack.enter_context(receiver)
-    stack.enter_context(writer)
-
-    def release_listener_handles() -> None:
-        writer.close()
-        for listener in listeners:
-            listener.close()
-
-    os.register_at_fork(after_in_child=release_listener_handles)
-    return listeners, receiver
-
-
 class _EmbeddedServer(uvicorn.Server):
     _last_progress_report = float("-inf")
     report_progress: Callable[[bytes], None] | None = None
@@ -68,8 +28,6 @@ class _EmbeddedServer(uvicorn.Server):
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         with report_sqlite_startup():
             await super().startup(sockets=sockets)
-        if self.started and sockets:
-            self._log_started_message(sockets)
 
     async def on_tick(self, counter: int) -> bool:
         should_exit = await super().on_tick(counter)
@@ -119,6 +77,12 @@ def main() -> None:
     initialize_server_runtime()
     reject_removed_env(os.environ, canonical="services start")
     _prepare_local_backend(args.host, args.port, require_sqlite=True)
+    if args.supervisor_heartbeat is not None:
+        from reflexio.server.llm._litellm_text_generation import (
+            configure_embedded_completion_workers,
+        )
+
+        configure_embedded_completion_workers()
     config = uvicorn.Config(
         "reflexio.server.api:app",
         host=args.host,
@@ -129,16 +93,7 @@ def main() -> None:
     )
     server = _EmbeddedServer(config)
     with contextlib.ExitStack() as stack:
-        listeners = None
         if args.supervisor_heartbeat is not None:
-            from reflexio.server.llm._litellm_text_generation import (
-                configure_embedded_completion_workers,
-            )
-
-            lifetime = None
-            if multiprocessing.get_start_method() == "fork":
-                listeners, lifetime = _prepare_fork_listener(config, stack)
-            configure_embedded_completion_workers(lifetime)
             port, token = args.supervisor_heartbeat
             endpoint = ("127.0.0.1", int(port))
             generation = bytes.fromhex(token)
@@ -152,10 +107,7 @@ def main() -> None:
                     transport.sendto(generation + event, endpoint)
 
             server.report_progress = report_progress
-        if listeners is None:
-            server.run()
-        else:
-            server.run(sockets=listeners)
+        server.run()
     if not server.started:
         raise SystemExit(1)
 

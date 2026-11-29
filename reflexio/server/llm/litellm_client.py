@@ -14,7 +14,6 @@ import reflexio.provider_bootstrap  # noqa: F401
 import hashlib
 import json
 import logging
-import os
 from typing import Any
 
 import litellm
@@ -103,6 +102,7 @@ from reflexio.server.llm._litellm_types import (
 from reflexio.server.llm._litellm_types import (
     StructuredOutputParseError as StructuredOutputParseError,
 )
+from reflexio.server.llm._model_compat import enable_configured_braintrust
 from reflexio.server.llm.llm_utils import is_pydantic_model
 from reflexio.server.llm.providers.native_cli_provider import (
     register_native_provider as _register_native_cli,
@@ -191,11 +191,7 @@ class LiteLLMClient(TextGenerationMixin, EmbeddingMixin, StructuredOutputMixin):
         self._default_embedding_model: str | None = None
 
         # Enable Braintrust observability when API key is configured
-        if os.environ.get("BRAINTRUST_API_KEY") and "braintrust" not in (
-            litellm.callbacks or []
-        ):
-            litellm.callbacks = litellm.callbacks or []
-            litellm.callbacks.append("braintrust")
+        if enable_configured_braintrust():
             self.logger.info("Braintrust observability enabled")
 
     def _resolve_api_key(

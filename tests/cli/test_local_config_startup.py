@@ -199,11 +199,10 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
         arguments.extend(("--supervisor-heartbeat", "15088", "00"))
     monkeypatch.setattr("sys.argv", arguments)
     selected = []
-    monkeypatch.setattr(_embedded.multiprocessing, "get_start_method", lambda: "spawn")
     monkeypatch.setattr(
         _litellm_text_generation,
         "configure_embedded_completion_workers",
-        lambda lifetime: selected.append(lifetime),
+        lambda: selected.append(True),
     )
     monkeypatch.setattr(_embedded, "initialize_server_runtime", lambda: None)
     monkeypatch.setattr(
@@ -219,37 +218,7 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
         _embedded.main()
 
     assert exc.value.code == 1
-    assert selected == ([None] if supervised else [])
-
-
-@pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="fork only")
-def test_fork_child_drops_listener_and_lifetime_writer(monkeypatch):
-    import contextlib
-    import socket
-
-    from reflexio.server import _embedded
-
-    child_callbacks = []
-    monkeypatch.setattr(
-        os,
-        "register_at_fork",
-        lambda *, after_in_child: child_callbacks.append(after_in_child),
-    )
-    with contextlib.ExitStack() as stack:
-        config = _embedded.uvicorn.Config("unused", host="127.0.0.1", port=0)
-        listeners, lifetime = _embedded._prepare_fork_listener(config, stack)
-        (listener,) = listeners
-        address = listener.getsockname()
-        assert address[1]
-        with socket.socket() as peer:
-            peer.settimeout(1)
-            assert peer.connect_ex(address) != 0
-        (drop_listener_handles,) = child_callbacks
-        drop_listener_handles()
-
-        assert listener.fileno() == -1
-        lifetime.settimeout(1)
-        assert lifetime.recv(1) == b""
+    assert selected == ([True] if supervised else [])
 
 
 def test_embedded_shutdown_reports_responsive_drain(monkeypatch):
