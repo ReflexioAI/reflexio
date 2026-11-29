@@ -12,13 +12,18 @@ An adapter whose `get_version()` returns `None` still works, but each caller loa
 current configuration without caching it. Implement revision probing to obtain
 safe reuse. Failed construction-time probes likewise remain uncached.
 
-Time is not proof that configuration remains current. The existing one-hour
-instance turnover and `REFLEXIO_CACHE_MAX_SIZE` capacity are retained: instances
-also capture model defaults and prompt assets outside the organization revision.
-Removing turnover safely requires a version/reload owner for every captured
-input, not merely changing TTLCache to LRUCache. This change adds no input and
-claims no supported-knob reduction. `get_cache_stats()` keeps its size/capacity/
-TTL diagnostic shape.
+Instances turn over after an hour and capture model and prompt defaults that
+have no organization revision. Cross-request reuse still requires a matching
+version. Cached contexts share immutable prompt assets and account for the
+estimated bytes of their retained configurations, including the current
+project overlay. Each admission or weight update uses observed spare host
+and cgroup memory as its retention budget. File-backed SQLite also reserves
+descriptor headroom based on the process soft limit and live descriptor use.
+A database opened in WAL mode can retain the main, WAL and shared-memory
+files. Under descriptor pressure, the process collects unreachable SQLite
+connections before a cold open and after eviction. Eviction releases the cache's reference and preserves active borrowers. Diagnostics report entry count,
+retained bytes and the turnover bound. Remove the retired
+`REFLEXIO_CACHE_MAX_SIZE` variable from startup configuration.
 
 Regression coverage includes failed/unsupported probes, failed refresh and
 recovery, real file-backed configuration through the HTTP route, concurrent

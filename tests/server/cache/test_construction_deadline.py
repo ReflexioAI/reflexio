@@ -47,6 +47,8 @@ def construction(monkeypatch):
     ready = Mock()
     ready.loaded_config_version.return_value = ("db", 1)
     ready.current_config_version.return_value = ("db", 1)
+    ready.request_context.configurator.retained_configurations.return_value = ()
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
     lock = _ObservedLock()
     org_id = "construction-deadline"
     index = hash((org_id, None)) % cache._REFLEXIO_CONSTRUCTION_LOCK_STRIPES

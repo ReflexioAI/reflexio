@@ -281,6 +281,80 @@ def _cgroup_memory_current_bytes() -> int | None:
     )
 
 
+def _cgroup_memory_headroom_bytes() -> int | None:
+    """Find the tightest paired usage and limit across visible cgroup scopes."""
+    remaining: list[int] = []
+    for controller, maximum, current, inactive_file_field in (
+        ("unified", "memory.max", "memory.current", "inactive_file"),
+        (
+            "memory",
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            "total_inactive_file",
+        ),
+    ):
+        scopes: set[Path] = set()
+        for candidate in _cgroup_candidate_paths(controller, maximum):
+            scope = candidate.parent
+            if ".." in scope.parts or not scope.is_relative_to(_CGROUP_ROOT):
+                continue
+            scopes.add(scope)
+            scopes.update(
+                ancestor
+                for ancestor in scope.parents
+                if ancestor.is_relative_to(_CGROUP_ROOT)
+            )
+        for scope in scopes:
+            limit = _read_path_text(scope / maximum)
+            if limit is None or not limit.isdecimal():
+                continue
+            usage = _read_path_text(scope / current)
+            if usage is None or not usage.isdecimal():
+                remaining.append(0)
+                continue
+            # Charged inactive file pages can be reclaimed by the kernel.
+            # Use the statistic from the same scope as the usage and limit.
+            reclaimable = 0
+            stats = _read_path_text(scope / "memory.stat") or ""
+            for line in stats.splitlines():
+                field, _, value = line.partition(" ")
+                if field == inactive_file_field and value.isdecimal():
+                    reclaimable = min(int(usage), int(value))
+                    break
+            remaining.append(max(0, int(limit) - int(usage) + reclaimable))
+    return min(remaining, default=None)
+
+
+def available_memory_for_optional_work() -> int | None:
+    """Use the tighter of host headroom and the visible cgroup budget."""
+    import psutil
+
+    try:
+        host = int(psutil.virtual_memory().available)
+    except (OSError, RuntimeError):
+        host = _available_memory_bytes()
+    cgroup = _cgroup_memory_headroom_bytes()
+    return min((value for value in (host, cgroup) if value is not None), default=None)
+
+
+def available_file_descriptors() -> int | None:
+    """Measure spare descriptors on systems with a process soft limit."""
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    import psutil
+
+    try:
+        bound, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if bound == resource.RLIM_INFINITY:
+            return None
+        return max(0, bound - psutil.Process().num_fds())
+    except (OSError, ValueError, AttributeError, psutil.Error):
+        return 0
+
+
 def _cgroup_pids_limit() -> int | None:
     v2_limit = _positive_int_from_text(_read_first_cgroup_value("unified", "pids.max"))
     if v2_limit is not None:
@@ -327,11 +401,7 @@ def publish_hardware_capacity_snapshot() -> dict[str, int | str | float | None]:
     cgroup_pids_current = _cgroup_pids_current()
     cgroup_memory_limit = _cgroup_memory_limit_bytes()
     cgroup_memory_current = _cgroup_memory_current_bytes()
-    cgroup_available_memory = (
-        max(0, cgroup_memory_limit - cgroup_memory_current)
-        if cgroup_memory_limit is not None and cgroup_memory_current is not None
-        else None
-    )
+    cgroup_available_memory = _cgroup_memory_headroom_bytes()
     anyio_stats = _anyio_threadpool_stats()
     host_thread_budget_candidates = [
         value - process_os_threads

@@ -1,5 +1,6 @@
 """Shared distribution upgrade diagnostics; removed names never resolve values."""
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -438,3 +439,12 @@ def reject_removed_env(
         "guidance above and remove the old assignments; "
         "see the configuration upgrade guide. Values are never copied."
     )
+
+
+def warn_retired_cache_capacity(env: Mapping[str, object]) -> None:
+    """Accept old launch files while ignoring their obsolete entry-count policy."""
+    if "REFLEXIO_CACHE_MAX_SIZE" in env:
+        logging.getLogger(__name__).warning(
+            "REFLEXIO_CACHE_MAX_SIZE is retired. Cache retention uses available "
+            "memory. Remove the old assignment."
+        )

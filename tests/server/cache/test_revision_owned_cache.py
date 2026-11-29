@@ -13,8 +13,9 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
-def clean_cache():
+def clean_cache(monkeypatch):
     cache.clear_reflexio_cache()
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
     yield
     cache.clear_reflexio_cache()
 
@@ -23,6 +24,12 @@ def _instance(value, version):
     return SimpleNamespace(
         org_id="cache-regression-org",
         value=value,
+        request_context=SimpleNamespace(
+            storage=None,
+            configurator=SimpleNamespace(
+                retained_configurations=tuple, set_retention_listener=lambda _: None
+            ),
+        ),
         loaded_config_version=lambda: version,
         current_config_version=lambda: version,
     )

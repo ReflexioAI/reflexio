@@ -3,13 +3,16 @@ from __future__ import annotations
 import logging
 import threading
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
+import psutil
 import pytest
 from fastapi import status
 
 import reflexio.server.operation_limiter as operation_limiter_module
 from reflexio.server.operation_limiter import (
+    available_memory_for_optional_work,
     limiter_http_exception,
     operation_limit,
     publish_hardware_capacity_snapshot,
@@ -188,6 +191,9 @@ def test_publish_hardware_capacity_snapshot_reports_hardware_guidance(monkeypatc
     monkeypatch.setattr(
         operation_limiter_module, "_cgroup_memory_current_bytes", lambda: None
     )
+    monkeypatch.setattr(
+        operation_limiter_module, "_cgroup_memory_headroom_bytes", lambda: None
+    )
     monkeypatch.setattr(operation_limiter_module, "_cgroup_pids_limit", lambda: None)
     monkeypatch.setattr(operation_limiter_module, "_cgroup_pids_current", lambda: None)
     monkeypatch.setattr(
@@ -263,6 +269,41 @@ def test_publish_hardware_capacity_snapshot_prefers_cgroup_v2(monkeypatch, tmp_p
     assert snapshot["cgroup_memory_current_bytes"] == 600
     assert snapshot["available_memory_bytes"] == 400
     assert snapshot["hardware_guidance_publish_limit"] == 4
+
+
+def test_optional_memory_uses_tightest_visible_scope_and_host(monkeypatch, tmp_path):
+    membership = tmp_path / "membership"
+    membership.write_text("0::/container/worker\n")
+    container = tmp_path / "container"
+    worker = container / "worker"
+    worker.mkdir(parents=True)
+    monkeypatch.setattr(operation_limiter_module, "_CGROUP_ROOT", tmp_path)
+    monkeypatch.setattr(operation_limiter_module, "_PROC_SELF_CGROUP", membership)
+    host_available = [128]
+    monkeypatch.setattr(
+        psutil, "virtual_memory", lambda: SimpleNamespace(available=host_available[0])
+    )
+
+    (tmp_path / "memory.max").write_text("max")
+    (tmp_path / "memory.current").write_text("500")
+    (container / "memory.max").write_text("256")
+    (container / "memory.current").write_text("255")
+    (worker / "memory.max").write_text("128")
+    (worker / "memory.current").write_text("110")
+    assert available_memory_for_optional_work() == 1
+    assert publish_hardware_capacity_snapshot()["available_memory_bytes"] == 1
+
+    (container / "memory.stat").write_text("active_file 80\ninactive_file 64\n")
+    (worker / "memory.stat").write_text("inactive_file 10\n")
+    assert available_memory_for_optional_work() == 28
+    (container / "memory.stat").write_text("inactive_file invalid\n")
+    assert available_memory_for_optional_work() == 1
+
+    (container / "memory.current").write_text("250")
+    host_available[0] = 4
+    assert available_memory_for_optional_work() == 4
+    (worker / "memory.current").unlink()
+    assert available_memory_for_optional_work() == 0
 
 
 def test_publish_hardware_capacity_snapshot_reads_cgroup_v1(monkeypatch, tmp_path):

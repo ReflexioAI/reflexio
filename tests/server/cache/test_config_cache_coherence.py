@@ -40,12 +40,13 @@ def policy(monkeypatch):
         instance = object.__new__(ConfigMixin)
         instance.org_id = org_id
         instance.request_context = cast(
-            RequestContext, SimpleNamespace(configurator=configurator)
+            RequestContext, SimpleNamespace(configurator=configurator, storage=None)
         )
         builds.append(instance)
         return instance
 
     monkeypatch.setattr(cache, "Reflexio", construct)
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
     cache.clear_reflexio_cache()
     yield SimpleNamespace(
         durable=durable, storage=storage, builds=builds, construct=construct

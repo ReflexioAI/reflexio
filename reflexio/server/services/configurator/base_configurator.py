@@ -62,6 +62,8 @@ class BaseConfigurator(ABC):
         dict[type[StorageConfig], Callable[[Any], bool]]
     ]
 
+    _retention_changed: Callable[[], None] | None = None
+
     def __init__(
         self,
         org_id: str,
@@ -128,6 +130,18 @@ class BaseConfigurator(ABC):
         """
         return self.config
 
+    def retained_configurations(self) -> tuple[Config, ...]:
+        """Expose configurations owned by this context without loading any data."""
+        return (self.config,)
+
+    def set_retention_listener(self, listener: Callable[[], None]) -> None:
+        """Notify the context owner after an owned configuration changes."""
+        self._retention_changed = listener
+
+    def _notify_retention_changed(self) -> None:
+        if self._retention_changed is not None:
+            self._retention_changed()
+
     def get_config_for_response(self) -> dict[str, Any]:
         """Return config serialized for API responses."""
         return self.config.model_dump(mode="json")
@@ -169,6 +183,7 @@ class BaseConfigurator(ABC):
     def set_config(self, config: Config) -> None:
         self.config_storage.save_config(config=config)
         self.config = config
+        self._notify_retention_changed()
 
     def set_config_by_name(
         self,
