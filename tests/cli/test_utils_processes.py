@@ -388,8 +388,15 @@ def test_shutdown_retries_scratch_after_native_lease_releases(tmp_path, monkeypa
 
 
 def test_forced_listener_stop_reserves_time_to_reap_scratch(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
     root = tmp_path / "retired"
     root.mkdir(mode=0o700)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
+    attempt.mkdir()
+    scratch.prepare_scratch_leases(attempt)
+    lease = scratch.try_scratch_lease(attempt, "broker")
+    assert lease is not None
     supervisor = _supervisor(tmp_path, {})
     supervisor.required_service = "listener"
     liveness = utils._ListenerLiveness.open()
@@ -412,11 +419,15 @@ def test_forced_listener_stop_reserves_time_to_reap_scratch(tmp_path, monkeypatc
     def sleep(seconds):
         nonlocal current
         current += seconds
+        if not lease.closed:
+            assert attempt.exists()
+            lease.close()
 
     listener.wait.side_effect = wait
     monkeypatch.setattr(utils.time, "monotonic", lambda: current)
     monkeypatch.setattr(utils.time, "sleep", sleep)
-    supervisor.stop_started_services()
+    with lease:
+        supervisor.stop_started_services()
 
     assert len(waits) == 1 and 0 < waits[0] < 3
     listener.kill.assert_called_once()

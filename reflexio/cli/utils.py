@@ -844,8 +844,6 @@ class _ServiceSupervisor:
         if self.scratch_reaper is not None:
             self.scratch_reaper.join(timeout=max(0, deadline - time.monotonic()))
         self.reap_retired_scratch()
-        for thread in self.threads.values():
-            thread.join(timeout=1.0)
         while self.retired_scratch:
             remaining = max(0, deadline - time.monotonic())
             if self.scratch_reaper is not None:
@@ -857,10 +855,12 @@ class _ServiceSupervisor:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(remaining, _SERVICE_MONITOR_POLL_INTERVAL_SECS))
+            time.sleep(min(remaining, _SERVICE_READY_POLL_INTERVAL_SECS))
             if time.monotonic() >= deadline:
                 break
             self.reap_retired_scratch()
+        for thread in self.threads.values():
+            thread.join(timeout=1.0)
 
     def request_shutdown(self, _signum: int, _frame: object = None) -> None:
         # A handler may interrupt write_output while its non-reentrant lock is

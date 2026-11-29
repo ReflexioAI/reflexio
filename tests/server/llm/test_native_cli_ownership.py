@@ -191,7 +191,10 @@ def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypat
         root.chmod(0o700)
 
 
-def test_reaper_preserves_scratch_when_receipt_marker_scan_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["marker_scan", "lease_stat"])
+def test_reaper_preserves_scratch_when_ownership_check_fails(
+    tmp_path, monkeypatch, failure
+):
     from reflexio.server.llm import _native_cli_process as scratch
 
     root = tmp_path / "retired"
@@ -199,7 +202,10 @@ def test_reaper_preserves_scratch_when_receipt_marker_scan_fails(tmp_path, monke
     attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
     attempt.mkdir()
     marker = attempt / scratch._NATIVE_LAUNCH_PENDING.format(1)
-    marker.touch()
+    if failure == "marker_scan":
+        marker.touch()
+    output = attempt / "synthetic-output"
+    output.touch()
     scratch.prepare_scratch_leases(attempt)
     real_iterdir = Path.iterdir
 
@@ -208,9 +214,20 @@ def test_reaper_preserves_scratch_when_receipt_marker_scan_fails(tmp_path, monke
             raise PermissionError("synthetic marker scan failure")
         return real_iterdir(path)
 
-    monkeypatch.setattr(Path, "iterdir", fail_attempt_scan)
+    if failure == "marker_scan":
+        monkeypatch.setattr(Path, "iterdir", fail_attempt_scan)
+    else:
+        guard = scratch._scratch_lease_path(attempt, "completion")
+        real_lstat = Path.lstat
+
+        def fail_guard_stat(path):
+            if path == guard:
+                raise PermissionError("synthetic lease metadata failure")
+            return real_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", fail_guard_stat)
     assert not scratch.retire_embedded_scratch(root)
-    assert marker.is_file()
+    assert output.is_file()
 
 
 @pytest.mark.parametrize("failure", ["guard", "marker"])

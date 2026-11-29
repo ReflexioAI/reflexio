@@ -79,6 +79,15 @@ def remove_scratch_leases(attempt: Path) -> None:
         _scratch_lease_path(attempt, role).unlink(missing_ok=True)
 
 
+def _scratch_entry_exists(path: Path) -> bool:
+    """Treat only definite absence as safe to skip during retirement."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def retire_embedded_scratch(root: Path) -> bool:
     """Return whether an exited listener's root needs no more cleanup passes."""
     retry = False
@@ -98,7 +107,9 @@ def retire_embedded_scratch(root: Path) -> bool:
                     for role in ("completion", "broker"):
                         # A listener can die while preparing an attempt. Neither
                         # role may create a guard once that listener is gone.
-                        if not _scratch_lease_path(attempt, role).exists():
+                        if not _scratch_entry_exists(
+                            _scratch_lease_path(attempt, role)
+                        ):
                             continue
                         lease = try_scratch_lease(attempt, role)
                         if lease is None:
@@ -125,12 +136,14 @@ def retire_embedded_scratch(root: Path) -> bool:
         # The listener may have retired the attempt before deleting its guards.
         for role in ("completion", "broker"):
             suffix = f".{role}.lease"
-            for guard in root.glob(f"{NATIVE_SCRATCH_PREFIX}*{suffix}"):
+            for guard in root.iterdir():
+                if not fnmatchcase(guard.name, f"{NATIVE_SCRATCH_PREFIX}*{suffix}"):
+                    continue
                 attempt = guard.with_name(guard.name.removesuffix(suffix))
                 try:
                     if not os.path.samestat(identity, private_scratch_root(root)):
                         return False
-                    if not attempt.exists():
+                    if not _scratch_entry_exists(attempt):
                         guard.unlink(missing_ok=True)
                 except OSError:
                     retry = True
