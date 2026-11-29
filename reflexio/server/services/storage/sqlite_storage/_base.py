@@ -34,6 +34,7 @@ from reflexio.server.services.storage.storage_base import BaseStorage
 from reflexio.startup_signals import observe_sqlite_recovery
 
 from ._connection import VecAwareConnection
+from ._open_admission import sqlite_open_admission
 from .migrations import VEC_STEP
 
 # isort: off
@@ -209,68 +210,69 @@ class SQLiteStorageBase(
 
         logger.info("SQLite Storage for org %s using db_path: %s", org_id, db_path)
 
-        # Ensure parent directory exists
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        initialization_lock = _get_sqlite_initialization_lock(db_path)
+        with sqlite_open_admission(db_path):
+            # Ensure parent directory exists
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            initialization_lock = _get_sqlite_initialization_lock(db_path)
 
-        # SQLite's journal-mode negotiation can fail immediately when another
-        # connection is cold-starting the same file. Serialize that setup by
-        # database path while allowing unrelated SQLite files to initialize in
-        # parallel.
-        with observe_sqlite_recovery(), initialization_lock:
-            reserve_new_sqlite_dataset(db_path, org_id)
-            self.conn = sqlite3.connect(
-                db_path, check_same_thread=False, factory=VecAwareConnection
+            # SQLite's journal-mode negotiation can fail immediately when another
+            # connection is cold-starting the same file. Serialize that setup by
+            # database path while allowing unrelated SQLite files to initialize in
+            # parallel.
+            with observe_sqlite_recovery(), initialization_lock:
+                reserve_new_sqlite_dataset(db_path, org_id)
+                self.conn = sqlite3.connect(
+                    db_path, check_same_thread=False, factory=VecAwareConnection
+                )
+                self.conn.row_factory = sqlite3.Row
+                if db_path == ":memory:":
+                    retain_private_memory_creation(self.conn, org_id)
+                register_unicode_lexical_index_function(self.conn)
+                register_window_delivery_validator(self.conn)
+                register_publication_receipt_functions(self.conn, org_id=org_id)
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA foreign_keys=ON")
+
+            # LLM client for embeddings
+            self.embedding_model_name = resolve_service_configured_model(
+                resolve_model_name(
+                    ModelRole.EMBEDDING,
+                    config_override=(
+                        llm_config.embedding_model_name if llm_config else None
+                    ),
+                    api_key_config=self.api_key_config,
+                )
             )
-            self.conn.row_factory = sqlite3.Row
-            if db_path == ":memory:":
-                retain_private_memory_creation(self.conn, org_id)
-            register_unicode_lexical_index_function(self.conn)
-            register_window_delivery_validator(self.conn)
-            register_publication_receipt_functions(self.conn, org_id=org_id)
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA foreign_keys=ON")
-
-        # LLM client for embeddings
-        self.embedding_model_name = resolve_service_configured_model(
-            resolve_model_name(
-                ModelRole.EMBEDDING,
-                config_override=(
-                    llm_config.embedding_model_name if llm_config else None
-                ),
+            self.embedding_dimensions = EMBEDDING_DIMENSIONS
+            # Text-generation model for storage-time document expansion. The
+            # shared self.llm_client is pinned to the EMBEDDING model, which is
+            # not a chat model — expansion calls must override the model or they
+            # fail (e.g. local/minilm-l6-v2 cannot serve completions).
+            self._expansion_model_name = resolve_model_name(
+                ModelRole.GENERATION,
+                llm_config=llm_config,
                 api_key_config=self.api_key_config,
             )
-        )
-        self.embedding_dimensions = EMBEDDING_DIMENSIONS
-        # Text-generation model for storage-time document expansion. The
-        # shared self.llm_client is pinned to the EMBEDDING model, which is
-        # not a chat model — expansion calls must override the model or they
-        # fail (e.g. local/minilm-l6-v2 cannot serve completions).
-        self._expansion_model_name = resolve_model_name(
-            ModelRole.GENERATION,
-            llm_config=llm_config,
-            api_key_config=self.api_key_config,
-        )
 
-        litellm_config = LiteLLMConfig(
-            model=self.embedding_model_name,
-            temperature=0.0,
-            api_key_config=self.api_key_config,
-        )
-        if llm_config and llm_config.generation_max_output_tokens is not None:
-            litellm_config.max_tokens = llm_config.generation_max_output_tokens
-        self.llm_client = LiteLLMClient(litellm_config)
+            litellm_config = LiteLLMConfig(
+                model=self.embedding_model_name,
+                temperature=0.0,
+                api_key_config=self.api_key_config,
+            )
+            if llm_config and llm_config.generation_max_output_tokens is not None:
+                litellm_config.max_tokens = llm_config.generation_max_output_tokens
+            self.llm_client = LiteLLMClient(litellm_config)
 
-        # Optionally load sqlite-vec for native KNN vector search
-        self._has_sqlite_vec = self._try_load_sqlite_vec()
-        if not self._has_sqlite_vec:
-            self.conn.mark_sidecar_stale_on_embedding_writes(VEC_STEP - 1)
+            # Optionally load sqlite-vec for native KNN vector search
+            self._has_sqlite_vec = self._try_load_sqlite_vec()
+            if not self._has_sqlite_vec:
+                self.conn.mark_sidecar_stale_on_embedding_writes(VEC_STEP - 1)
 
-        # Migrations use an instance-local lock, so separate storage instances
-        # for the same file also need the shared path lock.
-        with observe_sqlite_recovery(), initialization_lock:
-            self.migrate()
-            complete_sqlite_dataset_creation(self.conn, db_path, org_id)
+            # Migrations use an instance-local lock, so separate storage instances
+            # for the same file also need the shared path lock.
+            with observe_sqlite_recovery(), initialization_lock:
+                self.migrate()
+                complete_sqlite_dataset_creation(self.conn, db_path, org_id)
 
     def migrate(self) -> bool:
         """Apply schema steps before retiring abandoned optimizer work."""

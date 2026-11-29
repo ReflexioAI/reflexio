@@ -191,6 +191,9 @@ def test_publish_hardware_capacity_snapshot_reports_hardware_guidance(monkeypatc
     monkeypatch.setattr(
         operation_limiter_module, "_cgroup_memory_current_bytes", lambda: None
     )
+    monkeypatch.setattr(
+        operation_limiter_module, "_cgroup_memory_headroom_bytes", lambda: None
+    )
     monkeypatch.setattr(operation_limiter_module, "_cgroup_pids_limit", lambda: None)
     monkeypatch.setattr(operation_limiter_module, "_cgroup_pids_current", lambda: None)
     monkeypatch.setattr(

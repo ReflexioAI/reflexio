@@ -600,6 +600,7 @@ def test_sqlite_preflight_releases_expired_holders(monkeypatch):
     from cachetools import TLRUCache
 
     from reflexio.server.cache import reflexio_cache as cache
+    from reflexio.server.services.storage.sqlite_storage import _open_admission
 
     now = [0]
     store: TLRUCache[cache.CacheKey, cache._CacheEntry] = TLRUCache(
@@ -608,8 +609,6 @@ def test_sqlite_preflight_releases_expired_holders(monkeypatch):
         timer=lambda: now[0],
     )
     monkeypatch.setattr(cache, "_reflexio_cache", store)
-    monkeypatch.setattr(cache, "_seen_file_backed_sqlite", True)
-    monkeypatch.setattr(cache, "available_file_descriptors", lambda: 2)
     entry = cache._CacheEntry(
         _stub_reflexio(("db", 1)),
         ("db", 1),
@@ -622,49 +621,70 @@ def test_sqlite_preflight_releases_expired_holders(monkeypatch):
     now[0] = 11
     assert store.get(("expired", None)) is None
     assert holder() is not None
+    monkeypatch.setattr(
+        _open_admission, "available_file_descriptors", lambda: 2 if holder() else 5
+    )
 
-    with cache._sqlite_construction_guard():
+    with _open_admission.sqlite_open_admission("cold.db"):
         assert holder() is None
 
 
-def test_distinct_sqlite_cold_opens_share_one_descriptor_preflight(monkeypatch):
-    from reflexio.server.cache import reflexio_cache as cache
+def test_distinct_sqlite_cold_opens_share_one_descriptor_preflight(
+    monkeypatch, tmp_path
+):
+    from reflexio.server.services.storage.sqlite_storage import _base, _open_admission
 
-    monkeypatch.setattr(
-        cache, "get_configurator_class", lambda: cache.DefaultConfigurator
-    )
     first_started = threading.Event()
     second_waiting = threading.Event()
     allow_first_open = threading.Event()
+    reserve = _base.reserve_new_sqlite_dataset
 
     def free_descriptors():
         if first_started.is_set():
             second_waiting.set()
         return 7
 
-    def construct(*, org_id, **_kwargs):
+    def start_database(path, org_id):
         if org_id == "first":
             first_started.set()
             assert allow_first_open.wait(5)
         else:
             assert allow_first_open.is_set()
-        return _stub_reflexio(None)
+        reserve(path, org_id)
 
-    monkeypatch.setattr(cache, "available_file_descriptors", free_descriptors)
-    monkeypatch.setattr(cache, "Reflexio", construct)
-    stripes = {"first": threading.Lock(), "second": threading.Lock()}
-    monkeypatch.setattr(cache, "_get_construction_lock", lambda key: stripes[key[0]])
+    monkeypatch.setattr(_open_admission, "available_file_descriptors", free_descriptors)
+    monkeypatch.setattr(_base, "reserve_new_sqlite_dataset", start_database)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(get_reflexio, "first")
+        first = pool.submit(SQLiteStorage, "first", str(tmp_path / "first.db"))
         try:
             assert first_started.wait(5)
-            second = pool.submit(get_reflexio, "second")
+            second = pool.submit(SQLiteStorage, "second", str(tmp_path / "second.db"))
             assert second_waiting.wait(5)
             assert not second.done()
         finally:
             allow_first_open.set()
-        first.result(timeout=5)
-        second.result(timeout=5)
+        first.result(timeout=5).conn.close()
+        second.result(timeout=5).conn.close()
+
+
+def test_sqlite_capacity_rechecks_and_only_rejects_file_opens(monkeypatch, tmp_path):
+    from reflexio.server.services.storage.error import ReadinessUnavailableError
+    from reflexio.server.services.storage.sqlite_storage import _open_admission
+
+    measure = MagicMock(return_value=0)
+    release = MagicMock()
+    monkeypatch.setattr(_open_admission, "available_file_descriptors", measure)
+    monkeypatch.setattr(_open_admission, "_release_idle_holders", release)
+    target = tmp_path / "cold.db"
+    with pytest.raises(ReadinessUnavailableError, match="file descriptors"):
+        SQLiteStorage("cold", str(target))
+    assert not target.exists()
+    assert measure.call_count == 2
+    release.assert_called_once()
+
+    SQLiteStorage("memory", ":memory:").conn.close()
+    assert measure.call_count == 2
+    release.assert_called_once()
 
 
 def test_file_backed_sqlite_retention_preserves_descriptor_headroom(monkeypatch):
@@ -672,13 +692,10 @@ def test_file_backed_sqlite_retention_preserves_descriptor_headroom(monkeypatch)
 
     capacity = [15]
     memory = [100_000]
-    monkeypatch.setattr(cache, "_seen_file_backed_sqlite", False)
     monkeypatch.setattr(cache, "available_file_descriptors", lambda: capacity[0])
     monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: memory[0])
 
     def create(*, org_id, **_kwargs):
-        if org_id == "third":
-            assert get_cache_stats()["current_size"] == 1
         instance = _stub_reflexio(("db", 1))
         instance.request_context.configurator.retained_configurations.return_value = ()
         if org_id != "cloud":

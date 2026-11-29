@@ -26,11 +26,11 @@ from reflexio.server.services.configurator.config_storage import (
     CONFIG_VERSION_PROBE_FAILED as _PROBE_FAILED,
 )
 from reflexio.server.services.configurator.config_storage import ConfigVersionProbe
-from reflexio.server.services.configurator.configurator import (
-    DefaultConfigurator,
-    get_configurator_class,
-)
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+from reflexio.server.services.storage.sqlite_storage._open_admission import (
+    SQLITE_WAL_FILE_COUNT,
+    register_idle_sqlite_release,
+)
 from reflexio.server.tracing import profile_step
 
 logger = logging.getLogger(__name__)
@@ -115,11 +115,6 @@ _reflexio_cache: TLRUCache[CacheKey, _CacheEntry] = TLRUCache(
     getsizeof=lambda entry: entry.retained_bytes,
 )
 _reflexio_cache_lock = threading.Lock()
-_sqlite_construction_room = threading.Condition()
-_sqlite_constructions = 0
-# Managed processes without any file-backed context need no descriptor probe.
-_seen_file_backed_sqlite = False
-_SQLITE_WAL_FILE_COUNT = 3
 _REFLEXIO_CONSTRUCTION_LOCK_STRIPES = 64
 _reflexio_construction_locks = tuple(
     threading.Lock() for _ in range(_REFLEXIO_CONSTRUCTION_LOCK_STRIPES)
@@ -237,7 +232,7 @@ def _sqlite_retention_slots(entry: _CacheEntry) -> int | None:
         return None
     free_fds = available_file_descriptors()
     # A SQLite WAL context can hold the database, WAL and shared-memory file.
-    return free_fds // _SQLITE_WAL_FILE_COUNT if free_fds is not None else None
+    return free_fds // SQLITE_WAL_FILE_COUNT if free_fds is not None else None
 
 
 def _collect_released_sqlite_connections(sqlite_slots: int | None) -> None:
@@ -257,53 +252,22 @@ def _cached_sqlite_files() -> list[tuple[float, CacheKey]]:
     ]
 
 
-def _reclaim_sqlite_descriptors_before_construction(slots: int) -> None:
+def _release_idle_sqlite_cache() -> None:
     with _reflexio_cache_lock, _reflexio_cache.timer:
         _reflexio_cache.expire()
         for _, key in _cached_sqlite_files():
             del _reflexio_cache[key]
-    _collect_released_sqlite_connections(slots)
+    # Cyclic connection holders may still retain descriptors after removal.
+    gc.collect()
 
 
-@contextmanager
-def _sqlite_construction_guard() -> Iterator[None]:
-    """Reserve room for concurrent WAL opens, reclaiming idle holders under pressure."""
-    global _sqlite_constructions  # noqa: PLW0603 - reservations protected by the condition
-    if not _seen_file_backed_sqlite and not issubclass(
-        get_configurator_class(), DefaultConfigurator
-    ):
-        yield
-        return
-
-    from reflexio.server import search_runtime
-
-    with _sqlite_construction_room:
-        while True:
-            free_fds = available_file_descriptors()
-            if free_fds is None:
-                break
-            unreserved = free_fds // _SQLITE_WAL_FILE_COUNT - _sqlite_constructions
-            if unreserved > 2:
-                break
-            if _sqlite_constructions == 0:
-                _reclaim_sqlite_descriptors_before_construction(unreserved)
-                break
-            _sqlite_construction_room.wait(timeout=search_runtime.remaining(0.1))
-        _sqlite_constructions += 1
-    try:
-        search_runtime.checkpoint()
-        yield
-    finally:
-        with _sqlite_construction_room:
-            _sqlite_constructions -= 1
-            _sqlite_construction_room.notify_all()
+register_idle_sqlite_release(_release_idle_sqlite_cache)
 
 
 def _retain_entry(
     cache_key: CacheKey, entry: _CacheEntry, budget: int, sqlite_slots: int | None
 ) -> bool:
     """Retain optional configuration within observed headroom, with the cache locked."""
-    global _seen_file_backed_sqlite  # noqa: PLW0603 - sticky process capability
     with _reflexio_cache.timer as now:
         while _reflexio_cache.currsize > budget:
             _reflexio_cache.popitem()
@@ -320,7 +284,6 @@ def _retain_entry(
         while _reflexio_cache.currsize + entry.retained_bytes > budget:
             _reflexio_cache.popitem()
         _reflexio_cache[cache_key] = entry
-        _seen_file_backed_sqlite |= entry.file_backed_sqlite
         return True
 
 
@@ -415,7 +378,7 @@ def get_reflexio(org_id: str, storage_base_dir: str | None = None) -> Reflexio:
             org_id,
             storage_base_dir,
         )
-        with profile_step("reflexio.cache.construct"), _sqlite_construction_guard():
+        with profile_step("reflexio.cache.construct"):
             reflexio = Reflexio(org_id=org_id, storage_base_dir=storage_base_dir)
         with profile_step("reflexio.cache.version_probe", cache_state="miss") as span:
             new_version = reflexio.loaded_config_version()
