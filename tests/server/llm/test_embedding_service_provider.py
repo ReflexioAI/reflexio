@@ -580,7 +580,10 @@ def test_split_worker_budget_uses_time_after_admission_and_client_lookup(
             ]
 
 
-def test_serializing_a_split_child_can_exhaust_its_deadline(monkeypatch):
+@pytest.mark.parametrize("serialization_time", [0.5, 3.0])
+def test_serializing_a_split_child_consumes_its_deadline(
+    monkeypatch, serialization_time
+):
     now = 100.0
     monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
     monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
@@ -588,23 +591,44 @@ def test_serializing_a_split_child_can_exhaust_its_deadline(monkeypatch):
     monkeypatch.setenv("REFLEXIO_EMBEDDING_BULK_TIMEOUT_MS", "2000")
     monkeypatch.setattr(provider, "monotonic", lambda: now)
     sent = []
+    dumps = json.dumps
+
+    def serialize(*args, **kwargs):
+        nonlocal now
+        result = dumps(*args, **kwargs)
+        now += serialization_time
+        return result
 
     def receive(request: httpx.Request) -> httpx.Response:
-        sent.append(json.loads(request.content)["input"])
-        return httpx.Response(413)
+        payload = json.loads(request.content)
+        sent.append(
+            (
+                payload["input"],
+                payload["timeout_ms"],
+                request.extensions["timeout"]["read"],
+            )
+        )
+        if len(payload["input"]) == 2:
+            return httpx.Response(413)
+        return httpx.Response(200, content=b'{"data":[{"index":0,"embedding":[1.0]}]}')
 
+    monkeypatch.setattr(provider.json, "dumps", serialize)
     with httpx.Client(transport=httpx.MockTransport(receive)) as client:
-        build_request = client.build_request
-
-        def build(*args, **kwargs):
-            nonlocal now
-            request = build_request(*args, **kwargs)
-            if sent:
-                now = 103.0
-            return request
-
-        monkeypatch.setattr(client, "build_request", build)
         monkeypatch.setattr(provider, "_http_client", lambda: client)
-        with pytest.raises(EmbeddingUnavailableError, match="split deadline exceeded"):
-            get_service_embeddings(["first", "second"], model=CUSTOM_EMBEDDING_MODEL)
-    assert sent == [["first", "second"]]
+        if serialization_time > 2.0:
+            with pytest.raises(
+                EmbeddingUnavailableError, match="split deadline exceeded"
+            ):
+                get_service_embeddings(
+                    ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+                )
+            assert sent == [(["first", "second"], 2000, 2.0)]
+        else:
+            assert get_service_embeddings(
+                ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+            ) == [[1.0], [1.0]]
+            assert sent == [
+                (["first", "second"], 2000, 2.0),
+                (["first"], 1500, 1.5),
+                (["second"], 1000, 1.0),
+            ]

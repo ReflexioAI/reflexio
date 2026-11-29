@@ -779,13 +779,23 @@ def _request_embedding_vectors(
             admit_external_compute()
             client = _http_client()
             left = time_left(timeout)
-            payload["timeout_ms"] = max(1, min(600_000, int(left * 1000)))
             if split_deadline is None:
+                payload["timeout_ms"] = max(1, min(600_000, int(left * 1000)))
                 response = client.post(url, json=payload, timeout=left)
             else:
-                request = client.build_request("POST", url, json=payload, timeout=left)
-                # HTTPX serializes JSON when building the request. Account for
-                # that work before entering the transport with a split child.
+                # Serialize the potentially large input first. Only the small
+                # timeout field is appended after taking the worker budget.
+                encoded = json.dumps(
+                    payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode("utf-8")
+                worker_ms = max(1, min(600_000, int(time_left(timeout) * 1000)))
+                timeout_field = f',"timeout_ms":{worker_ms}}}'.encode("ascii")
+                request = client.build_request(
+                    "POST",
+                    url,
+                    content=b"".join((memoryview(encoded)[:-1], timeout_field)),
+                    headers={"Content-Type": "application/json"},
+                )
                 request.extensions["timeout"] = httpx.Timeout(
                     time_left(timeout)
                 ).as_dict()
