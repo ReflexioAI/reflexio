@@ -230,16 +230,45 @@ class NativeCLIOwner:
         with _live_owners_lock:
             _live_owners.add(self)
 
+    def create_embedded_worker(self, context: Any) -> tuple[Any, Any]:
+        from reflexio.server.llm._embedded_completion import run_embedded_completion
+
+        return self._create_worker(
+            context,
+            run_embedded_completion,
+            self.context.directory,
+            self.context.response_socket,
+        )
+
+    def send_embedded_input(self, payload: bytes) -> None:
+        """Send bulk input once the spawned process can be retired."""
+        try:
+            for part in (len(payload).to_bytes(8, "big"), payload):
+                self._sender.settimeout(remaining_native_time(self.deadline))
+                self._sender.sendall(part)
+        except TimeoutError as exc:
+            raise LLMHardTimeoutError(
+                "LLM input exceeded the completion deadline"
+            ) from exc
+        except OSError:
+            remaining_native_time(self.deadline)
+            raise
+
     def create_worker(
         self, context: Any, target: Any, params: dict[str, Any]
     ) -> tuple[Any, Any]:
         """Create the isolated worker and retire all resources on factory failure."""
+        return self._create_worker(context, target, params, self.context)
+
+    def _create_worker(
+        self, context: Any, target: Any, payload: Any, *native: Any
+    ) -> tuple[Any, Any]:
         result_queue = None
         try:
             result_queue = context.Queue(maxsize=1)
             process = context.Process(
                 target=target,
-                args=(params, result_queue, self.deadline, self.context),
+                args=(payload, result_queue, self.deadline, *native),
                 daemon=True,
             )
             return process, result_queue

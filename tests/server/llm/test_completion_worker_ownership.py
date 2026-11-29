@@ -2,6 +2,8 @@
 
 import multiprocessing
 import os
+import pickle
+import queue
 import socket
 import subprocess
 import sys
@@ -28,11 +30,10 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
             import socket
             import sys
 
-            from reflexio.server.llm._litellm_subprocess import (
-                run_embedded_completion_worker,
-            )
+            from reflexio.server.llm._embedded_completion import watch_embedded_listener
 
             def finish_with_large_result(port, result):
+                watch_embedded_listener()
                 # Keep the probe open through multiprocessing's queue-feeder
                 # shutdown, where flushing requires the listener to read.
                 global probe
@@ -44,8 +45,8 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
                 spawn = multiprocessing.get_context("spawn")
                 result = spawn.Queue()
                 worker = spawn.Process(
-                    target=run_embedded_completion_worker,
-                    args=(finish_with_large_result, int(sys.argv[1]), result),
+                    target=finish_with_large_result,
+                    args=(int(sys.argv[1]), result),
                 )
                 worker.start()
                 sys.stdin.read()
@@ -73,6 +74,271 @@ def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
                 if listener.poll() is None:
                     listener.kill()
                 listener.wait(timeout=10)
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("native_catalog", [False, True])
+def test_embedded_completion_installs_accepted_model_and_tracing(
+    tmp_path, monkeypatch, private, native_catalog
+):
+    from litellm.litellm_core_utils import fallback_generalizations as generalizations
+    from litellm.litellm_core_utils import get_model_cost_map as catalog
+
+    from reflexio.server.llm import _embedded_completion as embedded
+    from reflexio.server.llm import _litellm_subprocess as process
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "false")
+    monkeypatch.setenv("BRAINTRUST_API_KEY", "synthetic")
+    monkeypatch.setattr(process.litellm, "callbacks", [])
+    monkeypatch.setattr(
+        process.litellm, "model_cost", {"openai/gpt-4o": {"max_input_tokens": 1}}
+    )
+    monkeypatch.setattr(embedded, "watch_embedded_listener", lambda: None)
+    adopt_model_cost_map = Mock(
+        side_effect=lambda snapshot: setattr(process.litellm, "model_cost", snapshot)
+    )
+    monkeypatch.setattr(catalog, "adopt_model_cost_map", adopt_model_cost_map)
+    transfer = Mock()
+    catalog_inputs = Mock()
+
+    class NativeRejected:
+        pass
+
+    if native_catalog:
+        native = Mock()
+        native.bundled.return_value = transfer
+        monkeypatch.setattr(catalog, "NativeModelCostMap", native, raising=False)
+        monkeypatch.setattr(catalog, "NativeRejected", NativeRejected, raising=False)
+        monkeypatch.setattr(catalog, "model_cost_inputs", catalog_inputs, raising=False)
+    else:
+        monkeypatch.delattr(catalog, "NativeModelCostMap", raising=False)
+    snapshot_loaded = Mock()
+    monkeypatch.setattr(
+        catalog.GetModelCostMap,
+        "_snapshot_loaded_catalog",
+        snapshot_loaded,
+        raising=False,
+    )
+    install_rules = Mock()
+    monkeypatch.setattr(generalizations, "set_fallback_generalizations", install_rules)
+
+    params = {"model": "openai/gpt-4o", "reflexio_private_provider_io": private}
+    snapshot = {"gpt-4o": {"litellm_provider": "openai", "max_input_tokens": 123}}
+    loaded = {"gpt-4o": {"litellm_provider": "openai", "max_input_tokens": 321}}
+    rules = [{"pattern": "^local-rule-", "model_info": {"litellm_provider": "openai"}}]
+    monkeypatch.setattr(process.litellm, "models_by_provider", {})
+    monkeypatch.setattr(process.litellm, "open_ai_chat_completion_models", {"gpt-4o"})
+    memberships = {"open_ai_chat_completion_models": set()}
+    providers = {"anthropic": {"gpt-4o"}}
+    result_queue = object()
+    expected_deadline = time.monotonic() + 5
+    caller, worker = socket.socketpair()
+    with caller, worker:
+
+        def verify_dispatch(request, result, deadline, native_context):
+            assert request == params
+            assert result is result_queue and deadline == expected_deadline
+            assert native_context.directory == str(tmp_path)
+            assert native_context.response_socket is worker
+            assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "false"
+            assert process.litellm.callbacks == ([] if private else ["braintrust"])
+            assert "openai/gpt-4o" not in process.litellm.model_cost
+            assert "gpt-4o" not in process.litellm.open_ai_chat_completion_models
+            assert process.litellm.models_by_provider == providers
+
+        monkeypatch.setattr(process, "_litellm_completion_worker", verify_dispatch)
+        payload = pickle.dumps(
+            (params, loaded, snapshot, rules, memberships, providers)
+        )
+        caller.sendall(len(payload).to_bytes(8, "big") + payload)
+        embedded.run_embedded_completion(
+            str(tmp_path), result_queue, expected_deadline, worker
+        )
+    adopt_model_cost_map.assert_called_once_with(snapshot)
+    if native_catalog:
+        native.bundled.assert_called_once_with(min_model_count=0, max_shrink_ratio=0.0)
+        transfer.install.assert_called_once()
+        catalog_inputs.restore.assert_called_once_with(transfer.snapshot.return_value)
+        snapshot_loaded.assert_not_called()
+    else:
+        snapshot_loaded.assert_called_once_with(loaded)
+        transfer.install.assert_not_called()
+    install_rules.assert_called_once_with(rules)
+
+
+def test_embedded_input_expiry_reports_hard_timeout(monkeypatch, tmp_path):
+    from reflexio.server.llm import _embedded_completion as embedded
+    from reflexio.server.llm._litellm_types import LLMHardTimeoutError
+
+    native = Mock()
+    results = queue.SimpleQueue()
+    native.create_embedded_worker.return_value = (Mock(), results)
+    monkeypatch.setattr(generation, "_embedded_completion_workers", True)
+    monkeypatch.setattr(generation, "NativeCLIOwner", Mock(return_value=native))
+    monkeypatch.setattr(generation, "start_completion_worker", Mock())
+    monkeypatch.setattr(generation, "retire_completion_worker", Mock())
+    monkeypatch.setattr(embedded, "watch_embedded_listener", Mock())
+    monkeypatch.setattr(embedded, "capture_embedded_call", Mock(return_value=b"input"))
+
+    def expire_input(_payload):
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            embedded.run_embedded_completion(
+                str(tmp_path), results, time.monotonic() - 1, receiver
+            )
+
+    native.send_embedded_input.side_effect = expire_input
+    with pytest.raises(LLMHardTimeoutError, match="input exceeded"):
+        _run_isolated_completion({"model": "unused"}, time.monotonic() + 5)
+
+
+def test_embedded_catalog_capture_handles_lazy_namespace_insert(monkeypatch):
+    import litellm
+
+    from reflexio.server.llm import _embedded_completion as embedded
+
+    class LazyMembership(set):
+        def copy(self):
+            monkeypatch.setattr(litellm, "_new_lazy_attribute", object(), raising=False)
+            return super().copy()
+
+    monkeypatch.setattr(
+        litellm, "test_only_models", LazyMembership({"test-model"}), raising=False
+    )
+    payload = embedded.capture_embedded_call(
+        {"model": "test-model"}, time.monotonic() + 5
+    )
+    restored = pickle.loads(payload)  # noqa: S301 — captured test transport
+    assert restored[4]["test_only_models"] == {"test-model"}
+
+
+def test_embedded_catalog_preserves_provider_rows_and_rules(monkeypatch):
+    from litellm.litellm_core_utils import fallback_generalizations as generalizations
+    from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+
+    from reflexio.server.llm._litellm_subprocess import litellm
+
+    model = "gpt-5.4-pro-2026-05-07"
+    provider_key = "azure/gpt-5.4-pro"
+    live_record = {"litellm_provider": "azure", "max_input_tokens": 123}
+    monkeypatch.setattr(litellm, "model_cost", {provider_key: live_record})
+    loaded = {provider_key: {**live_record, "max_input_tokens": 321}}
+    rules = [{"pattern": "^local-rule-", "model_info": {"litellm_provider": "openai"}}]
+    monkeypatch.setattr(GetModelCostMap, "loaded_model_cost_map", lambda: loaded)
+    monkeypatch.setattr(
+        generalizations, "get_fallback_generalization_rules", lambda: rules
+    )
+    monkeypatch.setattr(generation, "_embedded_completion_workers", True)
+    native = Mock()
+    from reflexio.server.llm import _embedded_completion as embedded
+
+    capture = Mock(wraps=embedded.capture_embedded_call)
+    monkeypatch.setattr(embedded, "capture_embedded_call", capture)
+    native.create_embedded_worker.side_effect = RuntimeError("capture transport")
+    monkeypatch.setattr(generation, "NativeCLIOwner", Mock(return_value=native))
+
+    params = {"model": model, "custom_llm_provider": "azure"}
+    with pytest.raises(RuntimeError, match="capture transport"):
+        _run_isolated_completion(params, time.monotonic() + 5)
+
+    (context,) = native.create_embedded_worker.call_args.args
+    payload = capture(params, time.monotonic() + 5)
+    assert context.get_start_method() == "spawn"
+    restored = pickle.loads(payload)  # noqa: S301 — captured test transport
+    assert restored[:4] == (params, loaded, {provider_key: live_record}, rules)
+    assert (
+        restored[4]["open_ai_chat_completion_models"]
+        == litellm.open_ai_chat_completion_models
+    )
+    assert restored[5] == litellm.models_by_provider
+    assert restored[4]["model_list_set"] == litellm.model_list_set
+
+
+def test_embedded_catalog_retries_across_a_concurrent_publication(monkeypatch):
+    from litellm.litellm_core_utils import fallback_generalizations as generalizations
+    from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+
+    from reflexio.server.llm._embedded_completion import capture_embedded_call
+    from reflexio.server.llm._litellm_subprocess import litellm
+
+    before = {"gpt-4o": {"max_input_tokens": 100}}
+    after = {"gpt-4o": {"max_input_tokens": 200}}
+    initial_rules: list[dict] = []
+    updated_rules = [
+        {"pattern": "^probe-", "model_info": {"litellm_provider": "openai"}}
+    ]
+    current = SimpleNamespace(loaded=before, rules=initial_rules)
+    capturing_rules = threading.Event()
+    updated = threading.Event()
+    monkeypatch.setattr(litellm, "model_cost", before)
+    monkeypatch.setattr(
+        GetModelCostMap, "loaded_model_cost_map", lambda: current.loaded
+    )
+
+    def capture_rules():
+        if not capturing_rules.is_set():
+            capturing_rules.set()
+            assert updated.wait(2)
+        return current.rules
+
+    monkeypatch.setattr(
+        generalizations, "get_fallback_generalization_rules", capture_rules
+    )
+
+    def publish():
+        if capturing_rules.wait(2):
+            current.loaded = after
+            litellm.model_cost = after
+            current.rules = updated_rules
+            updated.set()
+
+    loader = threading.Thread(target=publish)
+    loader.start()
+    try:
+        payload = capture_embedded_call({"model": "gpt-4o"}, time.monotonic() + 5)
+    finally:
+        loader.join(timeout=3)
+    assert not loader.is_alive()
+    snapshot = pickle.loads(payload)  # noqa: S301 — captured test transport
+    assert snapshot[1:4] == (after, after, updated_rules)
+
+
+def test_embedded_catalog_capture_respects_the_attempt_deadline(monkeypatch):
+    from litellm.litellm_core_utils import fallback_generalizations as generalizations
+
+    from reflexio.server.llm import _embedded_completion as embedded
+    from reflexio.server.llm._litellm_types import LLMHardTimeoutError
+
+    clock = iter((0.0, 5.0))
+    monkeypatch.setattr(
+        embedded,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None),
+    )
+    monkeypatch.setattr(
+        generalizations, "get_fallback_generalization_rules", lambda: []
+    )
+    with pytest.raises(LLMHardTimeoutError, match="capturing its catalog"):
+        embedded.capture_embedded_call({"model": "gpt-4o"}, 5.0)
+
+
+def test_spawn_handshake_carries_only_completion_ownership_handles():
+    from reflexio.server.llm._native_cli import NativeCLIOwner
+
+    native = NativeCLIOwner(time.monotonic() + 5)
+    context = Mock()
+    try:
+        native.create_embedded_worker(context)
+        args = context.Process.call_args.kwargs["args"]
+        assert args == (
+            native.context.directory,
+            context.Queue.return_value,
+            native.deadline,
+            native.context.response_socket,
+        )
+    finally:
+        native.close()
+        native.worker_exited()
 
 
 @pytest.fixture

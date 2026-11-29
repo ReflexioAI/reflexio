@@ -40,6 +40,20 @@ queue feeder finishes writing a result. If the listener dies, the worker exits
 without waiting on a reader that no longer exists. Other callers use their
 ordinary process context and retirement path.
 
+The clean child imports the bundled model catalog without doing a remote
+metadata fetch. The listener passes its complete catalog snapshot in the existing
+completion payload, including routing rules and the loaded limits that
+LiteLLM preserves separately from runtime model registrations. The child
+restores the listener’s accepted catalog through the installed implementation
+without revalidating its normalized rows as a new fetch. Provider memberships
+include removals from the bundled catalog. A refresh observed during capture
+causes a retry within the same completion deadline. The process-start
+handshake carries ownership handles. The listener sends bulk input over
+the existing private socket after it can retire the child, under the same
+attempt deadline. The child reuses the configured tracing
+policy and qualified capability fallback before dispatch. Private calls
+continue to suppress provider observability. This adds no caller setting.
+
 ## Immediate native CLI ownership
 
 Claude, Codex and OpenClaw launch commands through `run_native_cli` in
