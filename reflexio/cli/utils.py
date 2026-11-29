@@ -857,9 +857,9 @@ class _ServiceSupervisor:
             try:
                 proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.kill()
-                    proc.wait()
+                    proc.wait(timeout=max(0, deadline - time.monotonic()))
         listener = self.processes.get(self.required_service or "")
         if (
             liveness is not None

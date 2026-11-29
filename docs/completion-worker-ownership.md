@@ -60,6 +60,8 @@ the helper and moves on if a stalled filesystem prevents the helper from exiting
 Held generations back off independently while the launcher runs. Supervised attempt files have no automatic
 Python exit cleanup. Shutdown reserves part of its existing deadline for cleanup
 after a forced stop and retries any held leases that may still clear.
+The launcher waits for a killed child only within the same shutdown deadline.
+Scratch stays fenced while the launcher cannot confirm that the child exited.
 Attempts whose leases remain held or whose retirement is unconfirmed can stay
 on disk.
 
