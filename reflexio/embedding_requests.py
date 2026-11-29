@@ -39,18 +39,44 @@ def rejected_embedding_input_limit(body: str, sent_count: int) -> int | None:
     except (ValueError, RecursionError):
         return None
     detail = payload.get("detail") if isinstance(payload, dict) else None
-    if not isinstance(detail, list) or len(detail) != 1:
+    if not isinstance(detail, list) or len(detail) not in (1, 2):
         return None
+    location = ["body", "input"]
     issue = detail[0]
+    if len(detail) == 2:
+        # Exclusive string-or-list validation rejects the scalar alternative
+        # for the submitted array. No other simultaneous errors are allowed.
+        scalar_location = [*location, "str"]
+        if isinstance(detail[1], dict) and detail[1].get("loc") == scalar_location:
+            scalar, issue = detail[1], detail[0]
+        else:
+            scalar, issue = detail
+        if (
+            not isinstance(scalar, dict)
+            or scalar.get("type") != "string_type"
+            or scalar.get("loc") != scalar_location
+        ):
+            return None
+        location.append("list[str]")
     if (
         not isinstance(issue, dict)
         or issue.get("type") != "too_long"
-        or issue.get("loc") != ["body", "input"]
+        or issue.get("loc") != location
     ):
         return None
     context = issue.get("ctx")
-    if not isinstance(context, dict) or context.get("field_type") != "List":
+    if not isinstance(context, dict):
         return None
+    field_type = context.get("field_type")
+    if field_type != "List":
+        echoed_input = issue.get("input")
+        if (
+            field_type != "Value"
+            or len(detail) != 1
+            or not isinstance(echoed_input, list)
+            or len(echoed_input) != sent_count
+        ):
+            return None
     maximum = context.get("max_length")
     actual = context.get("actual_length")
     if (
