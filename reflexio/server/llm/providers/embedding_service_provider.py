@@ -699,20 +699,20 @@ def get_service_embeddings(
         chunk_size = embedding_request_max_texts()
 
     embeddings: list[list[float]] = []
+    receiver_limit: int | None = None
     for start in range(0, len(texts), chunk_size):
         checkpoint()
-        chunk = texts[start : start + chunk_size]
-        embeddings.extend(
-            _post_embedding_batch(
-                url,
-                model=model,
-                texts=chunk,
-                dimensions=dimensions,
-                timeout=timeout,
-                mode=mode,
-                purpose=purpose,
-            )
+        batch, receiver_limit = _post_embedding_batch(
+            url,
+            model=model,
+            texts=texts[start : start + chunk_size],
+            dimensions=dimensions,
+            timeout=timeout,
+            mode=mode,
+            purpose=purpose,
+            receiver_limit=receiver_limit,
         )
+        embeddings.extend(batch)
     checkpoint()
     return embeddings
 
@@ -745,8 +745,10 @@ def _post_embedding_batch(
     timeout: float,
     mode: EmbeddingProviderMode,
     purpose: Literal["document", "query"] = "document",
-) -> list[list[float]]:
-    """POST one bounded batch of texts to the embedding service."""
+    receiver_limit: int | None = None,
+) -> tuple[list[list[float]], int | None]:
+    """Encode an ordered batch and return its verified receiver limit."""
+
     payload: dict[str, Any] = {"model": model}
     if purpose == "query":
         payload["purpose"] = "query"
@@ -767,6 +769,13 @@ def _post_embedding_batch(
     embeddings: list[list[float]] = []
     while pending:
         chunk = pending.popleft()
+        if receiver_limit is not None and len(chunk) > receiver_limit:
+            splitting = True
+            pending.extendleft(
+                chunk[start : start + receiver_limit]
+                for start in reversed(range(0, len(chunk), receiver_limit))
+            )
+            continue
         try:
             embeddings.extend(
                 _request_embedding_vectors(
@@ -789,12 +798,9 @@ def _post_embedding_batch(
                 pending.appendleft(chunk[half:])
                 pending.appendleft(chunk[:half])
             else:
-                maximum = refused.maximum
-                pending.extendleft(
-                    chunk[start : start + maximum]
-                    for start in reversed(range(0, len(chunk), maximum))
-                )
-    return embeddings
+                receiver_limit = refused.maximum
+                pending.appendleft(chunk)
+    return embeddings, receiver_limit
 
 
 def _request_embedding_vectors(

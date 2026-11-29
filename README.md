@@ -762,8 +762,9 @@ interactive and bulk work before production promotion.
 
 When the service permanently rejects a multi-input batch with HTTP 413,
 the SDK splits only the refused batch. It also recognizes a FastAPI 422 that
-declares a smaller limit for the whole submitted input list. Other validation
-errors are returned unchanged. The smaller requests retain the
+declares a smaller limit for the whole submitted input list. It reuses that
+limit for later batches in the same call. Other validation errors are returned
+unchanged. The smaller requests retain the
 original priority and share that batch's deadline, including any tighter
 caller deadline. Single-input refusals, a 413 with `Retry-After`, and temporary
 queue failures are returned as errors.
