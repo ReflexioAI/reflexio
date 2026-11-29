@@ -63,7 +63,7 @@ def test_embedding_service_refusal_prevents_post_and_retry(monkeypatch):
         "timeout": 1.0,
         "mode": "local_service",
     }
-    assert service._post_embedding_batch(**arguments) == ([[0.0, 1.0]], None)
+    assert service._post_embedding_batch(**arguments) == [[0.0, 1.0]]
     client.reset_mock()
     reason = ReadinessUnavailableError("Controlled admission refusal")
     guard = MagicMock(side_effect=reason)

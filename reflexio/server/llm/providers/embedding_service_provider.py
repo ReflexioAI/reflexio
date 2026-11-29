@@ -699,20 +699,21 @@ def get_service_embeddings(
         chunk_size = embedding_request_max_texts()
 
     embeddings: list[list[float]] = []
-    receiver_limit: int | None = None
+    receiver_limits: dict[str, int] = {}
     for start in range(0, len(texts), chunk_size):
         checkpoint()
-        batch, receiver_limit = _post_embedding_batch(
-            url,
-            model=model,
-            texts=texts[start : start + chunk_size],
-            dimensions=dimensions,
-            timeout=timeout,
-            mode=mode,
-            purpose=purpose,
-            receiver_limit=receiver_limit,
+        embeddings.extend(
+            _post_embedding_batch(
+                url,
+                model=model,
+                texts=texts[start : start + chunk_size],
+                dimensions=dimensions,
+                timeout=timeout,
+                mode=mode,
+                purpose=purpose,
+                receiver_limits=receiver_limits,
+            )
         )
-        embeddings.extend(batch)
     checkpoint()
     return embeddings
 
@@ -745,15 +746,19 @@ def _post_embedding_batch(
     timeout: float,
     mode: EmbeddingProviderMode,
     purpose: Literal["document", "query"] = "document",
-    receiver_limit: int | None = None,
-) -> tuple[list[list[float]], int | None]:
-    """Encode an ordered batch and return its verified receiver limit."""
+    receiver_limits: dict[str, int] | None = None,
+) -> list[list[float]]:
+    """Encode an ordered batch, sharing verified limits for its priority."""
 
     payload: dict[str, Any] = {"model": model}
     if purpose == "query":
         payload["purpose"] = "query"
     interactive = _embedding_batch_is_interactive(texts, purpose)
-    payload["priority"] = "interactive" if interactive else "bulk"
+    priority = "interactive" if interactive else "bulk"
+    payload["priority"] = priority
+    receiver_limit = (
+        receiver_limits.get(priority) if receiver_limits is not None else None
+    )
     if not interactive:
         timeout = max(
             timeout,
@@ -799,8 +804,10 @@ def _post_embedding_batch(
                 pending.appendleft(chunk[:half])
             else:
                 receiver_limit = refused.maximum
+                if receiver_limits is not None:
+                    receiver_limits[priority] = receiver_limit
                 pending.appendleft(chunk)
-    return embeddings, receiver_limit
+    return embeddings
 
 
 def _request_embedding_vectors(
