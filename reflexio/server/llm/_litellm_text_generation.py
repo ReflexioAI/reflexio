@@ -38,6 +38,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
@@ -51,6 +52,7 @@ from reflexio.server.llm._litellm_subprocess import (
     _raise_completion_error,
     require_private_provider_rules,
     retire_completion_worker,
+    run_embedded_completion_worker,
     start_completion_worker,
 )
 from reflexio.server.llm._litellm_types import (
@@ -722,15 +724,28 @@ def record_terminal_llm_failure() -> None:
     record_health("llm.failures")
 
 
+_embedded_completion_workers = False
+
+
+def configure_embedded_completion_workers() -> None:
+    """Select physical worker ownership for this dedicated listener process."""
+    global _embedded_completion_workers
+    _embedded_completion_workers = True
+
+
 def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
     """Own physical execution until receipt or the single attempt deadline."""
     provider_timeout = params.get("timeout")
     hard_timeout = deadline - time.monotonic()
-    process_context = multiprocessing.get_context()
+    worker = _litellm_completion_worker
+    if _embedded_completion_workers:
+        # A fork would keep the listener socket open in the completion child.
+        process_context = multiprocessing.get_context("spawn")
+        worker = partial(run_embedded_completion_worker, worker)
+    else:
+        process_context = multiprocessing.get_context()
     native_owner = NativeCLIOwner(deadline)
-    process, result_queue = native_owner.create_worker(
-        process_context, _litellm_completion_worker, params
-    )
+    process, result_queue = native_owner.create_worker(process_context, worker, params)
     try:
         if time.monotonic() >= deadline:
             raise LLMHardTimeoutError("LLM request deadline expired before startup")

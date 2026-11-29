@@ -100,8 +100,10 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     monkeypatch.setattr(
         run_services,
         "run_services",
-        lambda services, ports, *, required_service, on_starting: captured.append(
-            (services, ports, required_service, on_starting)
+        lambda services, ports, *, required_service, on_starting, startup_message: (
+            captured.append(
+                (services, ports, required_service, on_starting, startup_message)
+            )
         ),
     )
 
@@ -112,7 +114,9 @@ def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
     )
 
     assert startup == [True, False]
-    ((services, ports, required_service, callback),) = captured
+    ((services, ports, required_service, callback, startup_message),) = captured
+    assert "NEW REFLEXIO SERVER START" in startup_message
+    assert startup_message.endswith("Starting services: embedding, backend")
     assert required_service == "backend"
     assert callback is observer
     embedding, backend = services
@@ -179,17 +183,26 @@ def test_embedded_first_launch_initializes_a_missing_sqlite_config(
 
 
 @pytest.mark.parametrize("web_concurrency", [None, ""])
+@pytest.mark.parametrize("supervised", [False, True])
 def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
-    monkeypatch, web_concurrency
+    monkeypatch, web_concurrency, supervised
 ):
     from reflexio.server import _embedded
+    from reflexio.server.llm import _litellm_text_generation
 
     if web_concurrency is None:
         monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
     else:
         monkeypatch.setenv("WEB_CONCURRENCY", web_concurrency)
+    arguments = ["embedded", "--host", "127.0.0.1", "--port", "15087"]
+    if supervised:
+        arguments.extend(("--supervisor-heartbeat", "15088", "00"))
+    monkeypatch.setattr("sys.argv", arguments)
+    selected = []
     monkeypatch.setattr(
-        "sys.argv", ["embedded", "--host", "127.0.0.1", "--port", "15087"]
+        _litellm_text_generation,
+        "configure_embedded_completion_workers",
+        lambda: selected.append(True),
     )
     monkeypatch.setattr(_embedded, "initialize_server_runtime", lambda: None)
     monkeypatch.setattr(
@@ -205,6 +218,36 @@ def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
         _embedded.main()
 
     assert exc.value.code == 1
+    assert selected == ([True] if supervised else [])
+
+
+def test_embedded_shutdown_reports_responsive_drain(monkeypatch):
+    from reflexio.server import _embedded
+    from reflexio.startup_signals import (
+        EMBEDDED_BACKEND_DRAINING,
+        EMBEDDED_BACKEND_PROGRESS,
+    )
+
+    reports = []
+
+    async def verify():
+        received = asyncio.Event()
+
+        async def draining(_server, sockets=None):
+            await received.wait()
+
+        def report(message: bytes) -> None:
+            reports.append(message)
+            if message == EMBEDDED_BACKEND_PROGRESS:
+                received.set()
+
+        monkeypatch.setattr(_embedded.uvicorn.Server, "shutdown", draining)
+        server = _embedded._EmbeddedServer(_embedded.uvicorn.Config("unused"))
+        server.report_progress = report
+        await asyncio.wait_for(server.shutdown(), timeout=3)
+
+    asyncio.run(verify())
+    assert reports == [EMBEDDED_BACKEND_DRAINING, EMBEDDED_BACKEND_PROGRESS]
 
 
 def test_embedded_startup_reports_sqlite_work_on_other_threads(monkeypatch, capsys):

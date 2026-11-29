@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import subprocess
@@ -16,13 +17,17 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol
 
 from reflexio.cli.log_format import format_service_line
 from reflexio.native_compute import native_compute_env
 from reflexio.startup_signals import (
+    EMBEDDED_BACKEND_DRAINING,
+    EMBEDDED_BACKEND_PROGRESS,
     SQLITE_MIGRATION_FINISHED,
     SQLITE_MIGRATION_STARTED,
 )
@@ -369,10 +374,178 @@ class _ListenerStartup:
             )
 
 
+@dataclasses.dataclass
+class _ListenerLiveness:
+    transport: socket.socket
+    generation: bytes
+    last_poll: float | None = None
+    observed_silence: float = 0.0
+    first_progress: float | None = None
+    latest_progress: float | None = None
+    stable_progress: bool = False
+    draining: bool = False
+    kill_requested: bool = False
+
+    @classmethod
+    def open(cls) -> _ListenerLiveness:
+        transport = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            transport.bind(("127.0.0.1", 0))
+            transport.setblocking(False)
+            return cls(transport, secrets.token_bytes(16))
+        except BaseException:
+            transport.close()
+            raise
+
+    def arguments(self) -> list[str]:
+        return [
+            "--supervisor-heartbeat",
+            str(self.transport.getsockname()[1]),
+            self.generation.hex(),
+        ]
+
+    def poll(self) -> bool:
+        """Drain a bounded batch and count only silence observed by the supervisor."""
+        now = time.monotonic()
+        progressed = False
+        for _ in range(32):
+            try:
+                # An oversized datagram must also be readable on Windows.
+                packet = self.transport.recv(65535)
+            except BlockingIOError:
+                break
+            if packet == self.generation + EMBEDDED_BACKEND_DRAINING:
+                if not self.draining:
+                    self.draining = True
+                    self.observed_silence = 0.0
+                    self.last_poll = now
+            elif packet == self.generation + EMBEDDED_BACKEND_PROGRESS:
+                progressed = True
+        if progressed:
+            self.observed_silence = 0.0
+            if not self.draining:
+                if (
+                    self.first_progress is None
+                    or self.latest_progress is None
+                    or now - self.latest_progress >= _SERVICE_HEALTHY_WINDOW_SECS
+                ):
+                    self.first_progress = now
+                self.latest_progress = now
+                self.stable_progress |= (
+                    now - self.first_progress >= _SERVICE_HEALTHY_WINDOW_SECS
+                )
+        elif self.last_poll is not None:
+            # Time asleep or blocked is not continuous observation of the child.
+            self.observed_silence += min(
+                now - self.last_poll, _SERVICE_MONITOR_POLL_INTERVAL_SECS
+            )
+        self.last_poll = now
+        return self.observed_silence >= _SERVICE_HEALTHY_WINDOW_SECS
+
+
+class _EmbeddedServiceOutput:
+    """Keep the embedded supervisor and pipe readers independent of the log sink."""
+
+    _MAX_PENDING_BYTES = 2 * 1024 * 1024
+    _MAX_PENDING_RECORDS = 256
+
+    def __init__(self) -> None:
+        self.messages: deque[bytes] = deque()
+        self.pending_bytes = 0
+        self.changed = threading.Condition()
+        self.finished = False
+        self.stream = sys.stdout
+        self.encoding = getattr(self.stream, "encoding", None) or "utf-8"
+        # Avoid Python's buffered stdout lock in the daemon. Keep the raw
+        # console adapter when present, including Windows Unicode output.
+        buffer = getattr(self.stream, "buffer", None) if self.stream.isatty() else None
+        self.console = getattr(buffer, "raw", buffer)
+        self.fd: int | None = None
+        if self.console is None:
+            with contextlib.suppress(AttributeError, OSError):
+                self.fd = os.dup(self.stream.fileno())
+        self.thread = threading.Thread(target=self._forward, daemon=True)
+        try:
+            self.thread.start()
+        except BaseException:
+            if self.fd is not None:
+                os.close(self.fd)
+            raise
+
+    def submit(self, message: str) -> None:
+        record = (message + "\n").encode(self.encoding, errors="backslashreplace")
+        if len(record) > self._MAX_PENDING_BYTES:
+            record = (
+                f"[embedded] Omitted an oversized log record ({len(record)} bytes).\n"
+            ).encode(self.encoding)
+        with self.changed:
+            if (
+                self.finished
+                or len(self.messages) >= self._MAX_PENDING_RECORDS
+                or self.pending_bytes + len(record) > self._MAX_PENDING_BYTES
+            ):
+                return
+            self.messages.append(record)
+            self.pending_bytes += len(record)
+            self.changed.notify()
+
+    def _take(self) -> bytes | None:
+        with self.changed:
+            self.changed.wait_for(lambda: self.finished or bool(self.messages))
+            if not self.messages:
+                return None
+            record = self.messages.popleft()
+            self.pending_bytes -= len(record)
+            return record
+
+    def _write_record(self, record: bytes) -> None:
+        write_binary: Callable[[memoryview], int | None]
+        if self.fd is not None:
+            write_binary = partial(os.write, self.fd)
+        elif self.console is not None:
+            write_binary = self.console.write
+        else:
+            self.stream.write(record.decode(self.encoding))
+            self.stream.flush()
+            return
+
+        remaining = memoryview(record)
+        while remaining:
+            try:
+                sent = write_binary(remaining)
+            except BlockingIOError:
+                sent = None
+            if sent:
+                remaining = remaining[sent:]
+            else:
+                with self.changed:
+                    # Keep this record in order if the pipe becomes writable,
+                    # without spinning or making shutdown wait on the reader.
+                    if self.changed.wait_for(lambda: self.finished, timeout=0.05):
+                        return
+
+    def _forward(self) -> None:
+        try:
+            while (record := self._take()) is not None:
+                self._write_record(record)
+        except OSError:
+            # The child and its supervisor can continue without a log sink.
+            pass
+        finally:
+            if self.fd is not None:
+                os.close(self.fd)
+
+    def close(self) -> None:
+        with self.changed:
+            self.finished = True
+            self.changed.notify()
+        self.thread.join(timeout=0.2)
+
+
 def _stream_output(
-    proc: subprocess.Popen[bytes],
+    stream: Iterable[bytes],
     service_name: str,
-    lock: threading.Lock,
+    write: Callable[[str], None],
     ready_event: threading.Event,
     ready_marker: str | None = None,
     listener_startup: _ListenerStartup | None = None,
@@ -380,17 +553,16 @@ def _stream_output(
     """Read subprocess stdout line by line, prefix, and write to stdout.
 
     Args:
-        proc: The subprocess to read from.
+        stream: Output pipe of the child process.
         service_name: Name of the service for prefixing.
-        lock: Lock to prevent interleaved partial lines.
+        write: Deliver one formatted log line to the supervisor's output.
         ready_event: Event to set when the service is ready.
         ready_marker: Specific readiness line expected from this child.
     """
     ready_patterns = (
         [ready_marker] if ready_marker else _READY_PATTERNS.get(service_name, [])
     )
-    assert proc.stdout is not None  # noqa: S101
-    for raw_line in proc.stdout:
+    for raw_line in stream:
         line = raw_line.decode("utf-8", errors="replace").rstrip()
         if not line:
             continue
@@ -399,10 +571,7 @@ def _stream_output(
             listener_startup.observe(line, ready=ready)
         elif ready:
             ready_event.set()
-        formatted = format_service_line(service_name, line)
-        with lock:
-            sys.stdout.write(formatted + "\n")
-            sys.stdout.flush()
+        write(format_service_line(service_name, line))
 
 
 def _wait_for_all_ready(
@@ -446,8 +615,11 @@ class _ServiceSupervisor:
     shutting_down: bool = False
     required_service_exit: Literal["stopped", "failed"] | None = None
     required_service_unready_failures: int = 0
+    required_service_stalls: int = 0
     required_service_starting: bool = False
     listener_startup: _ListenerStartup | None = None
+    listener_liveness: _ListenerLiveness | None = None
+    embedded_output: _EmbeddedServiceOutput | None = None
 
     def report_starting(self, starting: bool) -> None:
         if self.required_service_starting == starting:
@@ -460,7 +632,24 @@ class _ServiceSupervisor:
         if name == self.required_service:
             self.required_service_exit = "stopped" if stopped else "failed"
 
+    def prepare_output(self, startup_message: str | None) -> None:
+        service = self.service_configs.get(self.required_service or "")
+        if service is not None and service.watch_listener_startup:
+            self.embedded_output = _EmbeddedServiceOutput()
+        if startup_message is not None:
+            self.write_output(startup_message)
+
+    def finish(self) -> None:
+        try:
+            self.report_starting(False)
+        finally:
+            if self.embedded_output is not None:
+                self.embedded_output.close()
+
     def write_output(self, message: str) -> None:
+        if self.embedded_output is not None:
+            self.embedded_output.submit(message)
+            return
         with self.output_lock:
             sys.stdout.write(message + "\n")
             sys.stdout.flush()
@@ -479,14 +668,22 @@ class _ServiceSupervisor:
             merged_env = native_compute_env(merged_env)
         action = "Respawning" if respawn else "Starting"
         self.write_output(f"{action} {svc.name}...")
-        proc = subprocess.Popen(
-            svc.command,
-            cwd=svc.cwd,
-            env=merged_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+        liveness = (
+            _ListenerLiveness.open()
+            if svc.name == self.required_service and svc.watch_listener_startup
+            else None
         )
+        proc = None
         try:
+            proc = subprocess.Popen(
+                [*svc.command, *liveness.arguments()]
+                if liveness is not None
+                else svc.command,
+                cwd=svc.cwd,
+                env=merged_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
             self.processes[svc.name] = proc
             ready_event = threading.Event()
             self.ready_events[svc.name] = ready_event
@@ -499,12 +696,14 @@ class _ServiceSupervisor:
             )
             if svc.name == self.required_service:
                 self.listener_startup = startup
+                self.listener_liveness = liveness
+            assert proc.stdout is not None  # noqa: S101
             thread = threading.Thread(
                 target=_stream_output,
                 args=(
-                    proc,
+                    proc.stdout,
                     svc.name,
-                    self.output_lock,
+                    self.write_output,
                     ready_event,
                     svc.ready_marker,
                     startup,
@@ -516,32 +715,67 @@ class _ServiceSupervisor:
         except (OSError, RuntimeError):
             self.processes.pop(svc.name, None)
             self.ready_events.pop(svc.name, None)
-            with contextlib.suppress(OSError):
-                proc.terminate()
+            if liveness is not None:
+                liveness.transport.close()
+                self.listener_liveness = None
+            if proc is not None:
+                with contextlib.suppress(OSError):
+                    proc.terminate()
             raise
         self.write_output(f"  {svc.name} started (PID {proc.pid})")
         if svc.name == self.required_service:
             self.report_starting(True)
 
-    def check_required_service_readiness(self) -> None:
-        if self.required_service is None or not self.required_service_starting:
+    def check_required_listener(self) -> None:
+        name = self.required_service
+        if name is None:
             return
-        event = self.ready_events.get(self.required_service)
-        if event is not None and event.is_set():
+        event = self.ready_events.get(name)
+        if event is None:
+            return
+        listener = self.listener_startup
+        if not self.required_service_starting:
+            liveness = self.listener_liveness
+            if (
+                liveness is None
+                or liveness.kill_requested
+                or self.stop_request_paths[name].exists()
+            ):
+                return
+            stalled = liveness.poll()
+            if liveness.stable_progress:
+                self.required_service_stalls = 0
+            if stalled:
+                # Charge this child once, even if it stays in poll after kill().
+                liveness.kill_requested = True
+                self.required_service_stalls += 1
+                if self.required_service_stalls >= _SERVICE_MAX_RAPID_FAILURES:
+                    self.write_output(
+                        format_service_line(
+                            name, "repeated listener stalls; will not respawn"
+                        )
+                    )
+                    self.record_terminal_exit(name)
+                    return
+
+                # This handle belongs to the exact direct child being monitored.
+                # The ordinary exit path owns reaping and respawning.
+                with contextlib.suppress(ProcessLookupError):
+                    self.processes[name].kill()
+                self.write_output(
+                    format_service_line(name, "listener stopped making progress")
+                )
+        elif event.is_set():
             self.required_service_unready_failures = 0
-            self.listener_startup = None
             self.report_starting(False)
-        elif (
-            event is not None
-            and self.listener_startup is not None
-            and self.listener_startup.timed_out()
-        ):
-            self.write_output(
-                format_service_line(self.required_service, "listener startup timed out")
-            )
-            self.record_terminal_exit(self.required_service)
+        elif listener is not None and listener.timed_out():
+            self.write_output(format_service_line(name, "listener startup timed out"))
+            self.record_terminal_exit(name)
 
     def stop_started_services(self) -> None:
+        if self.listener_liveness is not None:
+            self.listener_liveness.transport.close()
+            self.listener_liveness = None
         for proc in self.processes.values():
             with contextlib.suppress(OSError):
                 proc.terminate()
@@ -570,6 +804,14 @@ class _ServiceSupervisor:
             remove_pidfile(path)
 
     def handle_service_exit(self, name: str, ret: int) -> None:
+        if name == self.required_service and self.listener_liveness is not None:
+            liveness = self.listener_liveness
+            if not liveness.kill_requested and self.ready_events[name].is_set():
+                liveness.poll()
+                if liveness.stable_progress:
+                    self.required_service_stalls = 0
+            liveness.transport.close()
+            self.listener_liveness = None
         self.write_output(format_service_line(name, f"exited with code {ret}"))
         del self.processes[name]
         self.threads.pop(name, None)
@@ -652,6 +894,7 @@ def run_services(
     on_all_ready: Callable[[dict[str, int]], None] | None = None,
     required_service: str | None = None,
     on_starting: Callable[[bool], None] | None = None,
+    startup_message: str | None = None,
 ) -> None:
     """Launch services, pipe output with prefixes, and manage lifecycle.
 
@@ -671,6 +914,7 @@ def run_services(
         on_starting: Observe whether the required service is starting or
             retrying. The observer must handle its own errors and return
             without blocking.
+        startup_message: First message to send through service logging.
     """
     pidfile = get_pidfile_path(ports)
     supervisor = _ServiceSupervisor(
@@ -696,6 +940,7 @@ def run_services(
             return
         ensure_requested_ports_available(ports)
         owns_records = True
+        supervisor.prepare_output(startup_message)
         for path in set(supervisor.stop_request_paths.values()).difference(
             (required_stop,)
         ):
@@ -752,7 +997,7 @@ def run_services(
                 ret = proc.poll()
                 if ret is not None:
                     supervisor.handle_service_exit(name, ret)
-            supervisor.check_required_service_readiness()
+            supervisor.check_required_listener()
             if supervisor.required_service_exit is not None:
                 break
             if supervisor.processes or supervisor.pending_respawns:
@@ -772,7 +1017,7 @@ def run_services(
         finally:
             for signum, handler in handlers.items():
                 signal.signal(signum, handler)
-            supervisor.report_starting(False)
+            supervisor.finish()
 
 
 def stop_services(

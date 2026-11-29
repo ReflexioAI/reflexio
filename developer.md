@@ -366,7 +366,16 @@ The embedded Claude Smart launcher can start the application through
 `reflexio.cli.run_services.start_embedded_backend`. The existing SDK supervisor
 starts required local inference and then runs one application process against
 the bound SQLite instance. The application has no scheduled worker recycling.
-The supervisor restarts it after an unexpected exit and handles shutdown.
+The supervisor restarts it after an unexpected exit or sustained event-loop
+stall after bind. The direct application process reports progress over a
+private nonblocking loopback socket for its own launch. An independent,
+bounded output queue keeps the embedded supervisor and its child output
+readers moving if the log sink stops accepting lines. Excess queued logs
+can be dropped during backpressure. The supervised listener starts clean
+completion workers so a worker cannot hold its listening socket across
+replacement. Initial SQLite recovery has a separate startup path, and
+responsive draining or explicit supervisor stop follows normal shutdown
+handling.
 
 Fresh SQLite databases declare the current columns directly in their creation
 DDL, avoiding additive column upgrades during initialization. Existing migration

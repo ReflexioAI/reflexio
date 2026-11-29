@@ -2,8 +2,12 @@
 
 import multiprocessing
 import os
+import socket
+import subprocess
+import sys
 import threading
 import time
+from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,6 +18,61 @@ from reflexio.server.llm import _provider_concurrency as admission
 from reflexio.server.llm import call_deadline
 from reflexio.server.llm._litellm_text_generation import _run_isolated_completion
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
+
+
+def test_embedded_worker_exits_when_listener_dies_with_unread_result(tmp_path):
+    script = tmp_path / "listener.py"
+    script.write_text(
+        dedent("""
+            import multiprocessing
+            import socket
+            import sys
+
+            from reflexio.server.llm._litellm_subprocess import (
+                run_embedded_completion_worker,
+            )
+
+            def finish_with_large_result(port, result):
+                # Keep the probe open through multiprocessing's queue-feeder
+                # shutdown, where flushing requires the listener to read.
+                global probe
+                probe = socket.create_connection(("127.0.0.1", port), timeout=10)
+                result.put(b"x" * (4 * 1024 * 1024))
+                probe.sendall(b"queued")
+
+            if __name__ == "__main__":
+                spawn = multiprocessing.get_context("spawn")
+                result = spawn.Queue()
+                worker = spawn.Process(
+                    target=run_embedded_completion_worker,
+                    args=(finish_with_large_result, int(sys.argv[1]), result),
+                )
+                worker.start()
+                sys.stdin.read()
+        """),
+        encoding="utf-8",
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        probe.listen()
+        probe.settimeout(30)
+        with subprocess.Popen(  # noqa: S603 - execute this test’s own script
+            [sys.executable, str(script), str(probe.getsockname()[1])],
+            stdin=subprocess.PIPE,
+        ) as listener:
+            try:
+                connection, _ = probe.accept()
+                with connection:
+                    connection.settimeout(10)
+                    with connection.makefile("rb") as stream:
+                        assert stream.read(6) == b"queued"
+                        listener.kill()
+                        listener.wait(timeout=10)
+                        assert stream.read(1) == b""
+            finally:
+                if listener.poll() is None:
+                    listener.kill()
+                listener.wait(timeout=10)
 
 
 @pytest.fixture

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import select
 import shutil
 import signal
 import socket
@@ -542,10 +543,286 @@ def test_embedded_readiness_requires_the_listener(message, should_be_ready) -> N
     process = _FakeProcess(pid=1000, polls_to_exit=None)
     process.stdout = io.BytesIO(message + b"\n")
     ready = threading.Event()
-    utils._stream_output(
-        process, "backend", threading.Lock(), ready, "Uvicorn running on"
-    )
+    utils._stream_output(process.stdout, "backend", print, ready, "Uvicorn running on")
     assert ready.is_set() is should_be_ready
+
+
+@pytest.mark.parametrize("scenario", ["single", "exhausted", "healthy_exit"])
+def test_ready_embedded_child_without_event_loop_progress_is_replaced(
+    monkeypatch, tmp_path, scenario
+):
+    pidfile = _patch_run_services_environment(monkeypatch, tmp_path)
+    monkeypatch.setattr(utils, "_SERVICE_HEALTHY_WINDOW_SECS", 2.0)
+    attempts = []
+
+    class InlineReader:
+        def __init__(self, *, target, args, daemon):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+        def join(self, timeout):
+            pass
+
+    real_thread = utils.threading.Thread
+
+    def reader_thread(*, target, args=(), daemon):
+        if target is utils._stream_output:
+            return InlineReader(target=target, args=args, daemon=daemon)
+        return real_thread(target=target, args=args, daemon=daemon)
+
+    monkeypatch.setattr(utils.threading, "Thread", reader_thread)
+
+    channels = []
+    open_channel = utils._ListenerLiveness.open
+
+    def record_channel():
+        channel = open_channel()
+        channels.append(channel)
+        return channel
+
+    monkeypatch.setattr(utils._ListenerLiveness, "open", record_channel)
+
+    class Listener(_FakeProcess):
+        generation: bytes
+        endpoint: tuple[str, int]
+        spawned_at: float
+        receiver: socket.socket
+
+        def kill(self) -> None:
+            assert not self.terminated, "the same listener was killed twice"
+            self._returncode = -1
+            self._polls_to_exit = self._poll_count + 9
+            super().kill()
+
+        def report_progress(self):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(
+                    self.generation + utils.EMBEDDED_BACKEND_PROGRESS, self.endpoint
+                )
+            assert select.select([self.receiver], [], [], 1)[0]
+
+    def fake_popen(command, **_kwargs):
+        assert command[1] == "--supervisor-heartbeat"
+        process = Listener(pid=1000 + len(attempts), polls_to_exit=None)
+        process.endpoint = ("127.0.0.1", int(command[2]))
+        process.generation = bytes.fromhex(command[3])
+        process.receiver = channels[-1].transport
+        process.spawned_at = utils.time.monotonic()
+        process.stdout = io.BytesIO(b"Uvicorn running on\n")
+        attempts.append(process)
+        process.report_progress()
+        return process
+
+    monkeypatch.setattr(utils.subprocess, "Popen", fake_popen)
+    real_sleep = utils.time.sleep
+
+    def limit_test(seconds):
+        real_sleep(seconds)
+        if scenario == "healthy_exit" and len(attempts) == 5:
+            child = attempts[-1]
+            if child._polls_to_exit is None:
+                elapsed = utils.time.monotonic() - child.spawned_at
+                child.report_progress()
+                if elapsed > 3:
+                    child._returncode = 1
+                    child._polls_to_exit = 0
+        if (scenario, len(attempts)) in {("single", 2), ("healthy_exit", 7)}:
+            (tmp_path / "backend_8071.stop").touch()
+        if utils.time.monotonic() > 70:
+            pytest.fail("watchdog never completed recovery")
+
+    monkeypatch.setattr(utils.time, "sleep", limit_test)
+
+    def supervise():
+        utils.run_services(
+            [
+                utils.ServiceConfig(
+                    name="backend",
+                    command=["backend"],
+                    ready_marker="Uvicorn running on",
+                    watch_listener_startup=True,
+                )
+            ],
+            {"backend": 8071},
+            required_service="backend",
+        )
+
+    if scenario == "exhausted":
+        with pytest.raises(RuntimeError, match="Required service backend stopped"):
+            supervise()
+        assert len(attempts) == utils._SERVICE_MAX_RAPID_FAILURES
+    else:
+        supervise()
+        assert len(attempts) == (2 if scenario == "single" else 7)
+    assert attempts[0].terminated
+    assert not pidfile.exists()
+
+
+def test_embedded_output_does_not_wait_for_a_blocked_sink(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Sink(io.StringIO):
+        def write(self, message):
+            entered.set()
+            assert release.wait(timeout=5)
+            return super().write(message)
+
+    monkeypatch.setattr(utils.sys, "stdout", Sink())
+    output = utils._EmbeddedServiceOutput()
+    try:
+        output.submit("first")
+        assert entered.wait(timeout=1)
+        record = "x" * (16 * 1024 - 1)
+        for _ in range(output._MAX_PENDING_RECORDS + 1):
+            output.submit(record)
+        assert output.pending_bytes == output._MAX_PENDING_BYTES
+        assert len(output.messages) < output._MAX_PENDING_RECORDS
+        output.close()
+        assert output.thread.is_alive()
+    finally:
+        release.set()
+        output.close()
+    assert not output.thread.is_alive()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX nonblocking pipe regression")
+def test_embedded_output_resumes_after_a_nonblocking_pipe_fills(monkeypatch):
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    os.set_blocking(writer, False)
+
+    class Sink:
+        encoding = "utf-8"
+
+        def fileno(self):
+            return writer
+
+        def isatty(self):
+            return False
+
+    attempted = threading.Event()
+    real_write = os.write
+
+    def observe_write(fd, data):
+        try:
+            return real_write(fd, data)
+        except BlockingIOError:
+            attempted.set()
+            raise
+
+    try:
+        with pytest.raises(BlockingIOError):
+            while True:
+                real_write(writer, b"x" * 4096)
+        monkeypatch.setattr(utils.sys, "stdout", Sink())
+        monkeypatch.setattr(utils.os, "write", observe_write)
+        output = utils._EmbeddedServiceOutput()
+        try:
+            output.submit("first recovered record")
+            assert attempted.wait(timeout=1)
+            received = bytearray()
+            deadline = utils.time.monotonic() + 2
+            while b"first recovered record\n" not in received:
+                remaining = deadline - utils.time.monotonic()
+                assert remaining > 0 and select.select([reader], [], [], remaining)[0]
+                received.extend(os.read(reader, 8192))
+            assert output.thread.is_alive()
+        finally:
+            output.close()
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+@pytest.mark.parametrize("buffered", [True, False])
+def test_embedded_output_uses_the_raw_console_adapter(monkeypatch, buffered):
+    raw = io.BytesIO()
+
+    class Buffer:
+        def __init__(self):
+            self.raw = raw
+
+    class Console:
+        encoding = "utf-8"
+        buffer = Buffer() if buffered else raw
+
+        def isatty(self):
+            return True
+
+        def fileno(self):
+            pytest.fail("the raw console adapter already owns the descriptor")
+
+    sink = Console()
+    monkeypatch.setattr(utils.sys, "stdout", sink)
+    output = utils._EmbeddedServiceOutput()
+    try:
+        output.submit("Ready — 日本語")
+    finally:
+        output.close()
+    assert raw.getvalue().decode("utf-8") == "Ready — 日本語\n"
+
+
+def test_embedded_output_keeps_complete_long_records(monkeypatch):
+    sink = io.StringIO()
+    monkeypatch.setattr(utils.sys, "stdout", sink)
+    output = utils._EmbeddedServiceOutput()
+    ordinary = "x" * 12_000 + "diagnostic tail"
+    try:
+        output.submit("startup banner")
+        output.submit(ordinary)
+        output.submit("x" * (output._MAX_PENDING_BYTES + 1))
+    finally:
+        output.close()
+    logs = sink.getvalue().splitlines()
+    assert logs[:2] == ["startup banner", ordinary]
+    assert logs[2].startswith("[embedded] Omitted an oversized log record")
+
+
+def test_listener_progress_ignores_other_generations_and_tolerates_pauses(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(utils.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(utils, "_SERVICE_HEALTHY_WINDOW_SECS", 2.0)
+    listener = utils._ListenerLiveness.open()
+    with listener.transport, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        endpoint = listener.transport.getsockname()
+
+        def report(packet):
+            sender.sendto(packet, endpoint)
+            assert select.select([listener.transport], [], [], 1)[0]
+
+        report(listener.generation + utils.EMBEDDED_BACKEND_PROGRESS)
+        assert not listener.poll()
+        clock[0] += 600
+        assert not listener.poll()
+        for _ in range(3):
+            clock[0] += 0.5
+            report(b"previous-child" + utils.EMBEDDED_BACKEND_DRAINING)
+            expired = listener.poll()
+        assert expired and not listener.stable_progress
+
+        for _ in range(5):
+            clock[0] += 0.5
+            report(listener.generation + utils.EMBEDDED_BACKEND_PROGRESS)
+            assert not listener.poll()
+        assert listener.stable_progress
+        report(listener.generation + utils.EMBEDDED_BACKEND_DRAINING)
+        assert not listener.poll()
+        for _ in range(3):
+            clock[0] += 0.5
+            report(listener.generation + utils.EMBEDDED_BACKEND_DRAINING)
+            assert not listener.poll()
+        clock[0] += 0.5
+        report(listener.generation + utils.EMBEDDED_BACKEND_PROGRESS)
+        assert not listener.poll()
+        for _ in range(3):
+            clock[0] += 0.5
+            assert not listener.poll()
+        clock[0] += 0.5
+        assert listener.poll()
 
 
 def test_supervisor_reaps_children_if_startup_observer_raises(monkeypatch, tmp_path):
@@ -597,10 +874,14 @@ def test_listener_readiness_is_visible_even_while_the_log_is_forwarded(monkeypat
             return super().write(message)
 
     monkeypatch.setattr(utils.sys, "stdout", Output())
+
+    def write(message: str) -> None:
+        utils.sys.stdout.write(message + "\n")
+
     utils._stream_output(
-        process,
+        process.stdout,
         "backend",
-        threading.Lock(),
+        write,
         startup.ready,
         "Uvicorn running on",
         startup,
