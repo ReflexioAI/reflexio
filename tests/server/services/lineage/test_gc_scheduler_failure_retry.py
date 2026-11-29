@@ -242,16 +242,20 @@ def test_unconfirmed_evidence_survives_a_full_tick_with_bounded_retries(
     assert continuations == [["48"]] * (budget + 1)
 
 
-@pytest.mark.parametrize("retry_left", [True, False])
+@pytest.mark.parametrize(
+    ("retry_left", "full_due"), [(True, _DAY), (False, _DAY), (True, 600)]
+)
 def test_continuation_failure_reports_the_next_real_retry(
-    fanout_scheduler, monkeypatch, retry_left
+    fanout_scheduler, monkeypatch, retry_left, full_due
 ):
     build, _ = fanout_scheduler
     scheduler = build(["48"])
     monkeypatch.setattr(
-        gc_scheduler, "time", SimpleNamespace(monotonic=lambda: 0.0, time=lambda: 0.0)
+        gc_scheduler,
+        "time",
+        SimpleNamespace(monotonic=lambda: 300.0, time=lambda: 300.0),
     )
-    scheduler._next_full_sweep = _DAY
+    scheduler._next_full_sweep = full_due
     scheduler._record_evidence_result("48", "project-1", True)
     if not retry_left:
         scheduler._evidence_attempts[("48", "project-1")] = (
@@ -274,13 +278,21 @@ def test_continuation_failure_reports_the_next_real_retry(
     )
     monkeypatch.setattr(gc_scheduler, "report_background_success", reported.append)
 
-    wait = gc_scheduler._FAILED_TICK_RETRY_SECONDS if retry_left else _DAY
+    fast = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    until_full = full_due - 300
+    continuation = retry_left and fast < until_full
+    wait = fast if continuation else until_full
     scope = "lineage-gc-retrieval-evidence-tick"
     assert scheduler._run_once() == wait
     assert reported == [
-        ("lineage_gc_retrieval_evidence_tick_failed", failure, scope, wait),
+        (
+            "lineage_gc_retrieval_evidence_tick_failed",
+            failure,
+            scope,
+            wait if continuation else None,
+        ),
     ]
-    if retry_left:
+    if continuation:
         assert scheduler._run_once() == wait
         assert reported[-1] == scope
 

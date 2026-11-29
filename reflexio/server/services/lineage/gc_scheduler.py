@@ -1080,13 +1080,14 @@ class LineageGCScheduler(ThreadedScheduler):
             try:
                 self._continue_evidence_tick(pending)
             except Exception as exc:
-                wait = self._evidence_wait(max(0.0, full_due - time.monotonic()))
+                until_full = max(0.0, full_due - time.monotonic())
+                wait = self._evidence_wait(until_full)
                 report_failure_at_interval(
                     logger,
                     "lineage_gc_retrieval_evidence_tick_failed",
                     exc,
                     scope="lineage-gc-retrieval-evidence-tick",
-                    interval_seconds=wait,
+                    interval_seconds=wait if wait < until_full else None,
                 )
                 return wait
             report_background_success("lineage-gc-retrieval-evidence-tick")
