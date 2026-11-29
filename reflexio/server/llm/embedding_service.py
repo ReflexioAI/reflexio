@@ -381,7 +381,9 @@ def _preferred_embedding_batches(
         return parse_preferred_embedding_batch_sizes(dict(configured))
     if native_model is None or native_model not in _SUPPORTED_MODELS:
         return {}
-    encoder = encoders.get(native_model) or _model_encoder(native_model)
+    encoder = encoders.get(native_model)
+    if encoder is None:
+        encoder = _model_encoder(native_model)
     if not isinstance(encoder, _BatchedEncoder):
         return {}
     # A whole request that fits one colocated model turn releases its queue

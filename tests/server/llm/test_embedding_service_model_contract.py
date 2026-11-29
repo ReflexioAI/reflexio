@@ -276,9 +276,16 @@ def test_colocated_daemon_advertises_its_existing_model_turn(monkeypatch):
 def test_colocated_opaque_encoder_leaves_batch_guidance_unset(monkeypatch):
     monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
     model = embedding_service.MINILM_MODEL
+
+    class OpaqueEncoder:
+        def __len__(self):
+            return 0
+
+        def __call__(self, texts):
+            return [[1.0] for _ in texts]
+
     app = create_embedding_app(
-        default_model=model,
-        model_encoders={model: lambda texts: [[1.0] for _ in texts]},
+        default_model=model, model_encoders={model: OpaqueEncoder()}
     )
     with TestClient(app) as client:
         response = client.get("/health")
