@@ -258,6 +258,11 @@ def test_expired_sqlite_request_interrupts_active_select(search_client, monkeypa
             raise
         raise AssertionError("The active SELECT finished without cancellation")
 
+    # An active SELECT must honor the deadline even when the generic
+    # cancellation executor cannot allocate a slot.
+    cancel_slots = Mock()
+    cancel_slots.acquire.return_value = False
+    monkeypatch.setattr(search_runtime, "_cancel_slots", cancel_slots)
     monkeypatch.setattr(storage, "search_user_profile", slow_search)
     storage.conn.set_trace_callback(trace)
     try:

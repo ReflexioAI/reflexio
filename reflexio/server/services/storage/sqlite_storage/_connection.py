@@ -352,15 +352,29 @@ class SQLiteConnectionMixin:
             with self._lock:
                 yield
             return
+
+        def deadline_expired() -> int:
+            try:
+                scope.remaining(float("inf"))
+            except search_runtime.SearchDeadlineError:
+                return 1
+            return 0
+
         if not self._lock.acquire(timeout=scope.remaining(float("inf"))):
             raise search_runtime.SearchDeadlineError()
         try:
-            with search_runtime.connection(self.conn.interrupt):
+            scope.remaining(float("inf"))
+            # SQLite calls this during the statement on the owning thread. Clear
+            # it before a writer or a different request can reuse the connection.
+            self.conn.set_progress_handler(deadline_expired, 1000)
+            try:
                 yield
-        except sqlite3.OperationalError as error:
-            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
-                search_runtime.checkpoint()
-            raise
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                    scope.remaining(float("inf"))
+                raise
+            finally:
+                self.conn.set_progress_handler(None, 0)
         finally:
             self._lock.release()
 
