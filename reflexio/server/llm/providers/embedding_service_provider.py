@@ -688,10 +688,14 @@ def get_service_embeddings(
     while start < len(texts):
         checkpoint()
         chunk = texts[start : start + bulk_size]
-        if interactive_size < bulk_size and _embedding_batch_is_interactive(
+        if interactive_size != bulk_size and _embedding_batch_is_interactive(
             chunk, purpose
         ):
-            chunk = chunk[:interactive_size]
+            interactive_chunk = texts[start : start + interactive_size]
+            if interactive_size < bulk_size or _embedding_batch_is_interactive(
+                interactive_chunk, purpose
+            ):
+                chunk = interactive_chunk
         start += len(chunk)
         embeddings.extend(
             _post_embedding_batch(

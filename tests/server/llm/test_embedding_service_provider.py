@@ -180,6 +180,7 @@ def test_one_health_request_caches_both_models(monkeypatch) -> None:
     [
         ({"bulk": 34, "interactive": 16}, None, "passage: ", [34, 6]),
         ({"bulk": 34, "interactive": 16}, "", "query: ", [16, 16, 8]),
+        ({"bulk": 8, "interactive": 16}, None, "query: ", [16, 16, 8]),
         ({"bulk": 34, "interactive": 16}, "10", "passage: ", [10] * 4),
         ({"bulk": True, "interactive": "16"}, None, "passage: ", [32, 8]),
         (None, None, "passage: ", [32, 8]),

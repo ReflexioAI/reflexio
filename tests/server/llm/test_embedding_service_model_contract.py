@@ -197,7 +197,8 @@ def test_health_advertises_workload_owned_batch_sizes(monkeypatch, workload, pub
     assert response.json()["preferred_embedding_batch_sizes"] == published
 
 
-def test_default_health_omits_unavailable_batch_guidance():
+def test_default_health_omits_unavailable_batch_guidance(monkeypatch):
+    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
     with TestClient(create_embedding_app()) as client:
         response = client.get("/health")
     response.raise_for_status()
