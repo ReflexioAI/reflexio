@@ -28,6 +28,7 @@ import pytest
 from litellm.exceptions import InternalServerError
 
 from reflexio.models.api_schema.domain.entities import UserProfile
+from reflexio.server.llm.compute_admission import admit_external_compute
 from reflexio.server.llm.litellm_client import (
     LiteLLMClient,
     LiteLLMClientError,
@@ -596,6 +597,27 @@ def test_a_response_the_client_rejects_still_records_its_model(
 
     assert (result.outcome, result.served_model) == ("failed", h.route.served)
     assert h.store.finished[0]["served_model"] == h.route.served
+
+
+def test_switch_off_during_embedding_capacity_wait_sends_nothing(h: Harness) -> None:
+    uploaded: list[str] = []
+
+    def embed(text: str) -> list[float]:
+        if text != "profile tuner embedding probe":
+            # The transport waited for a provider slot; the switch went off.
+            h.switch_off()
+        admit_external_compute()
+        uploaded.append(text)
+        return list(VECTOR)
+
+    h.embed = embed
+    h.replies.append(_repair())
+
+    result = h.run()
+
+    assert (result.outcome, result.served_model) == ("failed", h.route.served)
+    assert uploaded == ["profile tuner embedding probe"]
+    assert h.store.finished[0]["outcome"] == "failed"
 
 
 def test_correction_without_a_vector_fails(h: Harness) -> None:

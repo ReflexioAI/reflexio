@@ -45,7 +45,8 @@ import json
 import logging
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -53,6 +54,7 @@ from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm._litellm_types import ModelProvenance
 from reflexio.server.llm.completion_io import completion_io_scope
+from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.llm.failure import classify_llm_failure
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMClientError
 from reflexio.server.llm.providers.embedding_service_provider import (
@@ -247,6 +249,31 @@ def _embeddings_serve(embed: EmbedDocument) -> bool:
         return False
 
 
+@contextmanager
+def _admitted_while(may_dispatch: Callable[[], bool]) -> Iterator[None]:
+    """Refuse provider compute in this context once ``may_dispatch`` is False.
+
+    The shared transports call ``admit_external_compute`` after a provider
+    slot is granted and immediately before sending, so this check lands after
+    any capacity wait. An enclosing admission guard still runs first.
+    """
+    outer = external_compute_admission.get()
+
+    def admit() -> None:
+        if outer is not None:
+            outer()
+        if not may_dispatch():
+            raise ProviderRequestGuardError(
+                "profile tuning was switched off or stopped; nothing was sent"
+            )
+
+    token = external_compute_admission.set(admit)
+    try:
+        yield
+    finally:
+        external_compute_admission.reset(token)
+
+
 def _switch_refusal(
     configurator: OfflineTunerSwitch, should_stop: Callable[[], bool] | None
 ) -> ProfileTuningDispatchResult | None:
@@ -377,8 +404,12 @@ def dispatch_profile_tuning(
             projected = UserProfile.model_validate(
                 packet.profiles[0].native
             ).model_copy(update={"content": outcome.content, "embedding": []})
-            with store.profile_tuning_dispatch_scope(selected):
-                # Checked once the scope is held, immediately before the call.
+            with (
+                store.profile_tuning_dispatch_scope(selected),
+                _admitted_while(may_dispatch),
+            ):
+                # Checked once the scope is held, and again by the transport's
+                # compute admission after any provider-capacity wait.
                 if not may_dispatch():
                     raise ValueError("Profile tuning stopped before the embedding")
                 vector = _embedding(embed(embedding_text(projected)))
