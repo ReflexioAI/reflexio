@@ -689,6 +689,7 @@ def _freeze(storage: Any, **kwargs: Any) -> driver.OpenWorldAttemptFreeze:
         "storage": storage,
         "user_playbook_id": PLAYBOOK_ID,
         "now": 3 * _DAY + 10,
+        "generation_model": None,
     }
     arguments.update(kwargs)
     return driver.freeze_open_world_attempt(**arguments)
@@ -1376,21 +1377,33 @@ def test_the_compaction_model_reads_no_environment(
 
 
 @pytest.mark.parametrize(
-    ("model", "host_owned"),
+    ("model", "native"),
     [
         ("local-cli/codex", True),
         ("local-cli/claude-code", True),
         ("local-cli/opencode/some-model", True),
-        ("openclaw/agent", True),
+        # Uncatalogued, but its provenance is not admitted: it keeps failing
+        # closed at capacity rather than leasing an attempt it cannot accept.
+        ("openclaw/agent", False),
         ("minimax/MiniMax-M3", False),
         ("gpt-4o-2024-08-06", False),
-        ("anthropic/claude-x", False),
+        (None, False),
     ],
 )
-def test_only_host_cli_routes_own_their_context(model: str, host_owned: bool) -> None:
-    from reflexio.server.llm.input_budget import host_owns_context_capacity
+def test_only_native_cli_routes_freeze_without_shared_compaction(
+    model: str | None, native: bool
+) -> None:
+    assert driver._is_native_cli_route(model) is native
 
-    assert host_owns_context_capacity(model) is host_owned
+
+def test_the_generation_route_is_a_required_freeze_argument() -> None:
+    """Omitting it would silently pick the protocol the completion cannot run."""
+    import inspect
+
+    parameter = inspect.signature(driver.freeze_open_world_attempt).parameters[
+        "generation_model"
+    ]
+    assert parameter.default is inspect.Parameter.empty
 
 
 def test_the_generation_model_is_the_generation_clients_route() -> None:

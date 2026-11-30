@@ -50,7 +50,7 @@ from typing import Any, Protocol, cast
 from reflexio.models.api_schema.domain import UserPlaybook
 from reflexio.models.config_schema import Config
 from reflexio.server.exception_detail import exception_detail
-from reflexio.server.llm.input_budget import host_owns_context_capacity
+from reflexio.server.llm._native_model_ref import PROVIDER_KEY as NATIVE_CLI_ROUTE
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 from reflexio.server.llm.model_defaults import ModelRole, resolve_model_name
 from reflexio.server.prompt.prompt_manager import PromptManager
@@ -895,7 +895,7 @@ def freeze_open_world_attempt(
     lease_seconds: int = ADMIN_ATTEMPT_LEASE_SECONDS,
     now: int | None = None,
     compaction_model: str | None = None,
-    generation_model: str | None = None,
+    generation_model: str | None,
 ) -> OpenWorldAttemptFreeze:
     """Select this playbook's evidence and freeze it into a claimed attempt.
 
@@ -922,11 +922,13 @@ def freeze_open_world_attempt(
         compaction_model (str | None): The compaction route. Oversized
             sessions are reserved for compaction only when it has a verified
             context.
-        generation_model (str | None): The analysts' generation route
-            (``resolve_generation_model``). A host-CLI route owns its own
-            context window, so its attempt freezes without the shared
-            compaction protocol, which prices every request against a
-            catalogue context the route does not have. ``None`` keeps the
+        generation_model (str | None): REQUIRED. The route the completing
+            pipeline generates on -- pass ``resolve_generation_model`` of that
+            pipeline, so the frozen protocol and the completion agree. A
+            native CLI route (``local-cli/<host>``) owns its own context
+            window, so its attempt freezes without the shared compaction
+            protocol, which prices every request against a catalogue context
+            the route does not have. ``None`` (no generation client) keeps the
             protocol.
 
     Returns:
@@ -1104,8 +1106,7 @@ def freeze_open_world_attempt(
             owner=lease_owner,
             lease_seconds=lease_seconds,
             now=resolved_now,
-            shared_compaction=generation_model is None
-            or not host_owns_context_capacity(generation_model),
+            shared_compaction=not _is_native_cli_route(generation_model),
         )
     except OpenWorldEvidenceConflictError as exc:
         raise OpenWorldAttemptConflictError(
@@ -1184,6 +1185,15 @@ def resolve_compaction_model(pipeline: OpenWorldPipeline) -> str | None:
         return model
     generation = getattr(pipeline, "compaction_generation_client", None)
     return generation.config.model if generation is not None else None
+
+
+def _is_native_cli_route(model: str | None) -> bool:
+    """A ``local-cli/<host>`` route: the host CLI owns model and context.
+
+    Exactly the routes whose provenance the analyst transport admits without
+    a catalogue entry; any other uncatalogued route still fails closed.
+    """
+    return model is not None and model.partition("/")[0] == NATIVE_CLI_ROUTE
 
 
 def resolve_generation_model(pipeline: OpenWorldPipeline) -> str | None:
