@@ -256,8 +256,9 @@ def test_queued_package_uses_historical_model_after_policy_upgrade(
     assert storage.extraction_status("u", "package-parent")["status"] == "done"
 
 
+@pytest.mark.parametrize("mutate_in_place", [False, True])
 def test_queued_package_retains_custom_model_when_a_current_setting_is_disabled(
-    pipeline, monkeypatch
+    pipeline, monkeypatch, mutate_in_place
 ):
     engine, _, _ = pipeline
     configurator = engine.request_context.configurator
@@ -273,11 +274,12 @@ def test_queued_package_retains_custom_model_when_a_current_setting_is_disabled(
         "REFLEXIO_LLM_CONTEXT_LIMITS_JSON",
         '{"gpt-4o-mini":128000,"gpt-4.1-mini":128000}',
     )
-    configurator.set_config(
-        previous.model_copy(
-            update={"llm_config": LLMConfig(should_run_model_name=False)}
-        )
-    )
+    disabled = LLMConfig(should_run_model_name=False)
+    if mutate_in_place:
+        previous.llm_config = disabled
+        configurator.set_config(previous)
+    else:
+        configurator.set_config(previous.model_copy(update={"llm_config": disabled}))
     assert window.policy["skip_should_run_check"] is False
     assert configurator.get_org_config().extraction_eligibility_disabled
     assert configurator.config_storage.load_config()._legacy_eligibility_model == model

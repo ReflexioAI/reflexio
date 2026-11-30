@@ -499,13 +499,17 @@ class LocalConfigFile:
 
     def publish_document(
         self,
-        document: str,
+        document: str | Config,
         *,
         create_only: bool = False,
         admit: Callable[[dict[str, Any]], None] | None = None,
     ) -> bool:
-        """Publish an explicit full replacement; this is not a read/merge patch."""
-        data, supplied_metadata = _decode(document.encode("utf-8"))
+        """Publish a full replacement, attaching committed evidence to typed callers."""
+        config = None if isinstance(document, str) else document
+        serialized = (
+            document if isinstance(document, str) else document.model_dump_json()
+        )
+        data, supplied_metadata = _decode(serialized.encode("utf-8"))
         # Unmarked full replacements explicitly select current logical policy.
         # An envelope declaring an old physical generation cannot relabel it.
         _require_prepared_pending_creation(
@@ -575,7 +579,14 @@ class LocalConfigFile:
                 )
             _retain_eligibility_route(previous, data, metadata)
             encoded = encode_local_config_document(data, metadata)
-            return _publish_bytes(target, encoded.encode(), create_only=create_only)
+            published = _publish_bytes(
+                target, encoded.encode(), create_only=create_only
+            )
+            if published and config is not None:
+                config._legacy_eligibility_model = metadata.get(
+                    "legacy_eligibility_model"
+                )
+            return published
 
     def edit_document(self, edit: Callable[[dict[str, Any]], None]) -> bool:
         """Apply a storage-only edit to the latest strict raw snapshot.

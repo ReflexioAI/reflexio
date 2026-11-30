@@ -201,7 +201,9 @@ export function hydrateConfig(raw: unknown): ReflexioConfig {
 	const incoming = raw as Partial<ReflexioConfig>;
 	const rawConfig = raw as Record<string, unknown>;
 	if (
-		["window_size", "stride_size"].some((key) => Object.hasOwn(rawConfig, key)) ||
+		["window_size", "stride_size", "skip_should_run_check"].some((key) =>
+			Object.hasOwn(rawConfig, key),
+		) ||
 		["profile_extractor_config", "user_playbook_extractor_config"].some((key) => {
 			const extractor = rawConfig[key];
 			return (

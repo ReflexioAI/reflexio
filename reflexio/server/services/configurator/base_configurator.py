@@ -185,15 +185,6 @@ class BaseConfigurator(ABC):
         return context.strip()
 
     def set_config(self, config: Config) -> None:
-        from reflexio.config_migration import retained_eligibility_route
-
-        previous_llm = self.config.llm_config
-        selected_llm = config.llm_config
-        config._legacy_eligibility_model = retained_eligibility_route(
-            previous_llm.should_run_model_name if previous_llm is not None else None,
-            selected_llm.should_run_model_name if selected_llm is not None else None,
-            self.config._legacy_eligibility_model,
-        )
         self.config_storage.save_config(config=config)
         self.config = config
         self._notify_retention_changed()

@@ -369,6 +369,10 @@ for (const eligibility of [false, "off", null]) {
 }
 assert.deepEqual(gatewaySaved.opaque, { keep: true });
 assert.throws(
+	() => configSchema.hydrateConfig({ ...gatewayConfig, skip_should_run_check: true }),
+	/retired extraction settings/,
+);
+assert.throws(
 	() =>
 		configSchema.hydrateConfig({
 			...gatewayConfig,

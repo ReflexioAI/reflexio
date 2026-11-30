@@ -145,7 +145,11 @@ class LocalFileConfigStorage(ConfigStorage):
 
     def _save_config_to_local_dir(self, config: Config) -> None:
         """Publish an explicitly supplied full configuration by atomic replace."""
-        self._publish_config_document(config.model_dump_json())
+        if not (self.base_dir and self.config_file):
+            raise ValueError("base_dir and config_file must be set")
+        LocalConfigFile(self.config_file).publish_document(
+            config, admit=self._admit_storage_upgrade
+        )
 
     def _publish_config_document(
         self, document: str, *, create_only: bool = False
