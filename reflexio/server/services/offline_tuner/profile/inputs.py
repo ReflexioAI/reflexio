@@ -68,7 +68,9 @@ def build_profile_tuning_input(
 
     Args:
         org_id: Organization that owns the profile.
-        project_id: Project that owns the profile.
+        project_id: Project that owns the profile. Both IDs are part of the
+            identity and must be nonempty; a backend without projects passes
+            one stable named scope, never ``""``.
         user_id: Profile owner.
         native: The stored profile as JSON values; only ``PAYLOAD_FIELDS`` are
             kept. Its ``source_interaction_ids`` are the anchors.
