@@ -10,6 +10,7 @@ from dataclasses import dataclass
 # records, because reflexio-enterprise's configuration_inventory scanner reads
 # this assignment with ast.literal_eval. Callers extend it with their own names.
 REMOVED_ENV_ALIASES = {
+    "RATELIMIT_ENABLED": "RATELIMIT_STORAGE_URL",
     "RATELIMIT_STORAGE_OPTIONS": "",
     "RATELIMIT_HEADERS_ENABLED": "",
     "RATELIMIT_HEADER_LIMIT": "",
@@ -123,6 +124,15 @@ _OPTIMIZATION_GUIDANCE = (
 # Registry order is the order of appended guidance; keep new guidance-bearing
 # records where their paragraph belongs and plain renames after them.
 REMOVED_ENV: tuple[RemovedEnv, ...] = (
+    _renamed(
+        "RATELIMIT_ENABLED",
+        "RATELIMIT_STORAGE_URL",
+        (
+            "; for the former false or 0, select RATELIMIT_STORAGE_URL=off. "
+            "For true, 1 or blank, keep the current backend URI or its memory default. "
+            "Remove the old assignment without copying its boolean"
+        ),
+    ),
     RemovedEnv(
         "RATELIMIT_STORAGE_OPTIONS",
         guidance="; nonempty environment strings never supplied usable storage options; remove the invalid assignment and preserve supported backend URI options",

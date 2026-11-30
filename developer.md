@@ -104,6 +104,15 @@ body and add `Retry-After` in seconds from the rejecting rule's whole window.
 This advisory hint does not reserve capacity or guarantee the retry will pass
 other stacked/shared rules. Successful responses omit optional quota metadata.
 
+`RATELIMIT_STORAGE_URL` selects the quota counter. The default is
+`memory://`, a supported shared backend URI selects distributed counters,
+and `off` disables quota admission and external counters. Before upgrading,
+replace an explicit `RATELIMIT_ENABLED=false` or `0` with
+`RATELIMIT_STORAGE_URL=off`. For true, 1 or blank, keep the configured backend
+or leave it unset for the memory default. Remove the old assignment in all
+cases. If you keep a backend URI for later re-enablement, preserve its
+existing secret binding.
+
 The six old `RATELIMIT_HEADERS_ENABLED` / `RATELIMIT_HEADER_*` settings are
 retired and rejected whenever assigned, including blank values. Remove those
 assignments and migrate custom

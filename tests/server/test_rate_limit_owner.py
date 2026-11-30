@@ -50,7 +50,7 @@ def test_actual_sdk_rejection_has_advisory_rule_window(monkeypatch):
 
 
 def test_dependency_cannot_load_cwd_environment(tmp_path, monkeypatch):
-    (tmp_path / ".env").write_text("RATELIMIT_ENABLED=false\n")
+    (tmp_path / ".env").write_text("RATELIMIT_STORAGE_URL=off\n")
     monkeypatch.chdir(tmp_path)
     limiter = type(rate_limit.limiter)(key_func=lambda: "test")
     assert limiter.enabled is True
@@ -106,16 +106,42 @@ async def test_actual_sdk_async_precheck_leaves_loop_responsive(monkeypatch):
     assert observed == [True], "quota key callback blocked the event loop"
 
 
-@pytest.mark.parametrize("name", ["RATELIMIT_ENABLED", "RATELIMIT_SWALLOW_ERRORS"])
 @pytest.mark.parametrize(
     "value, expected", [("false", False), ("0", False), ("true", True), ("1", True)]
 )
-def test_boolean_values_are_real_booleans(monkeypatch, name, value, expected):
-    monkeypatch.setenv(name, value)
+def test_swallow_errors_parses_boolean_values(monkeypatch, value, expected):
+    monkeypatch.setenv("RATELIMIT_SWALLOW_ERRORS", value)
     limiter = type(rate_limit.limiter)(key_func=lambda: "test")
-    assert (
-        limiter.enabled if name == "RATELIMIT_ENABLED" else limiter._swallow_errors
-    ) is expected
+    assert limiter._swallow_errors is expected
+
+
+@pytest.mark.parametrize("value", ["false", "0", "true", "1", ""])
+def test_retired_quota_switch_requires_explicit_counter_selection(monkeypatch, value):
+    monkeypatch.setenv("RATELIMIT_ENABLED", value)
+    with pytest.raises(ValueError, match="RATELIMIT_STORAGE_URL=off"):
+        type(rate_limit.limiter)(key_func=lambda: "test")
+
+
+def test_off_counter_skips_quota_admission(monkeypatch):
+    monkeypatch.setenv("RATELIMIT_STORAGE_URL", "off")
+
+    def unexpected_key(_request):
+        pytest.fail("Disabled quota attempted to evaluate a request key")
+
+    limiter = type(rate_limit.limiter)(key_func=unexpected_key)
+    assert limiter.enabled is False
+    assert type(limiter._storage).__name__ == "MemoryStorage"
+    router = APIRouter()
+
+    @router.get("/quota-off")
+    @limiter.limit("1/minute")
+    async def limited(request: Request):
+        return {"ok": True}
+
+    app = sdk_app(monkeypatch, limiter, router)
+    with TestClient(app) as client:
+        assert client.get("/quota-off").status_code == 200
+        assert client.get("/quota-off").status_code == 200
 
 
 @pytest.mark.parametrize("fallback, accepted", [("inherit", 1), ("2/minute", 2)])
