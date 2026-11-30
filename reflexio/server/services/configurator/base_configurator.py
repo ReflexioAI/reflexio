@@ -160,6 +160,21 @@ class BaseConfigurator(ABC):
         """
         return preserve_omitted_model_settings(config, self.get_org_config().llm_config)
 
+    def normalize_typed_config_payload(self, config: Config) -> Config:
+        """Preserve write intent for embedded callers passing a Config instance."""
+        models = config.llm_config
+        if isinstance(models, dict):
+            models = LLMConfig.model_validate(models)
+            config = config.model_copy(update={"llm_config": models})
+        if self.get_org_config().extraction_eligibility_disabled and (
+            models is None or "should_run_model_name" not in models.model_fields_set
+        ):
+            preserved = (models or LLMConfig()).model_copy(
+                update={"should_run_model_name": False}
+            )
+            config = config.model_copy(update={"llm_config": preserved})
+        return config
+
     def prepare_config_patch(self, partial: dict[str, Any]) -> Config:
         """Prepare a top-level PATCH payload for persistence.
 

@@ -55,8 +55,17 @@ def test_embedded_typed_config_retains_bypass_until_explicit_reset(
     assert saved.llm_config is not None
     assert saved.llm_config.generation_model_name == "openai/example"
 
-    edited.llm_config.should_run_model_name = None
-    assert reflexio.set_config(edited).success
+    copied = edited.model_copy(
+        update={"llm_config": {"generation_model_name": "openai/copied"}}
+    )
+    assert reflexio.set_config(copied).success
+    copied_saved = configurator.config_storage.load_config()
+    assert copied_saved.extraction_eligibility_disabled
+    assert copied_saved.llm_config is not None
+    assert copied_saved.llm_config.generation_model_name == "openai/copied"
+
+    explicit = edited.model_copy(update={"llm_config": {"should_run_model_name": None}})
+    assert reflexio.set_config(explicit).success
     assert not configurator.config_storage.load_config().extraction_eligibility_disabled
 
 

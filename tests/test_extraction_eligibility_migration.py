@@ -209,3 +209,26 @@ def test_raw_edit_cannot_promote_a_disabled_value_from_an_old_file(tmp_path):
     with pytest.raises(StoredConfigurationError, match="requires generation18"):
         LocalConfigFile(path).edit_document(edit)
     assert path.read_text() == raw
+
+
+def test_generation_17_replacement_keeps_original_and_storage_edit_requires_preparation(
+    tmp_path,
+):
+    from reflexio.config_file import LocalConfigFile
+
+    path = tmp_path / "config.json"
+    original = '{"_reflexio_config_file":{"version":17},"storage_config":null}'
+    path.write_text(original)
+    owner = LocalConfigFile(path)
+
+    with pytest.raises(StoredConfigurationError, match="generation18"):
+        owner.edit_document(lambda _data: pytest.fail("old file reached the editor"))
+    assert path.read_text() == original
+    assert not (tmp_path / ".config-migrations").exists()
+
+    assert owner.publish_document('{"storage_config":null,"profile_window_size":23}')
+    assert owner.read_document()["profile_window_size"] == 23
+    assert [
+        p.read_text()
+        for p in (tmp_path / ".config-migrations/config.json").glob("*.json")
+    ] == [original]

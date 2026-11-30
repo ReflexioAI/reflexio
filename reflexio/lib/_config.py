@@ -4,7 +4,6 @@ from reflexio.lib._base import ReflexioBase
 from reflexio.models.api_schema.retriever_schema import SetConfigResponse
 from reflexio.models.config_schema import (
     Config,
-    LLMConfig,
     StorageConfigManagedSupabase,
 )
 from reflexio.server.services.configurator.config_storage import (
@@ -33,16 +32,8 @@ class ConfigMixin(ReflexioBase):
                     else Config(**normalized)
                 )
 
-            elif configurator.get_org_config().extraction_eligibility_disabled:
-                models = config.llm_config
-                if (
-                    models is None
-                    or "should_run_model_name" not in models.model_fields_set
-                ):
-                    preserved = (models or LLMConfig()).model_copy(
-                        update={"should_run_model_name": False}
-                    )
-                    config = config.model_copy(update={"llm_config": preserved})
+            else:
+                config = configurator.normalize_typed_config_payload(config)
 
             # Validate storage connection before setting config.
             # If no storage_config provided, or the caller round-tripped the

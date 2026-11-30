@@ -154,6 +154,13 @@ def _reject_ambiguous_evaluation_model(data: dict[str, Any], version: int) -> No
         )
 
 
+def _require_current_eligibility_generation(version: int) -> None:
+    if version < EXTRACTION_ELIGIBILITY_VERSION:
+        raise StoredConfigurationError(
+            "Saved extraction eligibility requires generation18 preparation"
+        )
+
+
 def _require_canonical_eligibility(data: dict[str, Any], version: int) -> None:
     llm = data.get("llm_config")
     if "skip_should_run_check" in data or (
@@ -375,6 +382,33 @@ def _retain_eligibility_route(
         metadata["legacy_eligibility_model"] = route
 
 
+def _retain_config_original(target: Path, original: bytes, digest: str) -> None:
+    root = target.parent / ".config-migrations"
+    if root.is_symlink():
+        raise StoredConfigurationError(
+            "Configuration backup directory must not be a link"
+        )
+    root.mkdir(mode=0o700, exist_ok=True)
+    _sync_directory(root.parent)
+    directory = root / target.name
+    if directory.is_symlink():
+        raise StoredConfigurationError(
+            "Configuration backup directory must not be a link"
+        )
+    directory.mkdir(mode=0o700, exist_ok=True)
+    _sync_directory(root)
+    backup = directory / f"{digest}.json"
+    if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+        raise StoredConfigurationError("Configuration backup must be a regular file")
+    if (
+        not _publish_bytes(backup, original, create_only=True)
+        and backup.read_bytes() != original
+    ):
+        raise StoredConfigurationError(
+            "Saved configuration original does not match its receipt"
+        )
+
+
 def _admit_storage_transition(
     admit: Callable[[dict[str, Any]], None] | None,
     source: dict[str, Any] | None,
@@ -523,21 +557,13 @@ class LocalConfigFile:
         data, supplied_metadata = _decode(serialized.encode("utf-8"))
         # Unmarked full replacements explicitly select current logical policy.
         # An envelope declaring an old physical generation cannot relabel it.
-        _require_prepared_pending_creation(
-            data, supplied_metadata.get("version", FILE_FORMAT_VERSION)
-        )
-        _require_prepared_extraction_windows(
-            data, supplied_metadata.get("version", FILE_FORMAT_VERSION)
-        )
-        _reject_ambiguous_evaluation_model(
-            data, supplied_metadata.get("version", FILE_FORMAT_VERSION)
-        )
-        _require_prepared_profile_execution(
-            supplied_metadata.get("version", FILE_FORMAT_VERSION)
-        )
-        _require_canonical_eligibility(
-            data, supplied_metadata.get("version", FILE_FORMAT_VERSION)
-        )
+        supplied_version = supplied_metadata.get("version", FILE_FORMAT_VERSION)
+        _require_prepared_pending_creation(data, supplied_version)
+        _require_prepared_extraction_windows(data, supplied_version)
+        _reject_ambiguous_evaluation_model(data, supplied_version)
+        _require_prepared_profile_execution(supplied_version)
+        _require_current_eligibility_generation(supplied_version)
+        _require_canonical_eligibility(data, supplied_version)
         self._validate(data)
         target = self._target()
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -581,6 +607,14 @@ class LocalConfigFile:
                     data,
                     incompatible=source_version < FILE_FORMAT_VERSION,
                 )
+            _retain_eligibility_route(previous, data, metadata)
+            if original is not None and source_version < FILE_FORMAT_VERSION:
+                digest = hashlib.sha256(original).hexdigest()
+                metadata["original_sha256"] = digest
+                encoded = encode_local_config_document(data, metadata)
+                _retain_config_original(target, original, digest)
+            else:
+                encoded = encode_local_config_document(data, metadata)
             if (
                 self._target() != target
                 or (target.read_bytes() if target.exists() else None) != original
@@ -588,8 +622,6 @@ class LocalConfigFile:
                 raise StoredConfigurationError(
                     "Saved configuration changed during publication; retry the write"
                 )
-            _retain_eligibility_route(previous, data, metadata)
-            encoded = encode_local_config_document(data, metadata)
             published = _publish_bytes(
                 target, encoded.encode(), create_only=create_only
             )
@@ -611,11 +643,13 @@ class LocalConfigFile:
         with FileLock(f"{target}.lock", timeout=30, mode=0o600):
             original = target.read_bytes()
             data, metadata = _decode(original)
-            _require_prepared_pending_creation(data, metadata.get("version", 0))
-            _reject_ambiguous_policy(data, metadata.get("version", 0))
-            _require_prepared_extraction_windows(data, metadata.get("version", 0))
-            _require_prepared_profile_execution(metadata.get("version", 0))
-            _require_canonical_eligibility(data, metadata.get("version", 0))
+            version = metadata.get("version", 0)
+            _require_prepared_pending_creation(data, version)
+            _reject_ambiguous_policy(data, version)
+            _require_prepared_extraction_windows(data, version)
+            _require_prepared_profile_execution(version)
+            _require_current_eligibility_generation(version)
+            _require_canonical_eligibility(data, version)
             self._validate(data)
             edit(data)
             self._validate(data)
@@ -716,32 +750,7 @@ class LocalConfigFile:
             encoded = encode_local_config_document(
                 canonical, {**metadata, "original_sha256": digest}
             ).encode()
-            root = target.parent / ".config-migrations"
-            if root.is_symlink():
-                raise StoredConfigurationError(
-                    "Configuration backup directory must not be a link"
-                )
-            root.mkdir(mode=0o700, exist_ok=True)
-            _sync_directory(root.parent)
-            directory = root / target.name
-            if directory.is_symlink():
-                raise StoredConfigurationError(
-                    "Configuration backup directory must not be a link"
-                )
-            directory.mkdir(mode=0o700, exist_ok=True)
-            _sync_directory(root)
-            backup = directory / f"{digest}.json"
-            if backup.is_symlink() or (backup.exists() and not backup.is_file()):
-                raise StoredConfigurationError(
-                    "Configuration backup must be a regular file"
-                )
-            if (
-                not _publish_bytes(backup, original, create_only=True)
-                and backup.read_bytes() != original
-            ):
-                raise StoredConfigurationError(
-                    "Saved configuration original does not match its receipt"
-                )
+            _retain_config_original(target, original, digest)
             if self._target() != target or target.read_bytes() != original:
                 raise StoredConfigurationError(
                     "Saved configuration changed during preparation; retry startup"

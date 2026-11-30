@@ -1763,8 +1763,10 @@ default check.
 Local file generation18 replaces the old `skip_should_run_check` field. Launch
 through normal preparation or use `reflexio config upgrade-file` to convert a
 saved file while keeping the source. Preparation retains a historical custom
-model for older queued work outside the editable settings. Use the preserved
-original file when returning to an earlier SDK.
+model for older queued work outside the editable settings. An explicit full
+replacement of an older file also retains its original bytes. Storage-only
+edits require startup preparation first. Use the preserved original file when
+returning to an earlier SDK.
 
 ### Custom gateway model authority
 
