@@ -200,7 +200,8 @@ class LocalFileConfigStorage(ConfigStorage):
             )
             return OfflineTunerConfig()
         try:
-            return OfflineTunerConfig.model_validate(json.loads(raw))
+            # Strict: only a JSON boolean may enable paid calls, never "true" or 1.
+            return OfflineTunerConfig.model_validate(json.loads(raw), strict=True)
         except (ValueError, ValidationError) as exc:
             logger.warning(
                 "Offline tuner switch at %s is invalid (%s); treating it as off",
@@ -226,6 +227,14 @@ class LocalFileConfigStorage(ConfigStorage):
                 handle.flush()
                 os.fsync(handle.fileno())
             Path(tmp_name).replace(path)
+            # Make the rename itself durable, so a disable survives power loss.
+            # Windows cannot open a directory for fsync; its rename is durable.
+            if os.name != "nt":
+                dir_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
         except BaseException:
             Path(tmp_name).unlink(missing_ok=True)
             raise

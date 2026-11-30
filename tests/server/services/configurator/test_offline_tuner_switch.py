@@ -57,7 +57,14 @@ def test_an_invalid_sidecar_reads_as_off(tmp_path: Path) -> None:
     configurator.set_offline_tuner_config(OfflineTunerConfig(enabled=True))
     sidecar = tmp_path / "configs" / "offline_tuner_switch-org.json"
 
-    for garbage in ("{not json", '{"enabled": "maybe"}', '{"enabled": true, "x": 1}'):
+    for garbage in (
+        "{not json",
+        '{"enabled": "maybe"}',
+        '{"enabled": true, "x": 1}',
+        # Only a JSON boolean may enable paid calls; lax coercions must not.
+        '{"enabled": "true"}',
+        '{"enabled": 1}',
+    ):
         sidecar.write_text(garbage)
         assert configurator.get_offline_tuner_config(read_saved=True).enabled is False
 
