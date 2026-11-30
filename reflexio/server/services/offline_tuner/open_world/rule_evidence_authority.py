@@ -38,6 +38,7 @@ from reflexio.server.services.playbook.rule_evidence.wire import (
 from ..evidence.manifests import canonical_json_bytes
 from ..evidence.open_world_models import (
     PLAYBOOK_REVISION_POLICY_ID,
+    PROCEDURAL_BUNDLE_QUALIFICATION,
     RULE_EVIDENCE_POLICY_ID,
 )
 from .analyst import generation_settings_digest
@@ -368,7 +369,11 @@ def qualify_rule_evidence_method(transport: Any) -> RuleEvidenceMethod:
                         ),
                     }
                 ),
-                qualification_suite_version="native-global-rule-audit-contract-v7",
+                qualification_suite_version=(
+                    PROCEDURAL_BUNDLE_QUALIFICATION
+                    if role == "candidate"
+                    else "native-global-rule-audit-contract-v7"
+                ),
             )
         )
     trigger_components = []

@@ -110,6 +110,7 @@ from .diagnostics import (
     diagnostic_payload,
 )
 from .evidence_documents import RehydratedEvidence
+from .procedural_bundle import ProceduralBundleRevisionError
 from .rule_evidence import (
     EvidenceEditValidation,
     diagnostic_population_digest,
@@ -1103,7 +1104,8 @@ class RuleEvidenceAttemptRunner:
             diagnostic = build_terminal_failure_diagnostic(reason, exc)
             failure_detail = diagnostic_log_fragment(diagnostic)
             output_rejected = reason == "infrastructure_failure" and (
-                rejected_model_output(exc)
+                (isinstance(exc, ProceduralBundleRevisionError) and exc.output_rejected)
+                or rejected_model_output(exc)
             )
             claim = self._terminal_claim()
             if claim is None:

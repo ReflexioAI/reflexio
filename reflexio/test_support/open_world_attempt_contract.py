@@ -508,12 +508,14 @@ def _attempt(
     )
     assert frozen.claim is not None
     transport = transport or GroundedTransport(called_at=now)
-    method = qualify_rule_evidence_method(transport)
-    if not v2:
-        # Keep historical v1 receipts/forgeries as executable compatibility tests.
-        method = type(method)(
-            method.diagnostic, method.proposal, method.qualification_receipt
+    if v2:
+        method = qualify_rule_evidence_method(transport)
+    else:
+        from reflexio.server.services.offline_tuner.open_world.rule_evidence_v1_authority import (
+            qualify_rule_evidence_v1,
         )
+
+        method = qualify_rule_evidence_v1(transport)
     store = store_type(storage, method, transport, lambda: now)
     store.reconcile_authority()
     return Attempt(
