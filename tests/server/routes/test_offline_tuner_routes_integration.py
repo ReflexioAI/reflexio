@@ -274,3 +274,32 @@ def test_the_local_receipt_issuer_stays_with_the_local_app() -> None:
     # A composition that owns exposure through a recorder keeps that path.
     register_service(SEARCH_EXPOSURE_RECORDER, object())
     assert search_exposure_receipt_issuer(local.state) is None
+
+
+def test_an_unreceiptable_local_search_still_answers() -> None:
+    from reflexio.models.api_schema.domain import UserPlaybook
+    from reflexio.server.services.search_exposure import (
+        SearchExposureBatch,
+        search_exposure_batch_admitted,
+    )
+
+    playbook = UserPlaybook(
+        user_playbook_id=7,
+        user_id=" padded ",
+        playbook_name="p",
+        agent_version="v1",
+        request_id="r",
+        content="c",
+    )
+    batch = SearchExposureBatch(
+        org_id="org",
+        request_id=None,
+        session_id="s",
+        interaction_id=None,
+        user_id=" padded ",
+        user_playbooks=(playbook,),
+    )
+
+    assert search_exposure_batch_admitted(batch, "internal") is False
+    with pytest.raises(ValueError, match="owner"):
+        search_exposure_batch_admitted(batch, "production_agent")

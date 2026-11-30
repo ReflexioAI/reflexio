@@ -2499,6 +2499,103 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/offline_tuner/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Offline Tuner
+         * @description Freeze one playbook attempt now and run its model calls in background.
+         *
+         *     Args:
+         *         body (OfflineTunerRunRequest): Which tuner to run.
+         *         response (Response): Downgraded to 200 when the queue is empty.
+         *         background_tasks (BackgroundTasks): Carries the paid half.
+         *         started (float): ``time.monotonic()`` when handling began.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         OfflineTunerRunResponse: 202 ``accepted`` with the playbook and job, or
+         *         200 ``queue_empty`` when every playbook already had its turn today.
+         *
+         *     Raises:
+         *         HTTPException: 409 with ``code`` ``offline_tuner_disabled``,
+         *             ``attempt_already_running``, ``needs_embeddings``,
+         *             ``tuner_not_composed``, ``evidence_not_eligible``,
+         *             ``admission_timed_out`` or ``learning_held``.
+         */
+        post: operations["run_offline_tuner_api_offline_tuner_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Offline Tuner Status
+         * @description Return the switch, any running attempt, today's queue and recent ticks.
+         *
+         *     Args:
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         OfflineTunerStatusResponse: The status read model.
+         */
+        get: operations["get_offline_tuner_status_api_offline_tuner_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Offline Tuner Switch
+         * @description Turn every offline tuner on or off.
+         *
+         *     Turning it off also stops a run already in flight before its next model
+         *     call, because each dispatch re-reads the saved switch.
+         *
+         *     Args:
+         *         body (OfflineTunerConfigRequest): The new switch value.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         OfflineTunerConfigResponse: The switch as saved.
+         *
+         *     Raises:
+         *         HTTPException: 409 ``tuner_not_composed`` when this app's configurator
+         *             has no offline-tuner switch.
+         */
+        put: operations["set_offline_tuner_switch_api_offline_tuner_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -4150,6 +4247,104 @@ export interface components {
             delta: number;
         };
         /**
+         * OfflineTunerConfigRequest
+         * @description The one on/off switch shared by every offline tuner.
+         */
+        OfflineTunerConfigRequest: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /**
+         * OfflineTunerConfigResponse
+         * @description The switch as saved.
+         */
+        OfflineTunerConfigResponse: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /**
+         * OfflineTunerRunRequest
+         * @description Which tuner one run-now request starts.
+         */
+        OfflineTunerRunRequest: {
+            /**
+             * Tuner
+             * @constant
+             */
+            tuner: "playbook";
+        };
+        /**
+         * OfflineTunerRunResponse
+         * @description Answer to ``POST /api/offline_tuner/run``.
+         *
+         *     ``accepted`` (202) means the evidence is frozen and the attempt's model
+         *     calls are running in the background; it does not mean anything was tuned.
+         *     ``queue_empty`` (200) means every eligible playbook already had its turn
+         *     today, so nothing started.
+         */
+        OfflineTunerRunResponse: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "accepted" | "queue_empty";
+            /**
+             * Tuner
+             * @constant
+             */
+            tuner: "playbook";
+            /** User Playbook Id */
+            user_playbook_id?: number | null;
+            /** Job Id */
+            job_id?: number | null;
+        };
+        /**
+         * OfflineTunerRunningAttempt
+         * @description An attempt holding a live lease right now.
+         */
+        OfflineTunerRunningAttempt: {
+            /** Job Id */
+            job_id: number;
+            /** User Playbook Id */
+            user_playbook_id: number;
+            /**
+             * Started At
+             * @description Unix seconds the attempt was frozen.
+             */
+            started_at: number;
+        };
+        /**
+         * OfflineTunerStatusResponse
+         * @description Answer to ``GET /api/offline_tuner/status``.
+         */
+        OfflineTunerStatusResponse: {
+            /** Enabled */
+            enabled: boolean;
+            playbook: components["schemas"]["PlaybookTunerStatus"];
+        };
+        /**
+         * OfflineTunerTick
+         * @description One playbook's most recent turn on one UTC day.
+         */
+        OfflineTunerTick: {
+            /** User Playbook Id */
+            user_playbook_id: number;
+            /**
+             * Progress Day
+             * @description UTC day, YYYY-MM-DD.
+             */
+            progress_day: string;
+            /** Outcome */
+            outcome: string;
+            /** Job Id */
+            job_id?: number | null;
+            /**
+             * Attempted At
+             * @description Unix seconds of the latest record.
+             */
+            attempted_at: number;
+        };
+        /**
          * OperationStatus
          * @enum {string}
          */
@@ -4446,6 +4641,20 @@ export interface components {
          * @enum {string}
          */
         PlaybookStatus: "pending" | "approved" | "rejected";
+        /**
+         * PlaybookTunerStatus
+         * @description The playbook tuner's durable state.
+         */
+        PlaybookTunerStatus: {
+            running?: components["schemas"]["OfflineTunerRunningAttempt"] | null;
+            /**
+             * Remaining Today
+             * @description Playbooks still waiting for today's turn (bounded). Null when the queue could not be read, which is not the same as zero.
+             */
+            remaining_today?: number | null;
+            /** Recent */
+            recent?: components["schemas"]["OfflineTunerTick"][];
+        };
         /**
          * ProfileChangeLogView
          * @description User-facing ProfileChangeLog — uses ProfileView lists.
@@ -9567,6 +9776,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PendingToolCallResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_offline_tuner_api_offline_tuner_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OfflineTunerRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRunResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_offline_tuner_status_api_offline_tuner_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerStatusResponse"];
+                };
+            };
+        };
+    };
+    set_offline_tuner_switch_api_offline_tuner_config_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OfflineTunerConfigRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerConfigResponse"];
                 };
             };
             /** @description Validation Error */

@@ -87,6 +87,37 @@ def search_exposure_caller(
     return getattr(issuer, "issues_for_every_caller", False) is True
 
 
+def search_exposure_batch_admitted(
+    batch: SearchExposureBatch, caller_type: str
+) -> bool:
+    """Validate a served batch before it is recorded or receipted.
+
+    A ``production_agent`` batch that fails validation raises, as before. A
+    caller admitted only because the issuer receipts every caller (a local
+    app) gets no receipt instead: an unreceiptable search must not fail.
+
+    Args:
+        batch (SearchExposureBatch): The served results.
+        caller_type (str): The billing caller classification.
+
+    Returns:
+        bool: Whether the batch may be recorded or receipted.
+    """
+    if caller_type == "production_agent":
+        validate_search_exposure_batch(batch)
+        return True
+    try:
+        validate_search_exposure_batch(batch)
+    except ValueError:
+        logger.warning(
+            "event=search_exposure_receipt_skipped org_id=%s caller_type=%s",
+            batch.org_id,
+            caller_type,
+        )
+        return False
+    return True
+
+
 def issue_search_exposure_receipts(
     batch: SearchExposureBatch,
     issuer: SearchExposureReceiptIssuer | None = None,
@@ -605,6 +636,7 @@ __all__ = [
     "MAX_EXPOSURE_EVENTS_PER_BATCH",
     "SEARCH_EXPOSURE_RECORDER",
     "SEARCH_EXPOSURE_RECEIPT_ISSUER",
+    "search_exposure_batch_admitted",
     "search_exposure_caller",
     "search_exposure_receipt_issuer",
     "SearchExposureReceiptIssuer",

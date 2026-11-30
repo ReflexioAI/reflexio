@@ -59,9 +59,9 @@ from reflexio.server.services.search_exposure import (
     SearchExposureBatch,
     issue_search_exposure_receipts,
     record_search_exposures,
+    search_exposure_batch_admitted,
     search_exposure_caller,
     search_exposure_receipt_issuer,
-    validate_search_exposure_batch,
 )
 from reflexio.server.services.search_metering_worker import enqueue_search_metering
 from reflexio.server.services.search_observer import (
@@ -295,8 +295,9 @@ def search_user_playbooks_endpoint(
                 user_id=payload.user_id,
                 user_playbooks=tuple(response.user_playbooks),
             )
-            validate_search_exposure_batch(batch)
-            if receipt_issuer is None:
+            if not search_exposure_batch_admitted(batch, caller_type):
+                pass
+            elif receipt_issuer is None:
                 # Enterprise retains synchronous recording until it installs
                 # receipt issuance and publication ingestion together.
                 if response.success and response.user_playbooks and storage is not None:
@@ -547,8 +548,9 @@ def unified_search_endpoint(
                 user_id=payload.user_id,
                 user_playbooks=tuple(response.user_playbooks),
             )
-            validate_search_exposure_batch(exposure_batch)
-            if receipt_issuer is None:
+            if not search_exposure_batch_admitted(exposure_batch, caller_type):
+                pass
+            elif receipt_issuer is None:
                 # Served-state writes keep the existing acceptance boundary;
                 # recorder-less OSS remains a supported no-op configuration.
                 if response.success:

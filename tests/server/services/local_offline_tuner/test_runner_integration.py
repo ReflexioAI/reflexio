@@ -406,3 +406,25 @@ def test_a_seal_during_the_embedding_probe_freezes_nothing(
     assert refused.value.code == "learning_held"
     assert _progress(cli_context) == []
     assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
+
+
+def test_a_seal_after_the_freeze_stops_the_next_model_call(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    dispatched = fake_dispatch(
+        monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
+    )
+    attempt = runner.begin_local_playbook_attempt(cli_context).attempt
+    assert attempt is not None
+    authority = cli_context.storage.read_learning_policy_authority()
+    monkeypatch.setattr(
+        cli_context.storage,
+        "read_learning_policy_authority",
+        lambda: SimpleNamespace(phase="sealed", active_policy=authority.active_policy),
+    )
+
+    outcome = runner.finish_local_playbook_attempt(attempt)
+
+    assert dispatched == []
+    assert outcome.startswith("terminal_failure_"), outcome

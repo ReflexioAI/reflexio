@@ -538,11 +538,13 @@ def begin_local_playbook_attempt(
 
 def _dispatch_only_while_enabled(
     configurator: OfflineTunerSwitchConfigurator,
+    storage: Any,
 ) -> Callable[[dict[str, Any], float, Callable[[], Any]], Any]:
-    """A completion hook that re-reads the saved switch before each dispatch.
+    """A completion hook that re-reads the switch and authority per dispatch.
 
     It never alters the request: it either refuses before the provider is
-    reached or calls the unchanged dispatch.
+    reached or calls the unchanged dispatch. Refused when the saved switch is
+    off or the dataset's learning authority stopped admitting learning.
     """
 
     def hook(
@@ -552,6 +554,10 @@ def _dispatch_only_while_enabled(
         if not configurator.get_offline_tuner_config(read_saved=True).enabled:
             raise ProviderRequestGuardError(
                 "offline tuning was switched off; the model call was not made"
+            )
+        if not _learning_open(storage):
+            raise ProviderRequestGuardError(
+                "dataset learning is held; the model call was not made"
             )
         return dispatch()
 
@@ -597,7 +603,9 @@ def finish_local_playbook_attempt(attempt: LocalPlaybookAttempt) -> str:
         str: The outcome label recorded for this attempt.
     """
     try:
-        with completion_io_scope(_dispatch_only_while_enabled(attempt.configurator)):
+        with completion_io_scope(
+            _dispatch_only_while_enabled(attempt.configurator, attempt.storage)
+        ):
             result = driver.complete_open_world_attempt(
                 pipeline=attempt.pipeline,
                 storage=attempt.storage,
