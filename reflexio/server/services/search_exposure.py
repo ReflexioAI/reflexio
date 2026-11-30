@@ -44,28 +44,62 @@ SEARCH_EXPOSURE_RECEIPT_ISSUER = ServiceKey[SearchExposureReceiptIssuer](
 )
 
 
-def search_exposure_caller(caller_type: str) -> bool:
+def search_exposure_receipt_issuer(
+    app_state: object,
+) -> SearchExposureReceiptIssuer | None:
+    """The receipt issuer a search on this app uses, if any.
+
+    A registered issuer wins. A registered exposure recorder keeps the legacy
+    recording path, so the app's own fallback is not used. Otherwise an app may
+    carry a fallback on ``app.state.local_exposure_receipt_issuer`` (the local
+    app does), scoped to that app rather than to the process.
+
+    Args:
+        app_state (object): The FastAPI ``app.state``.
+
+    Returns:
+        SearchExposureReceiptIssuer | None: The issuer, or ``None``.
+    """
+    registered = get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER)
+    if registered is not None:
+        return registered
+    if get_service(SEARCH_EXPOSURE_RECORDER) is not None:
+        return None
+    return getattr(app_state, "local_exposure_receipt_issuer", None)
+
+
+def search_exposure_caller(
+    caller_type: str, issuer: SearchExposureReceiptIssuer | None
+) -> bool:
     """Whether a search by this caller records or receipts what it served.
 
     Args:
         caller_type (str): The billing caller classification.
+        issuer (SearchExposureReceiptIssuer | None): The issuer this search
+            uses.
 
     Returns:
         bool: True for ``production_agent``, and for every caller when the
-        registered receipt issuer says so.
+        issuer says so.
     """
     if caller_type == "production_agent":
         return True
-    issuer = get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER)
     return getattr(issuer, "issues_for_every_caller", False) is True
 
 
-def issue_search_exposure_receipts(batch: SearchExposureBatch) -> dict[int, str]:
-    """Validate returned ownership and ask the optional issuer for receipts."""
+def issue_search_exposure_receipts(
+    batch: SearchExposureBatch,
+    issuer: SearchExposureReceiptIssuer | None = None,
+) -> dict[int, str]:
+    """Validate returned ownership and ask the issuer for receipts.
+
+    ``issuer`` defaults to the registered one.
+    """
     validate_search_exposure_batch(batch)
     if not batch.user_playbooks:
         return {}
-    issuer = get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER)
+    if issuer is None:
+        issuer = get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER)
     if issuer is None:
         return {}
     try:
@@ -572,6 +606,7 @@ __all__ = [
     "SEARCH_EXPOSURE_RECORDER",
     "SEARCH_EXPOSURE_RECEIPT_ISSUER",
     "search_exposure_caller",
+    "search_exposure_receipt_issuer",
     "SearchExposureReceiptIssuer",
     "issue_search_exposure_receipts",
     "ExposureEventWriteResult",

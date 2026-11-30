@@ -50,6 +50,7 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
 from reflexio.models.config_schema import Config
+from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
 from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm.completion_io import completion_io_scope
 from reflexio.server.llm.providers.embedding_service_provider import (
@@ -319,7 +320,8 @@ def _learning_open(storage: Any) -> bool:
     """Whether the dataset's durable learning authority admits learning now.
 
     Tuning publishes learned playbooks, so it is held whenever the dataset's
-    one learning policy authority is absent, unreadable, sealed or armed.
+    one learning policy authority is absent, unreadable, sealed or armed, or
+    holds a policy other than the one this SDK runs.
     """
     reader = getattr(storage, "read_learning_policy_authority", None)
     if not callable(reader):
@@ -332,7 +334,11 @@ def _learning_open(storage: Any) -> bool:
             type(exc).__name__,
         )
         return False
-    return authority is not None and getattr(authority, "phase", None) == "open"
+    return (
+        authority is not None
+        and getattr(authority, "phase", None) == "open"
+        and getattr(authority, "active_policy", None) == PROFILE_AUTHORING_POLICY
+    )
 
 
 def _progress_store(storage: Any) -> Callable[[str], OpenWorldSweepProgressStore]:
@@ -466,6 +472,10 @@ def begin_local_playbook_attempt(
             raise LocalTunerRefusedError("needs_embeddings") from exc
         if admission_deadline is not None and time.monotonic() >= admission_deadline:
             raise LocalTunerRefusedError("admission_timed_out")
+        # Again, right before the durable write: the probe can take a while,
+        # and a seal in that window must not be followed by a new attempt.
+        if not _learning_open(storage):
+            raise LocalTunerRefusedError("learning_held")
         try:
             freeze = driver.freeze_open_world_attempt(
                 org_id=org_id,

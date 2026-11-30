@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 from filelock import FileLock
 
+from reflexio.profile_authoring_protocol import ESTIMATED_LIFETIME_POLICY
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
 )
@@ -350,16 +351,53 @@ def test_every_path_to_one_dataset_shares_one_lock_file(tmp_path: Path) -> None:
     assert runner._dataset_lock_path(SimpleNamespace(db_path=":memory:")) is None  # noqa: SLF001
 
 
-@pytest.mark.parametrize("phase", [None, "sealed", "armed"])
+@pytest.mark.parametrize("phase", [None, "sealed", "armed", "other-policy"])
 def test_a_held_learning_authority_refuses_before_any_write(
     cli_context: Any, monkeypatch: pytest.MonkeyPatch, phase: str | None
 ) -> None:
     seed_served_playbook(cli_context.storage)
     authority = cli_context.storage.read_learning_policy_authority()
     assert authority is not None and authority.phase == "open"
-    held = None if phase is None else SimpleNamespace(phase=phase)
+    held = (
+        None
+        if phase is None
+        else SimpleNamespace(phase="open", active_policy=ESTIMATED_LIFETIME_POLICY)
+        if phase == "other-policy"
+        else SimpleNamespace(phase=phase, active_policy=authority.active_policy)
+    )
     monkeypatch.setattr(
         cli_context.storage, "read_learning_policy_authority", lambda: held
+    )
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(cli_context)
+
+    assert refused.value.code == "learning_held"
+    assert _progress(cli_context) == []
+    assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
+
+
+def test_a_seal_during_the_embedding_probe_freezes_nothing(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    authority = cli_context.storage.read_learning_policy_authority()
+    current = {"authority": authority}
+    monkeypatch.setattr(
+        cli_context.storage,
+        "read_learning_policy_authority",
+        lambda: current["authority"],
+    )
+    real_embedding = cli_context.storage.llm_client.get_embedding
+
+    def probe_then_seal(*args: Any, **kwargs: Any) -> list[float]:
+        current["authority"] = SimpleNamespace(
+            phase="sealed", active_policy=authority.active_policy
+        )
+        return real_embedding(*args, **kwargs)
+
+    monkeypatch.setattr(
+        cli_context.storage.llm_client, "get_embedding", probe_then_seal
     )
 
     with pytest.raises(runner.LocalTunerRefusedError) as refused:

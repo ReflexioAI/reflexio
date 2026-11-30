@@ -151,7 +151,7 @@ turnover bound is not a substitute for proving configuration freshness.
 | `routes/evaluation.py` | Evaluation overview, regenerate jobs, grade-on-demand, shadow comparisons, pending tool calls, and stall-state routes. |
 | `routes/braintrust.py` | Braintrust connection/project/status/sync routes. |
 | `routes/config.py` | Config read/write and account identity routes. |
-| `routes/offline_tuner.py` | Local-only offline tuner switch, run-now and status. Mounted only when `create_app` gets no enterprise capabilities; the same local app also registers a receipt issuer so search responses carry `exposure_receipt` for every caller. |
+| `routes/offline_tuner.py` | Local-only offline tuner switch, run-now and status. Mounted only when `create_app` gets no enterprise capabilities; the same local app carries an app-scoped receipt issuer (`app.state.local_exposure_receipt_issuer`, used only when no issuer or exposure recorder is registered) so search responses carry `exposure_receipt` for every caller. |
 
 | File | Purpose |
 |------|---------|

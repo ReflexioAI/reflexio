@@ -253,3 +253,24 @@ def test_the_config_route_saves_the_shared_switch(
         rejected = client.put("/api/offline_tuner/config", json=body)
         assert rejected.status_code == 422, (body, rejected.text)
     assert context.configurator.get_offline_tuner_config(read_saved=True).enabled
+
+
+def test_the_local_receipt_issuer_stays_with_the_local_app() -> None:
+    from reflexio.server.extensions import register_service
+    from reflexio.server.services.search_exposure import (
+        SEARCH_EXPOSURE_RECORDER,
+        search_exposure_caller,
+        search_exposure_receipt_issuer,
+    )
+
+    local = create_app()
+    shared = create_app(capabilities=CapabilityRegistry(capabilities=[]))
+
+    issuer = search_exposure_receipt_issuer(local.state)
+    assert issuer is not None and search_exposure_caller("internal", issuer)
+    # Building the local app installed nothing process-wide.
+    assert search_exposure_receipt_issuer(shared.state) is None
+    assert not search_exposure_caller("internal", None)
+    # A composition that owns exposure through a recorder keeps that path.
+    register_service(SEARCH_EXPOSURE_RECORDER, object())
+    assert search_exposure_receipt_issuer(local.state) is None

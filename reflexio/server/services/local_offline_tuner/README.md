@@ -10,7 +10,7 @@ Description: Local (single-org, single-project) runner for the offline tuners: t
 
 The routes (`PUT /config`, `POST /run`, `GET /status`) live in
 `server/routes/offline_tuner.py` and are mounted only by an app built without
-enterprise capabilities. That app also registers an `ExposureReceiptIssuer`
+enterprise capabilities. That app also carries an app-scoped `ExposureReceiptIssuer`
 that receipts every caller's search (local callers are all `internal`), bound
 to the single local project, so a publish carrying the receipt records the
 exposure the tuner's queue and evidence read.

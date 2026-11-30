@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, cast
 
 from fastapi import (
     APIRouter,
@@ -218,8 +218,9 @@ def set_offline_tuner_switch(
     if not callable(setter):
         raise _refusal(runner.LocalTunerRefusedError("tuner_not_composed"))
     setter(OfflineTunerConfig(enabled=body.enabled))
+    switch = cast(runner.OfflineTunerSwitchConfigurator, configurator)
     return OfflineTunerConfigResponse(
-        enabled=configurator.get_offline_tuner_config(read_saved=True).enabled
+        enabled=switch.get_offline_tuner_config(read_saved=True).enabled
     )
 
 
