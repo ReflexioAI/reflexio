@@ -98,8 +98,11 @@ def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset, ro
 
 
 @pytest.mark.parametrize("clear_models", [False, True])
+@pytest.mark.parametrize("rollback", [True, False], ids=["rollback", "mixed-versions"])
 @patch("reflexio.client.client.httpx.Client")
-def test_full_save_can_clear_overrides_after_a_rollback(mock_session, clear_models):
+def test_full_save_preserves_eligibility_across_versions(
+    mock_session, clear_models, rollback
+):
     legacy = {
         "storage_config": None,
         "llm_config": {"should_run_model_name": "openai/dormant"},
@@ -108,8 +111,8 @@ def test_full_save_can_clear_overrides_after_a_rollback(mock_session, clear_mode
     current = {"storage_config": None, "llm_config": {"should_run_model_name": False}}
     session = mock_session.return_value
     session.request.side_effect = [
-        _json_response(current),
-        _json_response(legacy),
+        _json_response(current if rollback else legacy),
+        _json_response(legacy if rollback else current),
         _json_response({"success": True}),
     ]
     client = ReflexioClient(api_key="test", url_endpoint="http://localhost")

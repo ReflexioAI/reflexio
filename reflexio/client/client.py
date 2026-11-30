@@ -12,7 +12,7 @@ from urllib.parse import urljoin
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, PrivateAttr, ValidationError
 
 from reflexio.defaults import DEFAULT_AGENT_VERSION
 from reflexio.http_tls import tls_verify_from_env
@@ -172,6 +172,10 @@ class OfflineTunerConfigResponse(BaseModel):
 
 
 class ConfigResponse(Config):
+    _settings_origin: str | None = PrivateAttr(default=None)
+    _legacy_eligibility_snapshot: LegacyEligibilitySnapshot | None = PrivateAttr(
+        default=None
+    )
     offline_tuner_config: OfflineTunerConfigResponse | None = None
     model_config = ConfigDict(extra="allow")
 
@@ -1795,6 +1799,14 @@ class ReflexioClient:
         # Current servers need the selector payload so they retain omitted
         # eligibility and the dormant route under their own write lock.
         snapshot = self._probe_settings_format()
+        if (
+            snapshot is None
+            and isinstance(config, ConfigResponse)
+            and config._settings_origin == self.base_url
+        ):
+            # A legacy read is evidence that the write may still reach that
+            # generation. Its payload carries the policy both versions accept.
+            snapshot = config._legacy_eligibility_snapshot
         return self._write_settings("/api/set_config", payload, snapshot)
 
     def _probe_settings_format(self) -> LegacyEligibilitySnapshot | None:
@@ -1910,8 +1922,11 @@ class ReflexioClient:
             "/api/get_config",
             headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
         )
-        payload, _ = canonical_eligibility_response(response)
-        return ConfigResponse.model_validate(payload)
+        payload, legacy_snapshot = canonical_eligibility_response(response)
+        config = ConfigResponse.model_validate(payload)
+        config._settings_origin = self.base_url
+        config._legacy_eligibility_snapshot = legacy_snapshot
+        return config
 
     def invalidate_cache(self, org_id: str | None = None) -> dict:
         """Explicitly evict the server-side per-org Reflexio cache entry.
