@@ -337,12 +337,29 @@ def test_malformed_json_repairs_complete_batch_and_preserves_bad_delivery() -> N
     ]
 
 
-@pytest.mark.parametrize("finish", ["length", "stop"])
-def test_truncated_or_plain_stop_is_terminal_not_repair(finish: str) -> None:
-    client, native = _client([_response(_finish(), finish=finish)])
+def test_plain_stop_is_terminal_not_repair() -> None:
+    client, native = _client([_response(_finish(), finish="stop")])
     with pytest.raises(ContractError, match="complete terminal"):
         _ask_source(client)
     assert native.generate_chat_response_with_provenance.call_count == 1
+
+
+def test_truncation_is_an_output_cutoff_not_a_method_failure_or_repair() -> None:
+    from reflexio.server.services.playbook.procedural.transport import (
+        ProceduralOutputTruncatedError,
+    )
+
+    client, native = _client(
+        [_response(_finish(), finish="length"), _response(_finish(), finish="length")]
+    )
+    with pytest.raises(ProceduralOutputTruncatedError) as raised:
+        _ask_source(client)
+    assert not isinstance(raised.value, ContractError)
+    # MiniMax-M3: one thinking-off resend of the same messages, no repair turn.
+    first, resend = native.generate_chat_response_with_provenance.call_args_list
+    assert "extra_body" not in first.kwargs
+    assert resend.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert resend.kwargs["messages"] == first.kwargs["messages"]
 
 
 def test_explicit_incomplete_overrides_bad_prior_declaration_without_reroll() -> None:

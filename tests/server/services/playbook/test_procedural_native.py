@@ -471,3 +471,112 @@ def test_unstamped_project_admission_uses_actual_scope_and_preserves_stamped_sco
     run.project_id = "another-stored-project"
     with pytest.raises(ExtractionInputIntegrityError, match="contract changed"):
         native.require_preparation_contract(run, manifest)
+
+
+def _source_options() -> tuple[Any, ...]:
+    return (
+        "source",
+        "reader prompt",
+        {},
+        observation_models(),
+        lambda batch: batch,
+        lambda _value: None,
+    )
+
+
+def test_a_replayed_failure_is_terminal_for_the_window():
+    from reflexio.server.llm._litellm_types import RetainedMethodFailureError
+    from reflexio.server.services.durable_learning.window_disposition import (
+        ParkNow,
+        Retry,
+        classify_window_failure,
+    )
+    from reflexio.server.services.playbook.procedural.models import ContractError
+
+    coordinator, delegate, data, _ = journal_fixture()
+    delegate.ask.side_effect = ContractError("Invalid declaration")
+    journal = native.JournalClient(
+        coordinator, delegate, data, {1: ["Require approval."]}
+    )
+    with pytest.raises(ContractError) as first:
+        journal.ask(*_source_options())
+    # The original failure is the window's own: an ordinary charged retry.
+    assert classify_window_failure(first.value) == Retry()
+    with pytest.raises(ContractError) as replay:
+        journal.ask(*_source_options())
+    assert isinstance(replay.value, RetainedMethodFailureError)
+    assert classify_window_failure(replay.value) == ParkNow()
+    assert delegate.ask.call_count == 1
+
+
+def test_an_output_cutoff_is_not_retained_as_a_method_outcome():
+    from reflexio.server.services.playbook.procedural.transport import (
+        ProceduralOutputTruncatedError,
+    )
+
+    coordinator, delegate, data, _ = journal_fixture()
+    attempts: list[dict[str, Any]] = []
+
+    def cut_off(*_args: Any, **kwargs: Any) -> Any:
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            kwargs["on_reasoning_exhausted"]()
+            raise ProceduralOutputTruncatedError("cut off")
+        return delegate.ask.return_value
+
+    delegate.ask.side_effect = cut_off
+    journal = native.JournalClient(
+        coordinator, delegate, data, {1: ["Require approval."]}
+    )
+    with pytest.raises(ProceduralOutputTruncatedError):
+        journal.ask(*_source_options())
+    state = coordinator.checkpoint[native.KEY]
+    assert state.get("failed_steps", {}) == {}
+    assert len(state["reasoning_exhausted_steps"]) == 1
+    # The next attempt asks the model again, starting from the thinking-off form.
+    journal.ask(*_source_options())
+    assert [a["thinking_disabled"] for a in attempts] == [False, True]
+
+
+def test_a_legacy_unclassified_delivery_failure_is_released_once():
+    from reflexio.server.services.playbook.procedural.models import ContractError
+    from reflexio.server.services.playbook.procedural.transport import (
+        INCOMPLETE_DELIVERY,
+        UNCLASSIFIED_DELIVERY,
+    )
+
+    coordinator, delegate, data, _ = journal_fixture()
+    journal = native.JournalClient(
+        coordinator, delegate, data, {1: ["Require approval."]}
+    )
+    key = coordinator.step_key(
+        "procedural-source",
+        {
+            "version": workflow.VERSION,
+            "prompt": "reader prompt",
+            "body": {},
+            "models": {
+                name: model.model_json_schema()
+                for name, model in observation_models().items()
+            },
+            "evidence_choices": None,
+            "profiles": delegate.profiles,
+            "model_ladders": delegate.model_ladders,
+            "request_contracts": delegate.request_contracts,
+        },
+    )
+    legacy = {"stage": "source", "error_type": "ContractError"}
+    coordinator.checkpoint[native.KEY]["failed_steps"] = {
+        key: {**legacy, "reason": UNCLASSIFIED_DELIVERY}
+    }
+    # Released: the stage is asked again instead of replaying the old record.
+    delegate.ask.side_effect = ContractError(INCOMPLETE_DELIVERY)
+    with pytest.raises(ContractError, match="ended without"):
+        journal.ask(*_source_options())
+    assert delegate.ask.call_count == 1
+    saved = coordinator.checkpoint[native.KEY]["failed_steps"][key]
+    assert saved["reason"] == INCOMPLETE_DELIVERY
+    # The recurrence is kept under the new reason and replays from now on.
+    with pytest.raises(ContractError, match="Retained procedural method failure"):
+        journal.ask(*_source_options())
+    assert delegate.ask.call_count == 1

@@ -24,7 +24,7 @@ from reflexio.server.services.storage.storage_base import AgentRunRecord, BaseSt
 from reflexio.server.services.storage.storage_base._procedural_execution import KEY
 
 from .models import ContractError, Maintenance, Observation, Review
-from .transport import IncompleteBatchError, StageClient
+from .transport import StageClient, retained_failure
 from .workflow import digest
 
 
@@ -134,12 +134,7 @@ class ContinuingClient(StageClient):
         )
         failure = self.checkpoint["failed"].get(key)
         if failure is not None:
-            error = (
-                IncompleteBatchError
-                if failure["kind"] == "IncompleteBatchError"
-                else ContractError
-            )
-            raise error("Retained procedural method failure: " + failure["reason"])
+            raise retained_failure(failure["kind"], failure["reason"])
         saved = self.checkpoint["completed"].get(key)
         if saved is not None:
             value = cast(T, adapter.validate_python(saved["output"]))

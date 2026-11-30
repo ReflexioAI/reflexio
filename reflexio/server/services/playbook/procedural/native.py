@@ -243,6 +243,18 @@ class JournalClient:
         self.request_contracts = deepcopy(delegate.request_contracts)
         self.latest_provenance: ModelProvenance | None = None
 
+    def _record_exhausted(self, key: str) -> None:
+        """Durably mark a step whose thinking-on reply hit its output limit.
+
+        Saved before the thinking-off resend is dispatched, so a turn that
+        ends first resumes with that resend rather than the spent request.
+        """
+        checkpoint = self.coordinator.checkpoint
+        exhausted = checkpoint[KEY].setdefault("reasoning_exhausted_steps", [])
+        if key not in exhausted:
+            exhausted.append(key)
+            self.coordinator.save_checkpoint(checkpoint)
+
     def ask[T](
         self,
         stage: str,
@@ -275,18 +287,29 @@ class JournalClient:
             },
         )
         self.coordinator.validate_current_parent()
-        failed = self.coordinator.checkpoint[KEY].get("failed_steps", {}).get(key)
-        if failed is not None:
-            from .transport import IncompleteBatchError
+        from .transport import UNCLASSIFIED_DELIVERY, retained_failure
 
-            failure = (
-                IncompleteBatchError
-                if failed["error_type"] == "IncompleteBatchError"
-                else ContractError
-            )
-            raise failure("Retained procedural method failure: " + failed["reason"])
+        failed = self.coordinator.checkpoint[KEY].get("failed_steps", {}).get(key)
+        if failed is not None and (
+            failed["error_type"] == "ContractError"
+            and failed["reason"] == UNCLASSIFIED_DELIVERY
+        ):
+            # Saved before an output-limit cut-off was told apart from a
+            # finished reply without a tool call; most were cut-offs, which are
+            # not method outcomes. Release it once: a reply that again ends
+            # without a tool call is saved under INCOMPLETE_DELIVERY, which is
+            # never released.
+            checkpoint = self.coordinator.checkpoint
+            del checkpoint[KEY]["failed_steps"][key]
+            self.coordinator.save_checkpoint(checkpoint)
+            failed = None
+        if failed is not None:
+            raise retained_failure(failed["error_type"], failed["reason"])
         saved = self.coordinator.completed_step(key)
         if saved is None:
+            exhausted = self.coordinator.checkpoint[KEY].get(
+                "reasoning_exhausted_steps", []
+            )
             try:
                 value = self.delegate.ask(
                     stage,
@@ -296,6 +319,8 @@ class JournalClient:
                     assemble,
                     validate,
                     evidence_choices=evidence_choices,
+                    thinking_disabled=key in exhausted,
+                    on_reasoning_exhausted=lambda: self._record_exhausted(key),
                 )
             except (ContractError, ValidationError) as error:
                 # Incomplete/invalid terminal declarations are method outcomes,

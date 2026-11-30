@@ -23,6 +23,7 @@ from typing import Any, cast
 
 import pytest
 
+from reflexio.server.llm._litellm_types import RetainedMethodFailureError
 from reflexio.server.llm._provider_concurrency import ProviderCapSaturatedError
 from reflexio.server.llm.input_budget import (
     ComputationEvidenceChangedError,
@@ -38,6 +39,7 @@ from reflexio.server.services.durable_learning import worker as worker_module
 from reflexio.server.services.durable_learning.window_disposition import (
     DeferSetup,
     HoldInput,
+    ParkNow,
     ProviderWait,
     Recompute,
     Retry,
@@ -142,6 +144,10 @@ class _Storage:
 
     def retry_extraction_effects(self, window: Window) -> None:
         self.calls.append(("retry_extraction_effects",))
+
+
+class _RetainedError(ValueError, RetainedMethodFailureError):
+    """A replayed saved method failure, as the procedural journal raises it."""
 
 
 @dataclass(frozen=True)
@@ -613,6 +619,56 @@ CASES: list[Case] = [
         _WINDOW_RETRY,
         [_failed("ProviderCircuitOpenError")],
     ),
+    # -- a replayed saved method failure: no retry can change it, park now.
+    Case(
+        "replayed-failure-parks-now",
+        lambda: _RetainedError("x"),
+        "parked",
+        [("retry_extraction", "_RetainedError@unknown", {"park": True})],
+        [],
+        [
+            _failed("_RetainedError"),
+            (
+                E,
+                "Extraction window parked on a replayed saved failure "
+                "kind=profile error=_RetainedError cause=_RetainedError at=unknown",
+            ),
+        ],
+        storage={"retry": True},
+    ),
+    Case(
+        "replayed-failure-wrapped-parks-now",
+        lambda: _from(RuntimeError("x"), _RetainedError("x")),
+        "parked",
+        [("retry_extraction", "RuntimeError@unknown", {"park": True})],
+        [],
+        [
+            _failed("RuntimeError"),
+            (
+                E,
+                "Extraction window parked on a replayed saved failure "
+                "kind=profile error=RuntimeError cause=_RetainedError at=unknown",
+            ),
+        ],
+        storage={"retry": True},
+    ),
+    Case(
+        "replayed-failure-beats-outage",
+        lambda: _from(_RetainedError("x"), ProviderCapSaturatedError("x")),
+        "parked",
+        [("retry_extraction", "_RetainedError@unknown", {"park": True})],
+        [],
+        [
+            _failed("_RetainedError"),
+            (
+                E,
+                "Extraction window parked on a replayed saved failure "
+                "kind=profile error=_RetainedError cause=ProviderCapSaturatedError "
+                "at=unknown",
+            ),
+        ],
+        storage={"retry": True},
+    ),
     # -- everything else is the window's own failure: charged retry.
     Case(
         "ordinary",
@@ -741,6 +797,9 @@ DISPOSITIONS: dict[str, WindowDisposition] = {
     "cap-saturated-wrapped-waits": ProviderWait(0.0),
     "provider-wait-lease-lost-retries-effects": ProviderWait(0.0),
     "circuit-refusal-without-route-retries": Retry(),
+    "replayed-failure-parks-now": ParkNow(),
+    "replayed-failure-wrapped-parks-now": ParkNow(),
+    "replayed-failure-beats-outage": ParkNow(),
     "ordinary": Retry(),
     "ordinary-at-attempt-ceiling-parks": Retry(),
     "ordinary-lease-lost-retries-effects": Retry(),
@@ -764,6 +823,7 @@ def test_every_verdict_is_exercised() -> None:
         DeferSetup,
         Suspend,
         Recompute,
+        ParkNow,
         HoldInput,
         ProviderWait,
         Retry,
