@@ -23,6 +23,8 @@ import {
 	WindowingSection,
 } from "./sections";
 
+const CONFIG_FORMAT_HEADERS = { "Reflexio-Config-Format": "eligibility-selector" };
+
 type Status =
 	| { kind: "idle" }
 	| { kind: "loading" }
@@ -52,7 +54,10 @@ export function ConfigEditor() {
 	const fetchConfig = useCallback(
 		async (signal?: AbortSignal): Promise<ReflexioConfig> => {
 			const res = await fetch(`${baseUrl}/api/get_config`, {
-				headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+				headers: {
+					...CONFIG_FORMAT_HEADERS,
+					...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+				},
 				signal,
 			});
 			if (!res.ok) {
@@ -113,6 +118,7 @@ export function ConfigEditor() {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
+					...CONFIG_FORMAT_HEADERS,
 					...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
 				},
 				body: JSON.stringify(payload),

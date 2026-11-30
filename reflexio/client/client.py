@@ -157,6 +157,11 @@ from reflexio.models.api_schema.stall_state_schema import (
     StallStateResponse,
 )
 from reflexio.models.config_schema import Config, LLMConfig
+from reflexio.models.config_wire import (
+    CONFIG_FORMAT_HEADER,
+    ELIGIBILITY_SELECTOR_FORMAT,
+    canonical_eligibility_response,
+)
 
 from .cache import InMemoryCache
 
@@ -1785,7 +1790,12 @@ class ReflexioClient:
             # The schema omits inactive settings in reads and stored documents.
             # This is a write instruction, so preserve the intended reset.
             payload["llm_config"]["evaluation_model_name"] = None
-        return self._make_request("POST", "/api/set_config", json=payload)
+        return self._make_request(
+            "POST",
+            "/api/set_config",
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
+            json=payload,
+        )
 
     def update_config(self, partial: dict) -> dict:
         """Apply a partial (PATCH-style) update to the org config.
@@ -1814,7 +1824,12 @@ class ReflexioClient:
             raise TypeError(
                 f"update_config requires a dict, got {type(partial).__name__}"
             )
-        return self._make_request("POST", "/api/update_config", json=partial)
+        return self._make_request(
+            "POST",
+            "/api/update_config",
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
+            json=partial,
+        )
 
     def list_retrieval_experiments(self) -> RetrievalExperimentListResponse:
         """List the active and historical user-level retrieval experiments."""
@@ -1867,8 +1882,9 @@ class ReflexioClient:
         response = self._make_request(
             "GET",
             "/api/get_config",
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
         )
-        return ConfigResponse(**response)
+        return ConfigResponse.model_validate(canonical_eligibility_response(response))
 
     def invalidate_cache(self, org_id: str | None = None) -> dict:
         """Explicitly evict the server-side per-org Reflexio cache entry.

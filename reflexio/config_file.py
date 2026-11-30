@@ -608,6 +608,16 @@ class LocalConfigFile:
                     incompatible=source_version < FILE_FORMAT_VERSION,
                 )
             _retain_eligibility_route(previous, data, metadata)
+            if (
+                config is not None
+                and config.extraction_eligibility_disabled
+                and config._legacy_eligibility_write is not None
+            ):
+                model = config._legacy_eligibility_write.model
+                if model is None:
+                    metadata.pop("legacy_eligibility_model", None)
+                else:
+                    metadata["legacy_eligibility_model"] = model
             if original is not None and source_version < FILE_FORMAT_VERSION:
                 digest = hashlib.sha256(original).hexdigest()
                 metadata["original_sha256"] = digest
@@ -626,6 +636,7 @@ class LocalConfigFile:
                 target, encoded.encode(), create_only=create_only
             )
             if published and config is not None:
+                config._legacy_eligibility_write = None
                 config._legacy_eligibility_model = metadata.get(
                     "legacy_eligibility_model"
                 )

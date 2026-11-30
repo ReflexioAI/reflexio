@@ -1760,6 +1760,12 @@ Clearing the LLM settings block clears the other model overrides and retains a
 saved bypass. Set the eligibility selector itself to `null` to resume the
 default check.
 
+Use `Reflexio-Config-Format: eligibility-selector` with the settings HTTP
+endpoints for the selector representation. Existing clients continue to read
+and write the legacy switch through the same endpoints. The legacy spelling
+is accepted by the HTTP compatibility path and rejected by the canonical
+policy schema.
+
 Local file generation18 replaces the old `skip_should_run_check` field. Launch
 through normal preparation or use `reflexio config upgrade-file` to convert a
 saved file while keeping the source. Preparation retains a historical custom

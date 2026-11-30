@@ -22,6 +22,7 @@ from reflexio.config_env import (
     StoredConfigurationError,
 )
 from reflexio.housekeeping_policy import strip_legacy_housekeeping_fields
+from reflexio.models.config_wire import LegacyEligibilityWrite
 from reflexio.pending_tool_policy import (
     RETIRED_PENDING_TOOL_TIMING_FIELDS,
     strip_retired_pending_dedup_duration,
@@ -895,6 +896,7 @@ class Config(BaseModel):
     llm_config: LLMConfig | None = None
     # Assigned only by validated storage readers during historical upgrades.
     _legacy_eligibility_model: str | None = PrivateAttr(default=None)
+    _legacy_eligibility_write: LegacyEligibilityWrite | None = PrivateAttr(default=None)
 
     # One active user-randomized retrieval holdout experiment. Lifecycle
     # endpoints own this field and the append-only history below so generic

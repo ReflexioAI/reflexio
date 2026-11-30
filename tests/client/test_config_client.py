@@ -40,6 +40,28 @@ def test_client_get_config_accepts_unknown_overlay(mock_session_class) -> None:
 
 
 @patch("reflexio.client.client.httpx.Client")
+def test_current_sdk_reads_legacy_bypass_without_exposing_the_old_switch(mock_session):
+    session = mock_session.return_value
+    session.request.return_value = _json_response(
+        {
+            "storage_config": None,
+            "llm_config": {"should_run_model_name": "openai/dormant"},
+            "skip_should_run_check": True,
+        }
+    )
+    config = ReflexioClient(
+        api_key="test", url_endpoint="http://localhost"
+    ).get_config()
+
+    assert config.extraction_eligibility_disabled
+    assert "skip_should_run_check" not in config.model_dump()
+    assert (
+        session.request.call_args.kwargs["headers"]["Reflexio-Config-Format"]
+        == "eligibility-selector"
+    )
+
+
+@patch("reflexio.client.client.httpx.Client")
 def test_client_get_config_types_offline_tuner_overlay(mock_session_class) -> None:
     mock_session = MagicMock()
     mock_session_class.return_value = mock_session

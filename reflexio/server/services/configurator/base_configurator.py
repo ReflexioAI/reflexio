@@ -14,6 +14,10 @@ from reflexio.models.config_schema import (
     StorageConfig,
     StorageConfigTest,
 )
+from reflexio.models.config_wire import (
+    decode_legacy_eligibility_write,
+    legacy_eligibility_response,
+)
 from reflexio.server.services.configurator.config_storage import (
     CONFIG_VERSION_PROBE_FAILED,
     ConfigStorage,
@@ -147,18 +151,35 @@ class BaseConfigurator(ABC):
         if self._retention_changed is not None:
             self._retention_changed()
 
-    def get_config_for_response(self) -> dict[str, Any]:
-        """Return config serialized for API responses."""
-        return self.config.model_dump(mode="json")
+    def get_config_for_response(
+        self, *, legacy_eligibility: bool = False
+    ) -> dict[str, Any]:
+        """Return config serialized for the selected wire format."""
+        snapshot = self.get_org_config()
+        payload = snapshot.model_dump(mode="json")
+        if legacy_eligibility:
+            return legacy_eligibility_response(
+                payload, snapshot._legacy_eligibility_model
+            )
+        return payload
 
     def normalize_config_payload(
-        self, config: dict[str, Any]
+        self, config: dict[str, Any], *, legacy_eligibility: bool = False
     ) -> Config | dict[str, Any]:
         """Normalize raw API config payloads before Pydantic validation.
 
         Preserve an omitted evaluator or bypass when older clients write config.
         """
-        return preserve_omitted_model_settings(config, self.get_org_config().llm_config)
+        saved = self.get_org_config()
+        write = None
+        if legacy_eligibility:
+            config, write = decode_legacy_eligibility_write(config)
+        normalized = preserve_omitted_model_settings(config, saved.llm_config)
+        if write is None:
+            return normalized
+        result = Config.model_validate(normalized)
+        result._legacy_eligibility_write = write
+        return result
 
     def normalize_typed_config_payload(self, config: Config) -> Config:
         """Preserve write intent for embedded callers passing a Config instance."""
@@ -175,19 +196,32 @@ class BaseConfigurator(ABC):
             config = config.model_copy(update={"llm_config": preserved})
         return config
 
-    def prepare_config_patch(self, partial: dict[str, Any]) -> Config:
+    def prepare_config_patch(
+        self, partial: dict[str, Any], *, legacy_eligibility: bool = False
+    ) -> Config:
         """Prepare a top-level PATCH payload for persistence.
 
         The shared behavior is intentionally shallow: nested config objects are
         replaced wholesale by the caller's partial.
         """
-        existing = self.get_org_config().model_dump(mode="python")
+        saved = self.get_org_config()
+        existing = saved.model_dump(mode="python")
+        write = None
+        if legacy_eligibility:
+            partial, write = decode_legacy_eligibility_write(
+                partial,
+                saved_models=existing.get("llm_config"),
+                saved_model=saved._legacy_eligibility_model,
+                patch=True,
+            )
         normalized = self.normalize_config_payload({**existing, **partial})
-        return (
+        config = (
             normalized
             if isinstance(normalized, Config)
             else Config.model_validate(normalized)
         )
+        config._legacy_eligibility_write = write
+        return config
 
     def get_prompt_bank_paths(self) -> list[Path]:
         """Return additional prompt banks this configurator contributes."""

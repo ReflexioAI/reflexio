@@ -8,6 +8,7 @@ from fastapi import (
     Depends,
     HTTPException,
     Request,
+    Response,
     status,
 )
 
@@ -19,6 +20,10 @@ from reflexio.models.api_schema.service_schemas import (
 )
 from reflexio.models.config_schema import (
     Config,
+)
+from reflexio.models.config_wire import (
+    CONFIG_FORMAT_HEADER,
+    ELIGIBILITY_SELECTOR_FORMAT,
 )
 from reflexio.server.api_endpoints import (
     account_api,
@@ -38,6 +43,10 @@ router = APIRouter()
 _RETRIEVAL_EXPERIMENT_FIELDS = frozenset(
     {"retrieval_experiment_config", "retrieval_experiment_history"}
 )
+
+
+def _uses_legacy_eligibility(request: Request) -> bool:
+    return request.headers.get(CONFIG_FORMAT_HEADER) != ELIGIBILITY_SELECTOR_FORMAT
 
 
 def _drop_retired_optimizer_block(payload: dict[str, Any]) -> dict[str, Any]:
@@ -119,7 +128,9 @@ def set_config(
         preserve_missing=True,
     )
     try:
-        normalized_config = configurator.normalize_config_payload(config)
+        normalized_config = configurator.normalize_config_payload(
+            config, legacy_eligibility=_uses_legacy_eligibility(request)
+        )
         Config.model_validate(normalized_config)
     except ValidationError as exc:
         raise HTTPException(
@@ -204,7 +215,9 @@ def update_config(
     # {"user_playbook_extractor_config": {"aggregation_config": {...}}})
     # get a clean client-error response instead of a 500.
     try:
-        merged_config = configurator.prepare_config_patch(partial)
+        merged_config = configurator.prepare_config_patch(
+            partial, legacy_eligibility=_uses_legacy_eligibility(request)
+        )
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -225,6 +238,7 @@ def update_config(
     )
     if (
         partial_uses_only_shared_fields
+        and merged_config._legacy_eligibility_write is None
         and merged_config.model_dump(mode="python") == existing
         and getattr(configurator, "requires_durable_config_patch", False) is not True
     ):
@@ -248,6 +262,8 @@ def update_config(
 
 @router.get("/api/get_config")
 def get_config(
+    request: Request,
+    response: Response,
     org_id: str = Depends(default_get_org_id),
 ) -> dict[str, Any]:
     """Get configuration for the organization.
@@ -261,4 +277,7 @@ def get_config(
     # Create Reflexio instance to access the configurator through request_context
     reflexio = reflexio_cache.get_reflexio(org_id=org_id)
 
-    return reflexio.request_context.configurator.get_config_for_response()
+    response.headers["Vary"] = CONFIG_FORMAT_HEADER
+    return reflexio.request_context.configurator.get_config_for_response(
+        legacy_eligibility=_uses_legacy_eligibility(request)
+    )
