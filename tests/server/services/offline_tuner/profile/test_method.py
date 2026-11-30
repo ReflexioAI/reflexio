@@ -107,6 +107,13 @@ def test_request_identity_is_frozen():
         _digest(prepared.request)
         == "72493fb2c5ca29e8e72a84aef4558dca5bff6bb18151d58f1d1c5e9a8f87d310"
     )
+    # Key order is part of what a host sends; the sorted digest above cannot see it.
+    assert (
+        hashlib.sha256(
+            json.dumps(prepared.request, ensure_ascii=False).encode()
+        ).hexdigest()
+        == "84a629537bde4d0cfa0563882a0773226b8c3439fb06b6d877d2cf26e1ac6dc9"
+    )
     assert (
         _digest(prepared.gate)
         == "5e1803582304f605a25ebe6293a4e723187d22d9330e9243b14f9ac9d1a5ac6b"
