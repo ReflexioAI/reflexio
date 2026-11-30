@@ -466,7 +466,17 @@ class OpenWorldCandidateSearchProjector:
                 class, because the caller's question is binary -- can this
                 deployment publish today or not.
         """
-        embedding_model_id = self.embedding_model_resolver()
+        try:
+            # Inside the boundary: a resolver may itself ask a service that is
+            # down, and that outage is the same "cannot publish" answer.
+            embedding_model_id = self.embedding_model_resolver()
+        except EmbeddingUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any fault means "cannot publish"
+            raise EmbeddingUnavailableError(
+                "the embedding model could not be resolved: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
         if not isinstance(embedding_model_id, str) or not embedding_model_id.strip():
             raise EmbeddingUnavailableError(
                 "no embedding model could be resolved for the candidate projection"

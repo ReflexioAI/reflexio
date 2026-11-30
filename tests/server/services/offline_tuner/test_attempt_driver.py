@@ -1145,6 +1145,39 @@ def test_no_preparer_is_built_when_nothing_needs_compaction() -> None:
     )
 
 
+def test_the_shared_preparer_forwards_the_project_provider_uncalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The project is resolved by the preparer, and only if it compresses."""
+    from reflexio.server.services.offline_tuner.evidence.shared_compaction_checkpoint import (
+        PROTOCOL,
+        PROTOCOL_KEY,
+    )
+    from reflexio.server.services.offline_tuner.open_world import (
+        shared_compaction_preparer,
+    )
+
+    seen: list[Any] = []
+
+    def _prepare(**kwargs: Any) -> str:
+        seen.append(kwargs["project_id"])
+        return "prepared"
+
+    monkeypatch.setattr(shared_compaction_preparer, "prepare_shared_evidence", _prepare)
+    freeze = _compaction_freeze((), claim=object())
+    freeze.frozen.job.metadata_json = f'{{"{PROTOCOL_KEY}": "{PROTOCOL}"}}'
+    prepare = driver._compaction_preparer(
+        cast(Any, _compaction_pipeline(_generation())),
+        object(),
+        cast(Any, freeze),
+        project_id=_never_project,
+    )
+
+    assert prepare is not None
+    assert prepare(object(), freeze.frozen, lambda: None) == "prepared"
+    assert seen == [_never_project]
+
+
 @pytest.mark.parametrize(
     ("generation", "message"),
     [
@@ -1335,3 +1368,66 @@ def test_the_compaction_model_reads_no_environment(
         driver.resolve_compaction_model(cast(Any, _compaction_pipeline(_generation())))
         == "openai/gpt-4o-mini"
     )
+
+
+# --------------------------------------------------------------------------
+# Host-owned context capacity
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "host_owned"),
+    [
+        ("local-cli/codex", True),
+        ("local-cli/claude-code", True),
+        ("local-cli/opencode/some-model", True),
+        ("openclaw/agent", True),
+        ("minimax/MiniMax-M3", False),
+        ("gpt-4o-2024-08-06", False),
+        ("anthropic/claude-x", False),
+    ],
+)
+def test_only_host_cli_routes_own_their_context(model: str, host_owned: bool) -> None:
+    from reflexio.server.llm.input_budget import host_owns_context_capacity
+
+    assert host_owns_context_capacity(model) is host_owned
+
+
+def test_the_generation_model_is_the_generation_clients_route() -> None:
+    assert driver.resolve_generation_model(
+        cast(Any, _compaction_pipeline(_generation("local-cli/codex")))
+    ) == ("local-cli/codex")
+    assert driver.resolve_generation_model(cast(Any, _compaction_pipeline())) is None
+
+
+def test_evidence_that_fits_passes_through_without_resolving_a_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The small-input passthrough comes before any project is asked."""
+    from reflexio.server.services.offline_tuner.open_world import (
+        shared_compaction_preparer as preparer,
+    )
+
+    monkeypatch.setattr(preparer, "native_rule_evidence_input", lambda **_: object())
+    monkeypatch.setattr(preparer.ConsumerEnvelope, "measure", lambda _self, _data: 0)
+    evidence = SimpleNamespace(documents_by_session={}, trajectory_json_by_session={})
+    freeze = SimpleNamespace(
+        frozen=SimpleNamespace(claim=object(), bundle=object()), incumbent=object()
+    )
+    pipeline = SimpleNamespace(
+        compaction_generation_client=object(),
+        transport=object.__new__(analyst_module._LiteLLMOpenWorldModelClient),
+    )
+
+    prepared = preparer.prepare_shared_evidence(
+        pipeline=pipeline,
+        storage=object(),
+        freeze=freeze,
+        evidence=cast(Any, evidence),
+        before_call=lambda: None,
+        now=lambda: 0,
+        model="minimax/MiniMax-M2.7",
+        project_id=_never_project,
+    )
+
+    assert prepared is evidence

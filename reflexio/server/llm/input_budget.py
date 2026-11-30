@@ -68,12 +68,21 @@ def model_input_budget() -> Iterator[None]:
         _model_capacity_limits.reset(token)
 
 
+_HOST_CAPACITY_ROUTES = frozenset({"local-cli", "openclaw"})
+
+
+def host_owns_context_capacity(model: str) -> bool:
+    """Whether a route's host, not a catalogue, owns its context window.
+
+    Host CLI transports select their model opaquely and manage their own
+    context, so no native-capacity proof is claimed for them.
+    """
+    return model.partition("/")[0] in _HOST_CAPACITY_ROUTES
+
+
 def _native_capacity_limits(params: Mapping[str, Any]) -> dict[str, int] | None:
     limits = _model_capacity_limits.get()
-    if limits is None or params["model"].partition("/")[0] in {
-        "local-cli",
-        "openclaw",
-    }:
+    if limits is None or host_owns_context_capacity(params["model"]):
         return None
     return limits
 

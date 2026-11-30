@@ -50,6 +50,7 @@ from typing import Any, Protocol, cast
 from reflexio.models.api_schema.domain import UserPlaybook
 from reflexio.models.config_schema import Config
 from reflexio.server.exception_detail import exception_detail
+from reflexio.server.llm.input_budget import host_owns_context_capacity
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 from reflexio.server.llm.model_defaults import ModelRole, resolve_model_name
 from reflexio.server.prompt.prompt_manager import PromptManager
@@ -894,6 +895,7 @@ def freeze_open_world_attempt(
     lease_seconds: int = ADMIN_ATTEMPT_LEASE_SECONDS,
     now: int | None = None,
     compaction_model: str | None = None,
+    generation_model: str | None = None,
 ) -> OpenWorldAttemptFreeze:
     """Select this playbook's evidence and freeze it into a claimed attempt.
 
@@ -917,6 +919,15 @@ def freeze_open_world_attempt(
         owner (str | None): Lease owner. Defaults to a fresh unique owner.
         lease_seconds (int): Lease duration in seconds.
         now (int | None): Unix-seconds clock override.
+        compaction_model (str | None): The compaction route. Oversized
+            sessions are reserved for compaction only when it has a verified
+            context.
+        generation_model (str | None): The analysts' generation route
+            (``resolve_generation_model``). A host-CLI route owns its own
+            context window, so its attempt freezes without the shared
+            compaction protocol, which prices every request against a
+            catalogue context the route does not have. ``None`` keeps the
+            protocol.
 
     Returns:
         OpenWorldAttemptFreeze: The claimed attempt, ready for the slow half.
@@ -1093,6 +1104,8 @@ def freeze_open_world_attempt(
             owner=lease_owner,
             lease_seconds=lease_seconds,
             now=resolved_now,
+            shared_compaction=generation_model is None
+            or not host_owns_context_capacity(generation_model),
         )
     except OpenWorldEvidenceConflictError as exc:
         raise OpenWorldAttemptConflictError(
@@ -1173,6 +1186,12 @@ def resolve_compaction_model(pipeline: OpenWorldPipeline) -> str | None:
     return generation.config.model if generation is not None else None
 
 
+def resolve_generation_model(pipeline: OpenWorldPipeline) -> str | None:
+    """The route the analysts' requests are generated on, without a provider call."""
+    generation = getattr(pipeline, "compaction_generation_client", None)
+    return generation.config.model if generation is not None else None
+
+
 def _compaction_preparer(
     pipeline: OpenWorldPipeline,
     storage: Any,
@@ -1210,7 +1229,8 @@ def _compaction_preparer(
                 before_call=before_call,
                 now=now,
                 model=model,
-                project_id=project_id(),
+                # Asked only once the evidence actually needs compressing.
+                project_id=project_id,
             )
 
         return shared_prepare

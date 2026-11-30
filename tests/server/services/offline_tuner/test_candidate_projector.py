@@ -452,6 +452,29 @@ def test_preflight_raises_when_the_model_cannot_be_resolved() -> None:
     assert client.texts == [], "no embedding may be requested for an unknown model"
 
 
+@pytest.mark.parametrize(
+    "fault", [TimeoutError("resolver timed out"), ConnectionError("refused")]
+)
+def test_preflight_normalises_a_resolver_fault(fault: Exception) -> None:
+    """A resolver that raises is the same outage as one that answers nothing.
+
+    Callers catch only ``EmbeddingUnavailableError``; a resolver's own timeout
+    escaping as itself would bypass that boundary.
+    """
+    client = _StubEmbeddingClient()
+
+    def _raising() -> str:
+        raise fault
+
+    with pytest.raises(
+        EmbeddingUnavailableError, match="could not be resolved"
+    ) as error:
+        _projector(client, _raising).preflight()
+
+    assert error.value.__cause__ is fault
+    assert client.texts == []
+
+
 def test_preflight_does_not_police_the_vector_width() -> None:
     """A deliberate non-coverage, pinned so it is not "tidied" into the probe.
 
