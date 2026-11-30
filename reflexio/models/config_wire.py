@@ -33,7 +33,14 @@ class LegacyEligibilitySnapshot:
     def encode_save(self, payload: dict[str, Any]) -> dict[str, Any]:
         models = payload.get("llm_config")
         if self.disabled and models is None:
-            return {**payload, "skip_should_run_check": True}
+            return {
+                **payload,
+                "skip_should_run_check": True,
+                "llm_config": {
+                    "should_run_model_name": self.model,
+                    "evaluation_model_name": None,
+                },
+            }
         if (
             self.disabled
             and isinstance(models, dict)

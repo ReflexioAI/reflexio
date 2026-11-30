@@ -897,6 +897,7 @@ class Config(BaseModel):
     # Assigned only by validated storage readers during historical upgrades.
     _legacy_eligibility_model: str | None = PrivateAttr(default=None)
     _legacy_eligibility_write: LegacyEligibilityWrite | None = PrivateAttr(default=None)
+    _normalized_full_settings: bool = PrivateAttr(default=False)
 
     # One active user-randomized retrieval holdout experiment. Lifecycle
     # endpoints own this field and the append-only history below so generic

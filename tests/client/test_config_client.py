@@ -62,17 +62,22 @@ def test_current_sdk_reads_legacy_bypass_without_exposing_the_old_switch(mock_se
 
 
 @pytest.mark.parametrize("reset", [False, True])
+@pytest.mark.parametrize("rollback", [False, True], ids=["same-format", "rollback"])
 @patch("reflexio.client.client.httpx.Client")
-def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset):
+def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset, rollback):
     session = mock_session.return_value
+    predecessor = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": "openai/dormant"},
+        "skip_should_run_check": True,
+    }
+    current = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": False},
+    }
     session.request.side_effect = [
-        _json_response(
-            {
-                "storage_config": None,
-                "llm_config": {"should_run_model_name": "openai/dormant"},
-                "skip_should_run_check": True,
-            }
-        ),
+        _json_response(current if rollback else predecessor),
+        _json_response(predecessor),
         _json_response({"success": True}),
     ]
     client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
@@ -90,6 +95,62 @@ def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset):
         None if reset else "openai/dormant"
     )
     assert request["json"]["profile_window_size"] == 25
+
+
+@pytest.mark.parametrize("clear_models", [False, True])
+@pytest.mark.parametrize("rollback", [True, False], ids=["rollback", "mixed-versions"])
+@patch("reflexio.client.client.httpx.Client")
+def test_full_save_preserves_eligibility_across_versions(
+    mock_session, clear_models, rollback
+):
+    legacy = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": "openai/dormant"},
+        "skip_should_run_check": True,
+    }
+    current = {"storage_config": None, "llm_config": {"should_run_model_name": False}}
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response(current if rollback else legacy),
+        _json_response(legacy if rollback else current),
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    config = client.get_config()
+    config.profile_window_size = 25
+    if clear_models:
+        config.llm_config = None
+
+    assert client.set_config(config)["success"]
+    read, probe, write = session.request.call_args_list
+    assert [call.args[0] for call in (read, probe, write)] == ["GET", "GET", "POST"]
+    assert "Reflexio-Config-Format" in read.kwargs["headers"]
+    assert "Reflexio-Config-Format" in probe.kwargs["headers"]
+    assert "Reflexio-Config-Format" not in write.kwargs["headers"]
+    payload = write.kwargs["json"]
+    assert payload["skip_should_run_check"] is True
+    assert payload["profile_window_size"] == 25
+    assert payload["llm_config"]["should_run_model_name"] == "openai/dormant"
+    if clear_models:
+        assert payload["llm_config"] == {
+            "should_run_model_name": "openai/dormant",
+            "evaluation_model_name": None,
+        }
+
+
+@patch("reflexio.client.client.httpx.Client")
+def test_full_save_leaves_omitted_eligibility_to_the_current_server(mock_session):
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response({"storage_config": None, "llm_config": None}),
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    assert client.set_config({"storage_config": None, "llm_config": None})["success"]
+    write = session.request.call_args.kwargs
+    assert write["headers"]["Reflexio-Config-Format"] == "eligibility-selector"
+    assert "skip_should_run_check" not in write["json"]
+    assert write["json"]["llm_config"] is None
 
 
 @pytest.mark.parametrize("kind", ["set_config", "update_config"])
@@ -118,6 +179,7 @@ def test_explicit_eligibility_writes_use_the_pre_upgrade_protocol(
     assert getattr(client, kind)(payload)["success"]
     probe, write = session.request.call_args_list
     assert probe.args[0] == "GET"
+    assert "Reflexio-Config-Format" in probe.kwargs["headers"]
     assert write.args[0] == "POST"
     assert write.args[1].endswith(f"/api/{kind}")
     assert "Reflexio-Config-Format" not in write.kwargs["headers"]
@@ -168,7 +230,10 @@ def test_raw_full_save_keeps_a_pre_upgrade_bypass_when_the_selector_is_omitted(
     ]
     payload = session.request.call_args.kwargs["json"]
     assert payload["skip_should_run_check"] is True
-    assert payload["llm_config"] is None
+    assert payload["llm_config"] == {
+        "should_run_model_name": "openai/dormant",
+        "evaluation_model_name": None,
+    }
     assert payload["profile_window_size"] == 26
 
 
@@ -203,6 +268,7 @@ def test_client_set_config_does_not_send_response_overlay(mock_session_class) ->
     get_payload["offline_tuner_config"] = {"enabled": False}
     mock_session.request.side_effect = [
         _json_response(get_payload),
+        _json_response(get_payload),
         _json_response({"success": True, "msg": "Configuration set successfully"}),
     ]
 
@@ -211,7 +277,7 @@ def test_client_set_config_does_not_send_response_overlay(mock_session_class) ->
     response = client.set_config(config)
 
     assert response == {"success": True, "msg": "Configuration set successfully"}
-    assert mock_session.request.call_count == 2
+    assert mock_session.request.call_count == 3
     args, kwargs = mock_session.request.call_args
     assert args[0] == "POST"
     assert args[1].endswith("/api/set_config")

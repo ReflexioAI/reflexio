@@ -705,6 +705,10 @@ def _wire_real_configurator(
 class TestSetConfigRoute:
     """Tests for POST /api/set_config (full replacement semantics)."""
 
+    @pytest.fixture(autouse=True)
+    def _reset_rate_limit(self) -> None:
+        limiter.reset()
+
     def test_passes_exact_config_returned_by_normalizer(
         self, client, patched_reflexio, mock_reflexio
     ):
@@ -876,6 +880,44 @@ class TestSetConfigRoute:
         assert response.status_code == 200, response.text
         saved = Config.model_validate(mock_reflexio.set_config.call_args.args[0])
         assert saved.llm_config is None
+
+    @pytest.mark.parametrize("model_fields", [{}, {"llm_config": None}])
+    @pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "selector"])
+    def test_full_write_uses_the_defaults_of_its_wire_format(
+        self, client, patched_reflexio, mock_reflexio, tmp_path, model_fields, legacy
+    ):
+        from reflexio.models.config_wire import (
+            CONFIG_FORMAT_HEADER,
+            ELIGIBILITY_SELECTOR_FORMAT,
+        )
+
+        existing = Config(
+            storage_config=StorageConfigSQLite(),
+            llm_config=LLMConfig(should_run_model_name=False),
+        )
+        _wire_real_configurator(mock_reflexio, existing, tmp_path)
+        configurator = mock_reflexio.request_context.configurator
+        response = client.post(
+            "/api/set_config",
+            json={"storage_config": {}, **model_fields},
+            headers={}
+            if legacy
+            else {CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
+        )
+        assert response.status_code == 200, response.text
+        [request] = mock_reflexio.set_config.call_args.args
+        saved = configurator.normalize_typed_config_payload(
+            Config.model_validate(request)
+        )
+        assert saved.extraction_eligibility_disabled is not legacy
+        if legacy:
+            assert saved.llm_config is None
+            revised = saved.model_copy(
+                update={"llm_config": {"generation_model_name": "openai/generator"}}
+            )
+            normalized = configurator.normalize_typed_config_payload(revised)
+            assert normalized.extraction_eligibility_disabled
+            assert normalized.llm_config.generation_model_name == "openai/generator"
 
     def test_legacy_explicit_switch_and_null_model_block_clear_other_roles(
         self, client, patched_reflexio, mock_reflexio, tmp_path
