@@ -43,7 +43,7 @@ def preserve_omitted_model_settings(
     # Older clients could update model settings without writing the separate
     # eligibility switch. Carry bypass through the same writes after consolidation.
     if current.get("should_run_model_name") is False and (
-        isinstance(incoming, dict) or "llm_config" not in request
+        incoming is None or isinstance(incoming, dict)
     ):
         overrides["should_run_model_name"] = False
     if overrides:

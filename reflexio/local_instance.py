@@ -118,9 +118,17 @@ def _verify_bound_config(org_id: str) -> None:
 
 def verify_bound_config_storage(org_id: str, document: dict[str, Any]) -> None:
     """Check a prepared document's SQLite binding before it can be published."""
-    storage = document.get("storage_config")
-    if isinstance(storage, dict) and storage.get("type") == "sqlite":
-        verify_bound_sqlite_storage(org_id, storage.get("db_path"))
+    from reflexio.models.config_schema import (
+        StorageConfigSQLite,
+        validate_storage_config,
+    )
+
+    raw = document.get("storage_config")
+    if raw is None:
+        return
+    storage = validate_storage_config(raw)
+    if isinstance(storage, StorageConfigSQLite):
+        verify_bound_sqlite_storage(org_id, storage.db_path)
 
 
 def verify_bound_sqlite_storage(

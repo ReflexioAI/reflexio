@@ -1756,6 +1756,10 @@ eligibility model, `null` to inherit the default, or JSON `false` to skip the
 check. Manual and forced extraction keep their existing behavior. Windows
 queued before a policy change retain the eligibility decision made at admission.
 
+Clearing the LLM settings block clears the other model overrides and retains a
+saved bypass. Set the eligibility selector itself to `null` to resume the
+default check.
+
 Local file generation18 replaces the old `skip_should_run_check` field. Launch
 through normal preparation or use `reflexio config upgrade-file` to convert a
 saved file while keeping the source. Preparation retains a historical custom

@@ -344,8 +344,9 @@ def test_default_sqlite_path_scan_is_startup_recovery(monkeypatch, tmp_path, cap
 
 @pytest.mark.parametrize("database_present", [True, False])
 @pytest.mark.parametrize("launcher", ["embedded", "cli", "cli-explicit", "module"])
+@pytest.mark.parametrize("tagged", [True, False])
 def test_preparation_preserves_an_existing_sqlite_binding(
-    saved_local_config, monkeypatch, database_present, launcher
+    saved_local_config, monkeypatch, database_present, launcher, tagged
 ):
     from reflexio.local_instance import (
         LocalInstanceError,
@@ -363,6 +364,8 @@ def test_preparation_preserves_an_existing_sqlite_binding(
     original["_reflexio_config_file"]["version"] = PROFILE_EXECUTION_POLICY_VERSION
     original["skip_should_run_check"] = True
     original["llm_config"] = {"should_run_model_name": "openai/retained"}
+    if not tagged:
+        original["storage_config"].pop("type")
     historical = json.dumps(original)
     config_path.write_text(historical)
     inode = db_path.stat().st_ino

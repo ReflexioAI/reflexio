@@ -159,5 +159,9 @@ def test_omitting_the_selector_does_not_resume_eligibility(configurator):
     assert not configurator.prepare_config_patch(
         {"llm_config": {"should_run_model_name": None}}
     ).extraction_eligibility_disabled
+    cleared = configurator.prepare_config_patch({"llm_config": None})
+    assert cleared.extraction_eligibility_disabled
+    assert cleared.llm_config.evaluation_model_name is None
+    assert cleared.llm_config.generation_model_name is None
     full = configurator.normalize_config_payload({"storage_config": None})
     assert full["llm_config"] == {"should_run_model_name": False}
