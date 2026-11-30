@@ -39,6 +39,7 @@ subscription login with no API key.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -235,7 +236,9 @@ def _dataset_lock_path(storage: Any) -> str | None:
         return None
     if db_path.startswith("file:"):
         return None
-    return f"{db_path}.offline_tuner.lock"
+    # Resolved, so every process naming the dataset through any symlink or
+    # relative path shares one lock file.
+    return f"{os.path.realpath(db_path)}.offline_tuner.lock"
 
 
 @dataclass

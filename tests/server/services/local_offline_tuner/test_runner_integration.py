@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -331,3 +332,19 @@ def test_a_failing_lock_file_does_not_strand_the_admission_lock() -> None:
 
     assert thread_lock.acquire(blocking=False), "the in-process lock was released"
     thread_lock.release()
+
+
+def test_every_path_to_one_dataset_shares_one_lock_file(tmp_path: Path) -> None:
+    real = tmp_path / "data" / "reflexio.db"
+    real.parent.mkdir()
+    real.touch()
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(real)
+
+    paths = {
+        runner._dataset_lock_path(SimpleNamespace(db_path=str(path)))  # noqa: SLF001
+        for path in (real, alias, tmp_path / "data" / ".." / "data" / "reflexio.db")
+    }
+
+    assert paths == {f"{real.resolve()}.offline_tuner.lock"}
+    assert runner._dataset_lock_path(SimpleNamespace(db_path=":memory:")) is None  # noqa: SLF001

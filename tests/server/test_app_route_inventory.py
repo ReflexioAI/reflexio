@@ -949,7 +949,7 @@ FULL_ROUTES = [
         202,
         ("offline_tuner",),
         "run_offline_tuner",
-        ("get_local_tuner_context", "default_get_org_id"),
+        ("_request_started", "get_local_tuner_context", "default_get_org_id"),
     ),
     (
         "/api/offline_tuner/status",

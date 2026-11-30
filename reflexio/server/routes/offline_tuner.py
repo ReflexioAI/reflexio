@@ -83,6 +83,15 @@ def _finish_in_background(attempt: runner.LocalPlaybookAttempt) -> None:
         )
 
 
+def _request_started() -> float:
+    """When this request began being handled, for its admission deadline.
+
+    Declared as the run route's first dependency so the deadline also covers
+    resolving the org's context, which can be slow on a cold cache.
+    """
+    return time.monotonic()
+
+
 @router.post(
     "/run",
     status_code=status.HTTP_202_ACCEPTED,
@@ -93,6 +102,7 @@ def run_offline_tuner(
     body: OfflineTunerRunRequest,
     response: Response,
     background_tasks: BackgroundTasks,
+    started: float = Depends(_request_started),  # noqa: B008
     context: RequestContext = Depends(get_local_tuner_context),  # noqa: B008
 ) -> OfflineTunerRunResponse:
     """Freeze one playbook attempt now and run its model calls in background.
@@ -101,6 +111,7 @@ def run_offline_tuner(
         body (OfflineTunerRunRequest): Which tuner to run.
         response (Response): Downgraded to 200 when the queue is empty.
         background_tasks (BackgroundTasks): Carries the paid half.
+        started (float): ``time.monotonic()`` when handling began.
         context (RequestContext): The org's request context.
 
     Returns:
@@ -113,9 +124,7 @@ def run_offline_tuner(
             ``tuner_not_composed``, ``evidence_not_eligible`` or
             ``admission_timed_out``.
     """
-    deadline = time.monotonic() + _ADMISSION_SHARE_OF_BACKSTOP * backstop_for(
-        _RUN_PATH, False
-    )
+    deadline = started + _ADMISSION_SHARE_OF_BACKSTOP * backstop_for(_RUN_PATH, False)
     try:
         start = runner.begin_local_playbook_attempt(
             context, admission_deadline=deadline

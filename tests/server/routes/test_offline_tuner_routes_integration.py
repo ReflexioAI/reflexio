@@ -22,9 +22,11 @@ from reflexio.server.extensions import CapabilityRegistry
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
 )
+from reflexio.server.routes import offline_tuner as offline_tuner_routes
 from reflexio.server.routes.offline_tuner import get_local_tuner_context
 from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
 from tests.server.services.local_offline_tuner.support import (
+    EMBEDDING,
     PROVIDER_KEYS,
     fake_dispatch,
     host_cli,
@@ -156,6 +158,15 @@ def test_run_refusals_answer_409_with_their_own_codes(
     no_embeddings = client.post("/api/offline_tuner/run", json={"tuner": "playbook"})
     assert no_embeddings.status_code == 409, no_embeddings.text
     assert no_embeddings.json()["detail"]["code"] == "needs_embeddings"
+
+    # Admission past its share of the HTTP timeout freezes nothing.
+    monkeypatch.setattr(
+        context.storage.llm_client, "get_embedding", lambda *_a, **_k: list(EMBEDDING)
+    )
+    monkeypatch.setattr(offline_tuner_routes, "_ADMISSION_SHARE_OF_BACKSTOP", 0.0)
+    late = client.post("/api/offline_tuner/run", json={"tuner": "playbook"})
+    assert late.status_code == 409, late.text
+    assert late.json()["detail"]["code"] == "admission_timed_out"
 
     assert dispatched == []
     status = client.get("/api/offline_tuner/status").json()
