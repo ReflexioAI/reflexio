@@ -9,14 +9,15 @@ once today's queue is spent a tick starts nothing until 00:00 UTC.
 
 Each tick, in order:
 
-1. **The switch.** The saved switch is read first; when it is off the tick
-   does nothing else -- no queue read, no retention, no model call.
+1. **The switch.** The saved switch is read first; when it is off, or cannot
+   be read, no tuner step runs -- no queue read, no model call.
 2. **Tuner steps.** ``LOCAL_TUNER_STEPS`` is an ordered list. Each step is
    offered its turn until one starts an attempt, so a tick admits at most one
    model-calling attempt. Steps run through the runner, whose admission lock
    and attempt lease also keep out the run-now route and other processes; the
    scheduler adds no lock of its own and bypasses none.
-3. **History retention.** Terminal open-world job graphs older than
+3. **History retention.** Runs every tick, switch on or off, because it
+   makes no model call. Terminal open-world job graphs older than
    ``LOCAL_TUNER_HISTORY_RETENTION_SECONDS`` are deleted unless something
    still reads them (``SQLiteStorage._retention_gc_retired_optimization_jobs``
    names every hold).
@@ -129,7 +130,7 @@ class LocalSchedulerTick:
     """What one tick did.
 
     Attributes:
-        enabled (bool): The saved switch; False means nothing else ran.
+        enabled (bool): The saved switch; False means no tuner step ran.
         steps (tuple[tuple[str, runner.LocalTunerTickResult], ...]): Each step
             offered a turn, in order, with its result.
         retained (int | None): Rows retention reclaimed; None when it did not
@@ -171,9 +172,11 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
         self._clock = clock
 
     def tick(self) -> LocalSchedulerTick:
-        """Run one tick: switch, at most one attempt, then retention.
+        """Run one tick: the switch-gated attempt unit, then retention.
 
-        Never raises: each unit's failure is reported under its own scope.
+        Retention makes no model call, so it runs whatever the switch says;
+        only the tuner steps wait on the switch. Never raises: each unit's
+        failure is reported under its own scope.
 
         Returns:
             LocalSchedulerTick: What this tick did.
@@ -183,14 +186,12 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
         taken: list[tuple[str, runner.LocalTunerTickResult]] = []
         failed: list[str] = []
         context: Any = None
-        switch_on = False
+        enabled = False
         unit = "switch"
         try:
             context = self._context_provider()
-            if not runner.offline_tuner_enabled(context):
-                return LocalSchedulerTick(enabled=False)
-            switch_on = True
-            for step in self._steps:
+            enabled = runner.offline_tuner_enabled(context)
+            for step in self._steps if enabled else ():
                 unit = step.name
                 result = step.run(context, now, self._stop_event.is_set)
                 taken.append((step.name, result))
@@ -204,15 +205,18 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
                 scope=attempt_scope,
                 step=unit,
             )
-            if not switch_on:
-                # The switch was never read as on, so nothing else may run.
-                return LocalSchedulerTick(enabled=False, failed=("attempt",))
             failed.append("attempt")
+            if context is None:
+                # No context: there is no storage to retain against either.
+                return LocalSchedulerTick(enabled=False, failed=tuple(failed))
         else:
             report_background_success(attempt_scope)
         retained = self._retain(context, now=now, failed=failed)
         return LocalSchedulerTick(
-            enabled=True, steps=tuple(taken), retained=retained, failed=tuple(failed)
+            enabled=enabled,
+            steps=tuple(taken),
+            retained=retained,
+            failed=tuple(failed),
         )
 
     def _retain(self, context: Any, *, now: int, failed: list[str]) -> int | None:

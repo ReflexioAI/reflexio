@@ -111,19 +111,39 @@ def test_the_daily_turn_publishes_on_the_configured_model_then_rests(
     assert len(dispatched) == calls
 
 
-def test_a_switched_off_install_ticks_without_touching_the_dataset(
+def test_a_switched_off_install_reads_no_queue_calls_no_model_but_retains(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any]
 ) -> None:
     context, dispatched = _context(
         tmp_path, monkeypatch, contexts, "local-cli/codex", enabled=False
     )
     seed_served_playbook(context.storage)
+    storage = context.storage
+    queue_reads: list[Any] = []
+    real_queue_read = storage.list_open_world_playbooks_without_progress
+    retention_calls: list[Any] = []
+    real_retention = storage.gc_retired_optimization_jobs
+
+    def queue_read(*args: Any, **kwargs: Any) -> Any:
+        queue_reads.append(kwargs)
+        return real_queue_read(*args, **kwargs)
+
+    def retention(**kwargs: Any) -> Any:
+        retention_calls.append(kwargs)
+        return real_retention(**kwargs)
+
+    monkeypatch.setattr(
+        storage, "list_open_world_playbooks_without_progress", queue_read
+    )
+    monkeypatch.setattr(storage, "gc_retired_optimization_jobs", retention)
 
     tick = _scheduler(context).tick()
 
-    assert tick == scheduler.LocalSchedulerTick(enabled=False)
+    assert tick == scheduler.LocalSchedulerTick(enabled=False, retained=0)
+    assert queue_reads == [], "the queue was read with the switch off"
     assert dispatched == []
-    assert context.storage.list_open_world_sweep_progress(limit=10) == ()
+    assert storage.list_open_world_sweep_progress(limit=10) == ()
+    assert len(retention_calls) == 1, "retention did not run with the switch off"
 
     # Switched on elsewhere: the next tick picks it up without a restart.
     context.configurator.set_offline_tuner_config(OfflineTunerConfig(enabled=True))

@@ -98,7 +98,7 @@ def _scheduler(context: Any, *steps: _Step) -> scheduler.LocalOfflineTunerSchedu
     )
 
 
-def test_a_switched_off_tick_does_nothing_else(
+def test_a_switched_off_tick_runs_no_step_but_still_retains(
     reports: dict[str, list[Any]],
 ) -> None:
     context = _context(enabled=False)
@@ -106,11 +106,15 @@ def test_a_switched_off_tick_does_nothing_else(
 
     tick = _scheduler(context, first, second).tick()
 
-    assert tick == scheduler.LocalSchedulerTick(enabled=False)
+    assert tick == scheduler.LocalSchedulerTick(enabled=False, retained=2)
     assert context.configurator.reads == 1
     assert first.calls == [] and second.calls == []
-    assert context.storage.calls == [], "retention ran with the switch off"
-    assert reports == {"failure": [], "success": []}
+    # Retention makes no model call, so the switch does not gate it.
+    assert len(context.storage.calls) == 1
+    assert reports == {
+        "failure": [],
+        "success": ["local-tuner-attempt:local", "local-tuner-retention:local"],
+    }
 
 
 def test_a_tick_admits_at_most_one_attempt(reports: dict[str, list[Any]]) -> None:
@@ -186,9 +190,8 @@ def test_a_failing_retention_is_reported_on_its_own_scope(
     assert reports["success"] == ["local-tuner-attempt:local"]
 
 
-@pytest.mark.parametrize("broken", ["context", "switch"])
-def test_an_unreadable_switch_runs_nothing(
-    reports: dict[str, list[Any]], broken: str
+def test_an_unreadable_switch_runs_no_step_but_still_retains(
+    reports: dict[str, list[Any]],
 ) -> None:
     context = _context()
     step = _Step("playbook", FROZEN)
@@ -196,20 +199,30 @@ def test_an_unreadable_switch_runs_nothing(
     def unreadable(**_kwargs: Any) -> Any:
         raise OSError("sidecar unreadable")
 
-    if broken == "switch":
-        context.configurator.get_offline_tuner_config = unreadable
+    context.configurator.get_offline_tuner_config = unreadable
+
+    tick = _scheduler(context, step).tick()
+
+    assert tick == scheduler.LocalSchedulerTick(
+        enabled=False, retained=2, failed=("attempt",)
+    )
+    assert step.calls == []
+    assert [kwargs["step"] for _, _, kwargs in reports["failure"]] == ["switch"]
+    assert reports["success"] == ["local-tuner-retention:local"]
+
+
+def test_an_unavailable_context_runs_nothing(reports: dict[str, list[Any]]) -> None:
+    step = _Step("playbook", FROZEN)
 
     def provider() -> Any:
-        if broken == "context":
-            raise OSError("config store unavailable")
-        return context
+        raise OSError("config store unavailable")
 
     tick = scheduler.LocalOfflineTunerScheduler(
         org_id="local", context_provider=provider, steps=[step.step()]
     ).tick()
 
     assert tick == scheduler.LocalSchedulerTick(enabled=False, failed=("attempt",))
-    assert step.calls == [] and context.storage.calls == []
+    assert step.calls == []
     assert [kwargs["step"] for _, _, kwargs in reports["failure"]] == ["switch"]
     assert reports["success"] == []
 

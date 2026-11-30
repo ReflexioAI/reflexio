@@ -151,7 +151,7 @@ turnover bound is not a substitute for proving configuration freshness.
 | `routes/evaluation.py` | Evaluation overview, regenerate jobs, grade-on-demand, shadow comparisons, pending tool calls, and stall-state routes. |
 | `routes/braintrust.py` | Braintrust connection/project/status/sync routes. |
 | `routes/config.py` | Config read/write and account identity routes. |
-| `routes/offline_tuner.py` | Local-only offline tuner switch, run-now and status. Mounted only when `create_app` gets no enterprise capabilities; the same local app carries an app-scoped receipt issuer (`app.state.local_exposure_receipt_issuer`, used only when no issuer or exposure recorder is registered) so search responses carry `exposure_receipt` for every caller, and its lifespan starts the local tuner scheduler (`services/local_offline_tuner/scheduler.py`): one tick every 15 minutes that reads the switch, takes at most one attempt from today's per-UTC-day queue and then applies open-world history retention, stopped on shutdown. |
+| `routes/offline_tuner.py` | Local-only offline tuner switch, run-now and status. Mounted only when `create_app` gets no enterprise capabilities; the same local app carries an app-scoped receipt issuer (`app.state.local_exposure_receipt_issuer`, used only when no issuer or exposure recorder is registered) so search responses carry `exposure_receipt` for every caller, and its lifespan starts the local tuner scheduler (`services/local_offline_tuner/scheduler.py`): one tick every 15 minutes that, while the switch is on, takes at most one attempt from today's per-UTC-day queue, and on every tick applies open-world history retention (no model call), stopped on shutdown. |
 
 | File | Purpose |
 |------|---------|

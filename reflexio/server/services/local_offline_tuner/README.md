@@ -30,7 +30,7 @@ exposure the tuner's queue and evidence read.
 
 ```
                           LocalOfflineTunerScheduler.tick (every 15 min)
-                            saved switch off -> stop
+                            saved switch off -> skip the steps
                             LOCAL_TUNER_STEPS, in order, until one starts
                             an attempt; then retain_local_tuner_history
                                             |
@@ -55,6 +55,6 @@ finish_local_playbook_attempt  <------------+
 - **No text-only fallback** - publication embeds the successor, so a run without a working embedding provider is refused (`needs_embeddings`), never degraded.
 - **Daily means the queue, not a timer** - the scheduler ticks every `LOCAL_TUNER_TICK_SECONDS` (900, a constant; no environment variable). The per-UTC-day queue gives each playbook one turn a day, plus the rate-limit and evidence re-attempts capped by `MAX_SAME_DAY_SWEEP_ATTEMPTS`; once it is spent a tick freezes nothing. The first tick waits one interval after startup, so starting the server never pays for a model call.
 - **One attempt per tick, through the runner** - `LOCAL_TUNER_STEPS` is an ordered list (the profile tuner joins it); a tick offers each step its turn until one starts an attempt. Steps admit through the runner's admission lock and lease, never around them, so the scheduler, run-now and another process on the same dataset cannot overlap.
-- **The switch gates the whole tick** - read before anything else; off, or unreadable, means no queue read, no retention and no model call. Turning it on takes effect at the next tick, without a restart.
+- **The switch gates the tuner steps** - read before any step; off, or unreadable, means no queue read and no model call. Retention makes no model call, so it runs every tick either way. Turning the switch on takes effect at the next tick, without a restart.
 - **Failures are reported, not swallowed** - the attempt unit and the retention unit each report through `report_background_failure` on their own scope (`local-tuner-attempt:<org>`, `local-tuner-retention:<org>`) and end the streak with `report_background_success`; a failing attempt does not skip retention, and nothing escapes to kill the thread.
 - **Retention keeps what is still read** - `SQLiteStorage._retention_gc_retired_optimization_jobs` (reached through `run_optimization_retention_sweep`, at most 1000 job graphs per tick) deletes terminal open-world jobs last updated more than `LOCAL_TUNER_HISTORY_RETENTION_SECONDS` (30 days) ago, with every row keyed to them, and sweep records of earlier UTC days. It keeps a job that is unfinished, leased or publishing; holds an unconsumed publication claim; has a lifecycle published inside the evidence policy's historical window (the INV-2 attribution bound); or published a successor that is still a non-tombstone playbook (its provenance). Other optimizers' jobs are left to the capacity pass.
