@@ -229,9 +229,7 @@ class ProfilePackageWindowExecutor(WindowExecutor):
                 if tools_active
                 else None
             )
-            gate_enabled = not (
-                window.force or window.policy.get("skip_should_run_check", False)
-            )
+            gate_enabled = not (window.force or service._skip_eligibility_check())
             gate_model = service._resolve_should_run_model() if gate_enabled else None
             # Resolve the same native dedup model as the ordinary service.
             from reflexio.server.services.profile.components.consolidator import (

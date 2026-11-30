@@ -187,6 +187,38 @@ def test_actual_package_parent_publishes_once(
         assert effects[0][1]["billing"]["input_tokens"] == 0
 
 
+@pytest.mark.parametrize("admitted_skip", [False, True])
+def test_profile_package_preserves_admitted_eligibility_after_config_changes(
+    pipeline, monkeypatch, admitted_skip
+):
+    engine, _, _ = pipeline
+    configurator = engine.request_context.configurator
+    configurator.set_config(
+        configurator.get_config().model_copy(
+            update={"skip_should_run_check": admitted_skip}
+        )
+    )
+    _, storage, window, token, client, calls = setup(pipeline, monkeypatch)
+    assert not window.force
+    assert window.policy["skip_should_run_check"] is admitted_skip
+
+    configurator.set_config(
+        configurator.get_config().model_copy(
+            update={"skip_should_run_check": not admitted_skip}
+        )
+    )
+    executor = ProfilePackageWindowExecutor(engine.request_context, client)
+    executor.execute(window, token)
+
+    parent = storage.get_agent_run(f"window:{window.window_id}")
+    consumer = parent.generation_request_snapshot["profile_package_preparation"][
+        "consumer"
+    ]
+    assert bool(consumer["ladders"]["gate"]) is not admitted_skip
+    assert len(calls) == (2 if admitted_skip else 3)
+    assert storage.extraction_status("u", "package-parent")["status"] == "done"
+
+
 def test_forced_package_skips_gate_model_resolution_even_on_retry(
     pipeline, monkeypatch
 ):
