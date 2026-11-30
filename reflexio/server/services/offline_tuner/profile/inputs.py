@@ -77,7 +77,8 @@ def build_profile_tuning_input(
         now: Observation cutoff in whole epoch seconds.
 
     Returns:
-        None unless every anchor survives and a fresh user message exists.
+        None unless the profile has anchors, every anchor survives, and a fresh
+        user message exists.
 
     Raises:
         ValueError: If a row does not have exactly the hashed row keys.
@@ -85,7 +86,8 @@ def build_profile_tuning_input(
     if any(set(row) != EVIDENCE_ROW_KEYS for row in evidence_rows):
         raise ValueError("Profile tuning evidence rows must have the hashed row keys")
     evidence_rows = [row for row in evidence_rows if row["content"].strip()]
-    if not evidence_rows:
+    # A correction must be judged against the profile's original evidence.
+    if not anchors or not evidence_rows:
         return None
     root = next(
         (
@@ -140,7 +142,7 @@ def build_profile_tuning_input(
                 "source_session_id": row["session_id"],
             }
         )
-    stored = {**native, "source": native["source"] or ""}
+    stored = {**native, "source": native.get("source") or ""}
     packet = ProfileTuningPacket.model_validate(
         {
             "packet_id": identity,

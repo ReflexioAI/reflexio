@@ -104,3 +104,15 @@ def test_requests_without_a_session_open_separate_windows() -> None:
         "window-1",
         "window-2",
     ]
+
+
+def test_profile_without_anchors_yields_no_input() -> None:
+    assert _build(anchors=set(), evidence_rows=ROWS[2:]) is None
+
+
+def test_omitted_source_matches_empty_source() -> None:
+    native = {key: value for key, value in NATIVE.items() if key != "source"}
+    selected, baseline = _build(native=native), _build()
+
+    assert selected is not None and baseline is not None
+    assert selected.packet == baseline.packet
