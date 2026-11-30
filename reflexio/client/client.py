@@ -1855,6 +1855,8 @@ class ReflexioClient:
             raise TypeError(
                 f"update_config requires a dict, got {type(partial).__name__}"
             )
+        if "skip_should_run_check" in partial:
+            return self._make_request("POST", "/api/update_config", json=partial)
         models = partial.get("llm_config")
         snapshot = (
             self._probe_settings_format()

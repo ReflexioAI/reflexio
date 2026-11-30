@@ -128,6 +128,25 @@ def test_explicit_eligibility_writes_use_the_pre_upgrade_protocol(
 
 
 @patch("reflexio.client.client.httpx.Client")
+def test_explicit_legacy_update_transmits_both_values_without_a_probe(mock_session):
+    session = mock_session.return_value
+    session.request.return_value = _json_response({"success": True})
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    payload = {
+        "skip_should_run_check": True,
+        "llm_config": {"should_run_model_name": "openai/dormant"},
+    }
+
+    assert client.update_config(payload)["success"]
+
+    session.request.assert_called_once()
+    request = session.request.call_args
+    assert request.args == ("POST", "http://localhost/api/update_config")
+    assert request.kwargs["json"] == payload
+    assert "Reflexio-Config-Format" not in request.kwargs["headers"]
+
+
+@patch("reflexio.client.client.httpx.Client")
 def test_raw_full_save_keeps_a_pre_upgrade_bypass_when_the_selector_is_omitted(
     mock_session,
 ):
