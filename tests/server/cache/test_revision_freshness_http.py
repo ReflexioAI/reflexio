@@ -124,5 +124,13 @@ def test_legacy_http_settings_roundtrip_keeps_and_can_restore_a_dormant_model(
                 "/api/update_config", json={"skip_should_run_check": True}, headers=v2
             )
             assert rejected.status_code == 422
+
+            path = Path(storage.config_file)
+            before = path.stat().st_mtime_ns, path.read_bytes()
+            noop = client.post(
+                "/api/update_config", json={"skip_should_run_check": False}
+            )
+            assert noop.json() == {"success": True, "msg": "Configuration unchanged"}
+            assert (path.stat().st_mtime_ns, path.read_bytes()) == before
     finally:
         cache.clear_reflexio_cache()

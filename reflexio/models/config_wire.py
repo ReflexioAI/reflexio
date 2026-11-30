@@ -100,6 +100,10 @@ def decode_legacy_eligibility_write(
         if has_switch
         else patch and saved_selector is False
     )
+    result = dict(payload)
+    result.pop("skip_should_run_check", None)
+    if patch and not has_models and skip == (saved_selector is False):
+        return result, None
     if patch and not has_models:
         models = (
             {**saved_models, "should_run_model_name": saved_model}
@@ -115,8 +119,6 @@ def decode_legacy_eligibility_write(
         models = {"evaluation_model_name": None}
 
     model = _LEGACY_MODEL.validate_python(models.get("should_run_model_name"))
-    result = dict(payload)
-    result.pop("skip_should_run_check", None)
     if skip:
         result["llm_config"] = {**models, "should_run_model_name": False}
         return result, LegacyEligibilityWrite(model or None)

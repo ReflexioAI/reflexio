@@ -1111,6 +1111,22 @@ class TestUpdateConfigRoute:
         mock_reflexio.set_config.assert_not_called()
         mock_invalidate.assert_not_called()
 
+    def test_legacy_default_patch_preserves_an_absent_model_block(
+        self, client, patched_reflexio, mock_reflexio, tmp_path
+    ):
+        existing = self._existing_config()
+        assert existing.llm_config is None
+        _wire_real_configurator(mock_reflexio, existing, tmp_path)
+        configurator = mock_reflexio.request_context.configurator
+
+        response = client.post(
+            "/api/update_config", json={"skip_should_run_check": False}
+        )
+
+        assert response.json() == {"success": True, "msg": "Configuration unchanged"}
+        assert configurator.get_org_config().llm_config is None
+        mock_reflexio.set_config.assert_not_called()
+
     def test_managed_patch_matching_cache_is_persisted(
         self, client, patched_reflexio, mock_reflexio
     ):

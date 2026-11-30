@@ -210,13 +210,14 @@ def update_config(
         preserve_missing=False,
     )
     existing = existing_config.model_dump(mode="python")
+    legacy_eligibility = _uses_legacy_eligibility(request)
     # Convert ValidationError into 422 so callers passing a partial that
     # would replace a nested extractor object with an incomplete dict (e.g.
     # {"user_playbook_extractor_config": {"aggregation_config": {...}}})
     # get a clean client-error response instead of a 500.
     try:
         merged_config = configurator.prepare_config_patch(
-            partial, legacy_eligibility=_uses_legacy_eligibility(request)
+            partial, legacy_eligibility=legacy_eligibility
         )
     except ValidationError as exc:
         raise HTTPException(
@@ -233,9 +234,10 @@ def update_config(
                 "validation_errors": safe_validation_errors(exc.errors()),
             },
         ) from exc
-    partial_uses_only_shared_fields = (
-        partial.keys() <= type(existing_config).model_fields.keys()
-    )
+    shared_fields = set(type(existing_config).model_fields)
+    if legacy_eligibility:
+        shared_fields.add("skip_should_run_check")
+    partial_uses_only_shared_fields = partial.keys() <= shared_fields
     if (
         partial_uses_only_shared_fields
         and merged_config._legacy_eligibility_write is None

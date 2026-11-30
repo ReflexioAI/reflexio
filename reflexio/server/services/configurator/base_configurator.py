@@ -50,6 +50,9 @@ def preserve_omitted_model_settings(
         incoming is None or isinstance(incoming, dict)
     ):
         overrides["should_run_model_name"] = False
+        if incoming is None:
+            # A later normalization must still see the whole-block clear.
+            overrides["evaluation_model_name"] = None
     if overrides:
         return {**request, "llm_config": {**overrides, **(incoming or {})}}
     return dict(request)

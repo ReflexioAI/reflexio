@@ -164,4 +164,8 @@ def test_omitting_the_selector_does_not_resume_eligibility(configurator):
     assert cleared.llm_config.evaluation_model_name is None
     assert cleared.llm_config.generation_model_name is None
     full = configurator.normalize_config_payload({"storage_config": None})
-    assert full["llm_config"] == {"should_run_model_name": False}
+    assert full["llm_config"] == {
+        "should_run_model_name": False,
+        "evaluation_model_name": None,
+    }
+    assert configurator.normalize_config_payload(full) == full
