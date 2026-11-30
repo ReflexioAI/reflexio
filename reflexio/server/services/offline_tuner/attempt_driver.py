@@ -12,8 +12,9 @@ fixtures, and transport composition only reads and hashes the LiteLLM client's
 configuration.
 
 ``freeze_open_world_attempt`` is the FAST half of one attempt: one evidence
-snapshot read, pure selection, one freeze transaction under a lease. No model
-call happens there, so it is safe to run inside a request.
+snapshot read, pure selection, one freeze transaction under a lease. Given the
+pipeline, it first activates the qualified authority. No model call happens
+there, so it is safe to run inside a request.
 
 ``complete_open_world_attempt`` is the SLOW half: the qualified analyst calls
 against the frozen evidence, then publication of what they accept.
@@ -120,6 +121,10 @@ logger = logging.getLogger(__name__)
 
 class OpenWorldStorageSurfaceError(TypeError):
     """The storage cannot serve the open-world attempt and publication reads."""
+
+
+class OpenWorldAuthorityActivationError(RuntimeError):
+    """An eligible attempt could not activate its qualified tuner authority."""
 
 
 class OpenWorldCompositionUnauthorizedError(RuntimeError):
@@ -896,6 +901,7 @@ def freeze_open_world_attempt(
     now: int | None = None,
     compaction_model: str | None = None,
     generation_model: str | None,
+    pipeline: OpenWorldPipeline | None = None,
 ) -> OpenWorldAttemptFreeze:
     """Select this playbook's evidence and freeze it into a claimed attempt.
 
@@ -930,11 +936,15 @@ def freeze_open_world_attempt(
             protocol, which prices every request against a catalogue context
             the route does not have. ``None`` (no generation client) keeps the
             protocol.
+        pipeline (OpenWorldPipeline | None): Qualified method to activate before
+            claiming the selected evidence.
 
     Returns:
         OpenWorldAttemptFreeze: The claimed attempt, ready for the slow half.
 
     Raises:
+        OpenWorldAuthorityActivationError: ``pipeline`` was given and its
+            authority could not be activated; nothing was frozen.
         OpenWorldAttemptNotEligibleError: Selection abstained; nothing written.
         OpenWorldAttemptConflictError: Another attempt holds the lease.
         OpenWorldMethodNotReadyError: The rule-evidence method is not ready.
@@ -1099,6 +1109,18 @@ def freeze_open_world_attempt(
             unregistered_subjects=unregistered,
             coverage=_failing_coverage(selection.bundle),
         )
+
+    # The first eligible attempt can itself be an expired pre-cutover draft.
+    # Activate before the freeze so storage can recognize and retire that draft.
+    if pipeline is not None:
+        try:
+            replace(
+                pipeline.analysis_store, clock=lambda: resolved_now
+            ).reconcile_authority()
+        except Exception as exc:  # noqa: BLE001 - bounded by the activation call
+            raise OpenWorldAuthorityActivationError(
+                "Could not activate offline tuner publication authority"
+            ) from exc
 
     try:
         frozen = OpenWorldEvidenceBundleStore(open_world_storage).freeze(
