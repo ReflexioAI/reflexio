@@ -189,6 +189,28 @@ def test_a_passed_admission_deadline_freezes_nothing(cli_context: Any) -> None:
     assert start.attempt is not None, "the refusal released the admission lock"
 
 
+def test_an_authority_that_cannot_activate_freezes_nothing(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_served_playbook(cli_context.storage)
+
+    def _refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("authority store unavailable")
+
+    monkeypatch.setattr(
+        cli_context.storage, "reconcile_rule_evidence_authority", _refuse
+    )
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(cli_context)
+
+    assert refused.value.code == "tuner_not_composed"
+    assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
+    monkeypatch.undo()
+    start = runner.begin_local_playbook_attempt(cli_context)
+    assert start.attempt is not None, "the refusal released the admission lock"
+
+
 def test_one_tick_freezes_runs_and_publishes_through_a_host_cli(
     cli_context: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

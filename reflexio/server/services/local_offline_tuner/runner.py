@@ -484,7 +484,11 @@ def begin_local_playbook_attempt(
                 now=now,
                 compaction_model=driver.resolve_compaction_model(pipeline),
                 generation_model=driver.resolve_generation_model(pipeline),
+                pipeline=pipeline,
             )
+        except driver.OpenWorldAuthorityActivationError as exc:
+            # Nothing was frozen; the qualified method could not take authority.
+            raise LocalTunerRefusedError("tuner_not_composed") from exc
         except driver.OpenWorldAttemptNotEligibleError as exc:
             coverage = exc.coverage
             _record(
