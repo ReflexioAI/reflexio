@@ -8,7 +8,12 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
-from reflexio.models.config_schema import Config, StorageConfig, StorageConfigTest
+from reflexio.models.config_schema import (
+    Config,
+    LLMConfig,
+    StorageConfig,
+    StorageConfigTest,
+)
 from reflexio.server.services.configurator.config_storage import (
     CONFIG_VERSION_PROBE_FAILED,
     ConfigStorage,
@@ -19,31 +24,31 @@ from reflexio.server.services.storage.storage_base import BaseStorage
 
 logger = logging.getLogger(__name__)
 
-# Nested settings that SDKs released before them cannot express. Such a client
-# drops the field when it reads, edits and writes back a config, so an omitted
-# field keeps the saved value; an explicit null still clears it. Current reads
-# omit these only while they are unset (``exclude_if``), so preservation never
-# restores a value a current client saw as cleared.
-PRESERVED_WHEN_OMITTED: tuple[tuple[str, str], ...] = (
-    ("llm_config", "evaluation_model_name"),
-)
 
-
-def preserve_omitted_settings(request: dict[str, Any], saved: Config) -> dict[str, Any]:
-    """Return *request* with saved values for settings it could not express.
-
-    Only a section the request sends as an object is filled in. A request that
-    omits or nulls the whole section replaces it as before.
-    """
-    result = dict(request)
-    for section, field in PRESERVED_WHEN_OMITTED:
-        incoming = request.get(section)
-        if not isinstance(incoming, dict) or field in incoming:
-            continue
-        stored = getattr(getattr(saved, section), field, None)
-        if stored is not None:
-            result[section] = {**incoming, field: stored}
-    return result
+def preserve_omitted_model_settings(
+    request: dict[str, Any], saved_models: LLMConfig | dict[str, Any] | None
+) -> dict[str, Any]:
+    """Preserve model policy that older clients could omit from a settings write."""
+    current = (
+        saved_models.model_dump(mode="python")
+        if isinstance(saved_models, LLMConfig)
+        else saved_models
+    )
+    if not isinstance(current, dict):
+        return dict(request)
+    incoming = request.get("llm_config")
+    overrides: dict[str, Any] = {}
+    if isinstance(incoming, dict) and current.get("evaluation_model_name") is not None:
+        overrides["evaluation_model_name"] = current["evaluation_model_name"]
+    # Older clients could update model settings without writing the separate
+    # eligibility switch. Carry bypass through the same writes after consolidation.
+    if current.get("should_run_model_name") is False and (
+        isinstance(incoming, dict) or "llm_config" not in request
+    ):
+        overrides["should_run_model_name"] = False
+    if overrides:
+        return {**request, "llm_config": {**overrides, **(incoming or {})}}
+    return dict(request)
 
 
 class BaseConfigurator(ABC):
@@ -151,10 +156,9 @@ class BaseConfigurator(ABC):
     ) -> Config | dict[str, Any]:
         """Normalize raw API config payloads before Pydantic validation.
 
-        Omitted settings listed in ``PRESERVED_WHEN_OMITTED`` keep their saved
-        values, so an older client's full write cannot erase them.
+        Preserve an omitted evaluator or bypass when older clients write config.
         """
-        return preserve_omitted_settings(config, self.get_org_config())
+        return preserve_omitted_model_settings(config, self.get_org_config().llm_config)
 
     def prepare_config_patch(self, partial: dict[str, Any]) -> Config:
         """Prepare a top-level PATCH payload for persistence.

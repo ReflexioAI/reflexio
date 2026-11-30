@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,11 @@ from reflexio.config_env import (
     resolve_postgres_pool_defaults,
 )
 from reflexio.config_migration import StoredConfigurationError
+from reflexio.local_instance import (
+    LocalInstanceError,
+    bound_local_org_id_for_preparation,
+    verify_bound_config_storage,
+)
 from reflexio.local_instance import configured_local_org_id as default_org_id
 
 from .paths import reflexio_home
@@ -148,6 +154,7 @@ def save_storage_to_config(
             saved local organization, or the standalone default.
         base_dir: Override base directory (for testing).
     """
+    from reflexio.local_instance import DEFAULT_ORG_ID
     from reflexio.models.config_schema import (
         StorageConfigPostgres,
         StorageConfigSQLite,
@@ -158,7 +165,8 @@ def save_storage_to_config(
         LocalFileConfigStorage,
     )
 
-    org_id = org_id or default_org_id()
+    bound = bound_local_org_id_for_preparation() if org_id is None else None
+    org_id = org_id or bound or DEFAULT_ORG_ID
     replacement = None
     legacy_pool_fields: dict[str, Any] = {}
     legacy_environment = {
@@ -272,7 +280,13 @@ def save_storage_to_config(
         if not Path(storage_obj.config_file).exists()
         else None
     )
-    storage_obj.prepare_for_startup(edit=update_storage, initial_document=initial)
+    storage_obj.prepare_for_startup(
+        edit=update_storage,
+        initial_document=initial,
+        verify_storage=partial(verify_bound_config_storage, bound) if bound else None,
+    )
+    if bound is not None and default_org_id() != bound:
+        raise LocalInstanceError("The local instance changed during preparation.")
 
 
 def resolve_storage(cli_flag: str | None) -> str:

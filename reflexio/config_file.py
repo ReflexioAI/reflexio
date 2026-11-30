@@ -564,7 +564,7 @@ class LocalConfigFile:
                     admit,
                     prepared,
                     data,
-                    incompatible=source_version < PROFILE_EXECUTION_POLICY_VERSION,
+                    incompatible=source_version < FILE_FORMAT_VERSION,
                 )
             if (
                 self._target() != target
@@ -664,9 +664,9 @@ class LocalConfigFile:
                 admit,
                 source if original is not None else None,
                 canonical,
-                # This new file generation must admit the retained dataset
-                # before publishing, including already-prepared generation14.
-                incompatible=version < PROFILE_EXECUTION_POLICY_VERSION,
+                # Every new generation must admit the retained dataset before
+                # publishing, even if its storage settings have not changed.
+                incompatible=version < FILE_FORMAT_VERSION,
             )
             # A current-generation file that still carries the retired optimizer
             # block is rewritten through the backup path, so its saved policy

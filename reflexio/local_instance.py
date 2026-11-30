@@ -7,6 +7,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from reflexio.cli.env_loader import get_env_path, local_instance_env_path
 from reflexio.removed_env import reject_removed_env
@@ -113,6 +114,13 @@ def _verify_bound_config(org_id: str) -> None:
     )
     if isinstance(config.storage_config, StorageConfigSQLite):
         verify_bound_sqlite_storage(org_id, config.storage_config.db_path)
+
+
+def verify_bound_config_storage(org_id: str, document: dict[str, Any]) -> None:
+    """Check a prepared document's SQLite binding before it can be published."""
+    storage = document.get("storage_config")
+    if isinstance(storage, dict) and storage.get("type") == "sqlite":
+        verify_bound_sqlite_storage(org_id, storage.get("db_path"))
 
 
 def verify_bound_sqlite_storage(

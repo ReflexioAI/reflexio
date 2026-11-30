@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -87,16 +88,11 @@ def prepare_local_config(
         DEFAULT_ORG_ID,
         LocalInstanceError,
         bound_local_org_id_for_preparation,
-        verify_bound_sqlite_storage,
+        verify_bound_config_storage,
     )
     from reflexio.server.services.configurator.local_file_config_storage import (
         LocalFileConfigStorage,
     )
-
-    if not require_sqlite:
-        return LocalFileConfigStorage(
-            org_id or default_org_id(), base_dir=base_dir
-        ).prepare_for_startup()
 
     bound = bound_local_org_id_for_preparation() if org_id is None else None
     storage = LocalFileConfigStorage(
@@ -104,18 +100,13 @@ def prepare_local_config(
     )
     initial = (
         storage.get_default_config().model_dump(mode="json")
-        if bound is None and not Path(storage.config_file).exists()
+        if require_sqlite and bound is None and not Path(storage.config_file).exists()
         else None
     )
-
-    def verify_storage(document: dict[str, Any]) -> None:
-        if bound is not None:
-            target = document.get("storage_config")
-            db_path = target.get("db_path") if isinstance(target, dict) else None
-            verify_bound_sqlite_storage(bound, db_path)
-
     updated = storage.prepare_for_startup(
-        edit=_require_sqlite, initial_document=initial, verify_storage=verify_storage
+        edit=_require_sqlite if require_sqlite else None,
+        initial_document=initial,
+        verify_storage=partial(verify_bound_config_storage, bound) if bound else None,
     )
     if bound is not None and default_org_id() != bound:
         raise LocalInstanceError("The local instance changed during preparation.")
