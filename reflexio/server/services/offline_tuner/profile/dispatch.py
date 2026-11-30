@@ -1,0 +1,366 @@
+"""Dispatch one profile tuner decision to the configured generation model.
+
+Provider-neutral: the request goes through the shared ``LiteLLMClient`` on the
+model that client is configured with, so every route the client serves runs
+here -- API-key providers of any family and ``local-cli/<host>`` routes on a
+subscription login with no API key. Nothing here reads the environment or names
+a provider, host or model.
+
+Call sequence for one selected input:
+
+1. Refuse, writing nothing and sending nothing, when the saved switch is off,
+   the caller asked to stop, the input is not eligible, or the embedding path
+   cannot serve (``needs_embeddings``: a correction is unusable without its
+   vector, so no model call is paid for one that cannot be stored).
+2. ``reserve_profile_tuning`` -- before any provider I/O. ``False`` ends the
+   run with no call.
+3. Inside ``profile_tuning_dispatch_scope``, send the method's request once.
+   A completion hook re-reads the saved switch and the stop flag immediately
+   before the provider is reached and refuses a second physical call, so a
+   parse retry or corrective turn is never sent. It never alters the request.
+4. Parse the reply strictly (``parse_profile_tuning_reply``), validate it with
+   the method's own prepared object, then apply two checks the method leaves
+   to its host: a repair cites only the input's user messages, and it changes
+   the content.
+5. A repair is embedded through the storage's document embedding path, again
+   inside the dispatch scope, then settled with ``finish_profile_tuning``
+   together with the served model the provider reported. Anything else
+   settles the reservation as ``preserve`` or ``failed``.
+
+The request messages are the method's request, unchanged: the prompt followed
+by the decision JSON schema as the system message, and the payload as the user
+message (``profile_tuning_messages``). No ``response_format`` is sent -- the
+decision schema is a discriminated union that not every provider's
+structured-output mode accepts -- so the schema travels in the prompt and the
+reply is validated here.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from reflexio.models.api_schema.domain.entities import UserProfile
+from reflexio.server.llm import ProviderRequestGuardError
+from reflexio.server.llm.completion_io import completion_io_scope
+from reflexio.server.llm.litellm_client import LiteLLMClient
+from reflexio.server.llm.providers.embedding_service_provider import (
+    EmbeddingUnavailableError,
+)
+from reflexio.server.services.embedding_text import embedding_text
+from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
+from reflexio.server.services.offline_tuner.profile.method import (
+    PreparedDecision,
+    Preserve,
+    Repair,
+    prepare_decision_request,
+)
+from reflexio.server.services.offline_tuner.profile.records import (
+    MultiSourceProfileCorrection,
+    ProfileTuningDispatchUnavailableError,
+    ProfileTuningInput,
+)
+from reflexio.server.services.offline_tuner.profile.store import ProfileTuningStore
+
+logger = logging.getLogger(__name__)
+
+#: A constant probe for the embedding preflight. It carries no user data.
+EMBEDDING_PROBE_TEXT = "profile tuner embedding probe"
+
+#: The one surrounding Markdown fence a reply may carry: an optional ``json``
+#: tag on the opening line, the body, and the closing fence on its own line.
+_FENCED_REPLY = re.compile(
+    r"\A```(?:json)?[ \t]*\r?\n(?P<body>.*)\r?\n```\Z", re.DOTALL
+)
+
+RefusalCode = Literal[
+    "offline_tuner_disabled",
+    "stopped",
+    "not_eligible",
+    "needs_embeddings",
+    "not_reserved",
+]
+DispatchOutcome = Literal["refused", "not_dispatched", "preserve", "repair", "failed"]
+
+#: A document embedding: text in, vector out. Raises
+#: ``EmbeddingUnavailableError`` or returns an empty vector when no provider
+#: serves (``SQLiteStorage._get_embedding`` does the latter).
+EmbedDocument = Callable[[str], Sequence[float]]
+
+
+class OfflineTunerSwitch(Protocol):
+    """The configurator read this module needs: the saved on/off switch."""
+
+    def get_offline_tuner_config(
+        self, *, read_saved: bool = False
+    ) -> OfflineTunerConfig: ...
+
+
+@dataclass(frozen=True)
+class ProfileTuningDispatchResult:
+    """What one dispatch did.
+
+    ``refused`` wrote nothing and called nothing; ``refusal`` says why.
+    ``not_dispatched`` reserved the input but no provider call was made; the
+    reservation was settled ``failed``. ``preserve``, ``repair`` and ``failed``
+    name the settled decision. ``served_model`` is the model the provider
+    reported, or None when no provider answered or the route reports none.
+    ``saved`` is what ``finish_profile_tuning`` returned.
+    """
+
+    outcome: DispatchOutcome
+    refusal: RefusalCode | None = None
+    served_model: str | None = None
+    saved: bool = False
+
+
+def profile_tuning_messages(prepared: PreparedDecision) -> list[dict[str, str]]:
+    """Return the chat messages for the method's prepared request.
+
+    The system message is the prompt followed by the decision JSON schema; the
+    user message is the JSON payload.
+
+    Args:
+        prepared (PreparedDecision): The method's prepared request.
+
+    Returns:
+        list[dict[str, str]]: The system and user messages, in that order.
+    """
+    request = prepared.request
+    return [
+        {
+            "role": "system",
+            "content": request["prompt"] + json.dumps(request["schema"]),
+        },
+        {"role": "user", "content": json.dumps(request["payload"], ensure_ascii=False)},
+    ]
+
+
+def parse_profile_tuning_reply(reply: str) -> Any:
+    """Decode a reply as JSON, allowing exactly one surrounding code fence.
+
+    A reply that is wholly one Markdown code fence (```` ```json ```` or a
+    bare ```` ``` ````) around the JSON is unwrapped once; everything else is
+    decoded as it is. There is no further leniency: prose around a fence, two
+    fences or a nested fence leave text that is not JSON, so they fail to
+    decode. (Backticks inside a JSON string are content, not a fence.)
+
+    Args:
+        reply (str): The model's text answer.
+
+    Returns:
+        Any: The decoded JSON value.
+
+    Raises:
+        ValueError: The reply is not JSON under that rule.
+    """
+    text = reply.strip()
+    fenced = _FENCED_REPLY.match(text)
+    if fenced is not None:
+        text = fenced.group("body")
+    return json.loads(text)
+
+
+def accept_profile_tuning_decision(
+    prepared: PreparedDecision, reply: str
+) -> Preserve | Repair:
+    """Validate a reply against the method and the host's two extra checks.
+
+    Args:
+        prepared (PreparedDecision): The method's prepared request.
+        reply (str): The model's text answer.
+
+    Returns:
+        Preserve | Repair: The accepted decision.
+
+    Raises:
+        ValueError: The reply is malformed, fails the method's validation,
+            cites anything but the input's user messages, or does not change
+            the content.
+    """
+    decision = prepared.validate(parse_profile_tuning_reply(reply))
+    if isinstance(decision, Repair):
+        payload = prepared.request["payload"]
+        user_evidence = {
+            item["evidence_id"]
+            for item in payload["evidence"]
+            if item["role"] == "user"
+        }
+        if not user_evidence.issuperset(decision.evidence_ids):
+            raise ValueError("Profile correction must cite stored user messages")
+        current = payload["semantic_profile"]["content"]
+        if (
+            not decision.content.strip()
+            or decision.content.split() == (current or "").split()
+        ):
+            raise ValueError("Profile correction requires changed content")
+    return decision
+
+
+def _embedding(vector: Sequence[float] | None) -> list[float] | None:
+    values = list(vector or [])
+    if not values or not all(
+        isinstance(value, int | float) and math.isfinite(value) for value in values
+    ):
+        return None
+    return [float(value) for value in values]
+
+
+def _embeddings_serve(embed: EmbedDocument) -> bool:
+    try:
+        return _embedding(embed(EMBEDDING_PROBE_TEXT)) is not None
+    except EmbeddingUnavailableError:
+        return False
+
+
+def dispatch_profile_tuning(
+    store: ProfileTuningStore,
+    client: LiteLLMClient,
+    embed: EmbedDocument,
+    selected: ProfileTuningInput,
+    *,
+    configurator: OfflineTunerSwitch,
+    should_stop: Callable[[], bool] | None = None,
+) -> ProfileTuningDispatchResult:
+    """Run one selected profile tuner input through the configured model.
+
+    Args:
+        store (ProfileTuningStore): The bound project's tuner store.
+        client (LiteLLMClient): A client configured with the organization's
+            generation model (``open_world_generation_client`` builds one).
+            The request goes to that model only: no fallback model is used.
+        embed (EmbedDocument): The storage's document embedding path, the one
+            profile embeddings use (e.g. ``SQLiteStorage._get_embedding``).
+        selected (ProfileTuningInput): The input to decide.
+        configurator (OfflineTunerSwitch): Source of the saved switch,
+            re-read before reserving and immediately before each provider call.
+        should_stop (Callable[[], bool] | None): A stop flag read at the same
+            points; True stops before the next provider call.
+
+    Returns:
+        ProfileTuningDispatchResult: What was decided and settled.
+    """
+
+    def may_dispatch() -> bool:
+        return configurator.get_offline_tuner_config(read_saved=True).enabled and not (
+            should_stop is not None and should_stop()
+        )
+
+    if not configurator.get_offline_tuner_config(read_saved=True).enabled:
+        return ProfileTuningDispatchResult("refused", "offline_tuner_disabled")
+    if should_stop is not None and should_stop():
+        return ProfileTuningDispatchResult("refused", "stopped")
+    packet = selected.packet
+    try:
+        prepared = prepare_decision_request(
+            packet,
+            identity="actor-" + packet.packet_id,
+            observation_time=packet.cutoff,
+            source_order=selected.source_order,
+        )
+    except ValueError:
+        return ProfileTuningDispatchResult("refused", "not_eligible")
+    if not _embeddings_serve(embed):
+        return ProfileTuningDispatchResult("refused", "needs_embeddings")
+    messages = profile_tuning_messages(prepared)
+
+    if not store.reserve_profile_tuning(selected):
+        return ProfileTuningDispatchResult("refused", "not_reserved")
+
+    dispatched = False
+
+    def admit_once(
+        params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
+    ) -> Any:
+        # Never alters the request: refuses before the provider, or sends it.
+        nonlocal dispatched
+        del params, hard_timeout
+        if dispatched:
+            raise ProviderRequestGuardError(
+                "profile tuning sends one model call; a retry was not sent"
+            )
+        if not may_dispatch():
+            raise ProviderRequestGuardError(
+                "profile tuning was switched off or stopped; the call was not made"
+            )
+        dispatched = True
+        return dispatch()
+
+    served_model: str | None = None
+    vector: list[float] | None = None
+    outcome: Literal["preserve", "failed"] | MultiSourceProfileCorrection
+    try:
+        with (
+            store.profile_tuning_dispatch_scope(selected),
+            completion_io_scope(admit_once),
+        ):
+            result = client.generate_chat_response_with_provenance(
+                messages,
+                fallback_models=[],
+                max_retries=1,
+                temperature=0,
+                parse_structured_output=False,
+            )
+        served_model = result.provenance.model_name
+        if not isinstance(result.value, str):
+            raise ValueError("Profile tuner did not return a text answer")
+        decision = accept_profile_tuning_decision(prepared, result.value)
+        if isinstance(decision, Preserve):
+            outcome = "preserve"
+        else:
+            outcome = selected.bind_correction(decision)
+            projected = UserProfile.model_validate(
+                packet.profiles[0].native
+            ).model_copy(update={"content": outcome.content, "embedding": []})
+            if not may_dispatch():
+                raise ValueError("Profile tuning stopped before the embedding call")
+            with store.profile_tuning_dispatch_scope(selected):
+                vector = _embedding(embed(embedding_text(projected)))
+            if vector is None:
+                raise EmbeddingUnavailableError("No embedding for the correction")
+    except Exception as exc:  # noqa: BLE001 - settle the reservation, isolate the input
+        if not dispatched:
+            # The provider was never reached: switched off, stopped, or the
+            # reservation could no longer authorize the upload.
+            if not isinstance(
+                exc, ProviderRequestGuardError | ProfileTuningDispatchUnavailableError
+            ):
+                logger.warning(
+                    "event=profile_tuner_not_dispatched packet=%s error_class=%s",
+                    packet.packet_id,
+                    type(exc).__name__,
+                )
+            saved = store.finish_profile_tuning(selected, "failed", served_model=None)
+            return ProfileTuningDispatchResult("not_dispatched", saved=saved)
+        logger.warning(
+            "event=profile_tuner_dispatch_failed packet=%s error_class=%s",
+            packet.packet_id,
+            type(exc).__name__,
+        )
+        outcome = "failed"
+        vector = None
+    # Settled once, outside the handler: a store failure is not a model failure.
+    saved = store.finish_profile_tuning(
+        selected, outcome, embedding=vector, served_model=served_model
+    )
+    label: DispatchOutcome = outcome if isinstance(outcome, str) else "repair"
+    return ProfileTuningDispatchResult(label, None, served_model, saved)
+
+
+__all__ = [
+    "EMBEDDING_PROBE_TEXT",
+    "DispatchOutcome",
+    "EmbedDocument",
+    "OfflineTunerSwitch",
+    "ProfileTuningDispatchResult",
+    "RefusalCode",
+    "accept_profile_tuning_decision",
+    "dispatch_profile_tuning",
+    "parse_profile_tuning_reply",
+    "profile_tuning_messages",
+]
