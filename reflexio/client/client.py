@@ -1791,15 +1791,20 @@ class ReflexioClient:
             # The schema omits inactive settings in reads and stored documents.
             # This is a write instruction, so preserve the intended reset.
             payload["llm_config"]["evaluation_model_name"] = None
-        return self._write_settings(
-            "/api/set_config", payload, self._probe_settings_format()
-        )
+        # Both server generations accept the headerless projection. Use it for
+        # a full replacement because reads and writes may hit different versions.
+        snapshot = self._probe_settings_format(legacy_compatible=True)
+        return self._write_settings("/api/set_config", payload, snapshot)
 
-    def _probe_settings_format(self) -> LegacyEligibilitySnapshot | None:
-        # During a rolling change reads and writes can hit different versions.
-        # Both generations expose the headerless projection while they support
-        # its write format. A selector-only server returns the canonical shape.
-        response = self._make_request("GET", "/api/get_config")
+    def _probe_settings_format(
+        self, *, legacy_compatible: bool = False
+    ) -> LegacyEligibilitySnapshot | None:
+        headers = (
+            {}
+            if legacy_compatible
+            else {CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT}
+        )
+        response = self._make_request("GET", "/api/get_config", headers=headers)
         _, snapshot = canonical_eligibility_response(response)
         return snapshot
 

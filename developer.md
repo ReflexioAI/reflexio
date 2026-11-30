@@ -1777,7 +1777,8 @@ policy schema. SDK full saves and updates that explicitly edit the selector
 use the connected server's format. Before a full save the SDK reads the
 headerless projection and uses its corresponding write format. Both server
 generations accept the compatibility format during a rolling upgrade.
-A headerless legacy full replacement with no LLM settings uses the enabled
+Clearing the model overrides during a bypass keeps the dormant eligibility
+route. A headerless legacy full replacement with no LLM settings uses the enabled
 default when no switch is supplied. A bypass PATCH on a legacy server
 preserves the dormant model from the format read. Apply eligibility edits on that server without concurrent model
 changes if the latest dormant model must be retained.

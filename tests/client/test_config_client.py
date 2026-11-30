@@ -129,10 +129,12 @@ def test_full_save_selects_a_projection_both_server_versions_accept(
     payload = write.kwargs["json"]
     assert payload["skip_should_run_check"] is True
     assert payload["profile_window_size"] == 25
+    assert payload["llm_config"]["should_run_model_name"] == "openai/dormant"
     if clear_models:
-        assert payload["llm_config"] is None
-    else:
-        assert payload["llm_config"]["should_run_model_name"] == "openai/dormant"
+        assert payload["llm_config"] == {
+            "should_run_model_name": "openai/dormant",
+            "evaluation_model_name": None,
+        }
 
 
 @pytest.mark.parametrize("kind", ["set_config", "update_config"])
@@ -161,6 +163,9 @@ def test_explicit_eligibility_writes_use_the_pre_upgrade_protocol(
     assert getattr(client, kind)(payload)["success"]
     probe, write = session.request.call_args_list
     assert probe.args[0] == "GET"
+    assert ("Reflexio-Config-Format" in probe.kwargs["headers"]) is (
+        kind == "update_config"
+    )
     assert write.args[0] == "POST"
     assert write.args[1].endswith(f"/api/{kind}")
     assert "Reflexio-Config-Format" not in write.kwargs["headers"]
@@ -211,7 +216,10 @@ def test_raw_full_save_keeps_a_pre_upgrade_bypass_when_the_selector_is_omitted(
     ]
     payload = session.request.call_args.kwargs["json"]
     assert payload["skip_should_run_check"] is True
-    assert payload["llm_config"] is None
+    assert payload["llm_config"] == {
+        "should_run_model_name": "openai/dormant",
+        "evaluation_model_name": None,
+    }
     assert payload["profile_window_size"] == 26
 
 
