@@ -169,3 +169,19 @@ def test_omitting_the_selector_does_not_resume_eligibility(configurator):
         "evaluation_model_name": None,
     }
     assert configurator.normalize_config_payload(full) == full
+
+    preserved = configurator.normalize_config_payload(
+        {"llm_config": LLMConfig(generation_model_name="openai/edited")}
+    )
+    assert preserved["llm_config"]["should_run_model_name"] is False
+    assert preserved["llm_config"]["generation_model_name"] == "openai/edited"
+    assert preserved["llm_config"]["evaluation_model_name"] == "openai/evaluator"
+    reset = configurator.normalize_config_payload(
+        {
+            "llm_config": LLMConfig(
+                should_run_model_name=None, evaluation_model_name=None
+            )
+        }
+    )
+    assert reset["llm_config"]["should_run_model_name"] is None
+    assert reset["llm_config"]["evaluation_model_name"] is None
