@@ -1775,6 +1775,8 @@ class ReflexioClient:
             validated = self._convert_to_model(config, Config)
             llm = validated.llm_config
         payload = validated.model_dump(mode="json")
+        if llm is not None and "should_run_model_name" not in llm.model_fields_set:
+            payload["llm_config"].pop("should_run_model_name", None)
         if (
             llm is not None
             and llm.evaluation_model_name is None

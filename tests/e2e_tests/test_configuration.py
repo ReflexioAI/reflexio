@@ -8,6 +8,7 @@ import pytest
 from reflexio.lib.reflexio_lib import Reflexio
 from reflexio.models.config_schema import (
     Config,
+    LLMConfig,
     PlaybookAggregatorConfig,
     PlaybookConfig,
     ProfileExtractorConfig,
@@ -26,6 +27,37 @@ def temp_config_dir():
     temp_dir = tempfile.mkdtemp()
     yield temp_dir
     shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@skip_in_precommit
+def test_embedded_typed_config_retains_bypass_until_explicit_reset(
+    sqlite_storage_config: StorageConfigSQLite, test_org_id: str, temp_config_dir: str
+):
+    configurator = DefaultConfigurator(org_id=test_org_id, base_dir=temp_config_dir)
+    configurator.set_config(
+        Config(
+            storage_config=sqlite_storage_config,
+            llm_config=LLMConfig(should_run_model_name=False),
+        )
+    )
+    reflexio = Reflexio(org_id=test_org_id, configurator=configurator)
+
+    edited = reflexio.get_config()
+    edited.llm_config = None
+    assert configurator.get_org_config().extraction_eligibility_disabled
+    assert reflexio.set_config(edited).success
+    assert configurator.config_storage.load_config().extraction_eligibility_disabled
+
+    edited.llm_config = LLMConfig(generation_model_name="openai/example")
+    assert reflexio.set_config(edited).success
+    saved = configurator.config_storage.load_config()
+    assert saved.extraction_eligibility_disabled
+    assert saved.llm_config is not None
+    assert saved.llm_config.generation_model_name == "openai/example"
+
+    edited.llm_config.should_run_model_name = None
+    assert reflexio.set_config(edited).success
+    assert not configurator.config_storage.load_config().extraction_eligibility_disabled
 
 
 @skip_in_precommit

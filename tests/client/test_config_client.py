@@ -89,7 +89,7 @@ def test_client_set_config_does_not_send_response_overlay(mock_session_class) ->
 @pytest.mark.parametrize("shape", ["raw", "typed", "mixed", "copied"])
 @pytest.mark.parametrize("explicit", [False, True])
 @patch("reflexio.client.client.httpx.Client")
-def test_set_config_distinguishes_evaluator_reset_from_omission(
+def test_set_config_distinguishes_model_resets_from_omission(
     mock_session_class, shape, explicit
 ):
     client = ReflexioClient(api_key="test_key", url_endpoint="http://localhost:8000")
@@ -98,6 +98,7 @@ def test_set_config_distinguishes_evaluator_reset_from_omission(
     llm: dict[str, str | None] = {"generation_model_name": "openai/gpt-4o"}
     if explicit:
         llm["evaluation_model_name"] = None
+        llm["should_run_model_name"] = None
     raw: dict[str, object] = {"storage_config": None, "llm_config": llm}
 
     if shape == "mixed":
@@ -111,5 +112,7 @@ def test_set_config_distinguishes_evaluator_reset_from_omission(
 
     sent = session.request.call_args.kwargs["json"]["llm_config"]
     assert ("evaluation_model_name" in sent) is explicit
+    assert ("should_run_model_name" in sent) is explicit
     if explicit:
         assert sent["evaluation_model_name"] is None
+        assert sent["should_run_model_name"] is None

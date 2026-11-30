@@ -367,6 +367,10 @@ for (const eligibility of [false, "off", null]) {
 	assert.equal(saved.llm_config.should_run_model_name, eligibility);
 	assert.equal(saved.llm_config.generation_model_name, "openai/chosen");
 }
+for (const value of ["", " "]) {
+	const savedDefault = configSchema.hydrateConfig({ llm_config: { should_run_model_name: value } });
+	assert.equal(savedDefault.llm_config.should_run_model_name, null);
+}
 const bypassOnly = configSchema.hydrateConfig({ llm_config: { should_run_model_name: false } });
 assert.equal(configSchema.serializeConfig(bypassOnly).llm_config.should_run_model_name, false);
 bypassOnly.llm_config.should_run_model_name = null;

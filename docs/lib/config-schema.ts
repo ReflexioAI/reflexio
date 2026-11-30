@@ -225,9 +225,14 @@ export function hydrateConfig(raw: unknown): ReflexioConfig {
 			"This server uses the retired custom endpoint model setting. Upgrade its saved configuration and reload before editing.",
 		);
 	}
+	const models = incoming.llm_config;
+	const eligibility = models?.should_run_model_name;
 	return {
 		...base,
 		...incoming,
+		...(models && typeof eligibility === "string" && !eligibility.trim()
+			? { llm_config: { ...models, should_run_model_name: null } }
+			: {}),
 		agent_success_config: incoming.agent_success_config ?? null,
 	};
 }
