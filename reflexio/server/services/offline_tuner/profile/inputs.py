@@ -142,7 +142,9 @@ def build_profile_tuning_input(
                 "source_session_id": row["session_id"],
             }
         )
-    stored = {**native, "source": native.get("source") or ""}
+    # Same projection as ``StoredProfile``: a derived embedding is not profile content.
+    stored = {key: value for key, value in native.items() if key != "embedding"}
+    stored["source"] = stored.get("source") or ""
     packet = ProfileTuningPacket.model_validate(
         {
             "packet_id": identity,

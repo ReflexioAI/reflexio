@@ -4,6 +4,7 @@ import copy
 
 import pytest
 
+from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.server.services.offline_tuner.profile.inputs import (
     build_profile_tuning_input,
 )
@@ -116,3 +117,14 @@ def test_omitted_source_matches_empty_source() -> None:
 
     assert selected is not None and baseline is not None
     assert selected.packet == baseline.packet
+
+
+def test_full_profile_dump_with_embedding_builds_the_same_packet() -> None:
+    full = UserProfile.model_validate(NATIVE).model_dump(mode="json")
+    full["embedding"] = [0.5, 0.25]
+    selected = _build(native={**full})
+    trimmed = _build(native={k: v for k, v in full.items() if k != "embedding"})
+
+    assert selected is not None and trimmed is not None
+    assert "embedding" not in selected.packet.profiles[0].native
+    assert selected.packet == trimmed.packet

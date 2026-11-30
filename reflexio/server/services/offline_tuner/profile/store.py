@@ -154,10 +154,13 @@ class ProfileTuningStore(Protocol):
     def get_pending_profile_tuning(
         self, *, user_id: str, proposal_id: str | UUID, lock: bool = False
     ) -> PendingProfileTuning | None:
-        """Rebuild a ``pending`` correction whose cited evidence is unchanged.
+        """Rebuild a ``pending`` correction while its whole packet still holds.
 
-        ``proposal_id`` is the correction's ``operation_id``. With ``lock``,
-        also require the predecessor to be unchanged and hold it for publication.
+        ``proposal_id`` is the correction's ``operation_id``. Every evidence row
+        reserved with the packet, cited or not, must still match its recorded
+        content hash and provenance, and the subject must not be erased. With
+        ``lock``, also require the predecessor to be unchanged, and hold the
+        profile and evidence rows until the publication commits.
         """
         ...
 
