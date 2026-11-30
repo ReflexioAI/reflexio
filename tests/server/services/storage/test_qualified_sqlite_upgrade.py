@@ -531,6 +531,24 @@ def test_partial_profile_tuner_schema_is_refused(tmp_path):
     assert business_snapshot(path) == before
 
 
+def test_retained_profile_tuner_state_is_refused(tmp_path):
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+
+    path = retained(tmp_path, "empty")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        org = connection.execute(
+            "SELECT org_id FROM _dataset_identity WHERE k=1"
+        ).fetchone()[0]
+    SQLiteStorage(org_id=org, db_path=str(path)).conn.close()
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO profile_tuning_daily_progress VALUES "
+            "(1, '2026-11-30', 1, NULL, NULL, 0)"
+        )
+    with pytest.raises(LearningTransitionBlockedError, match="profile_tuning_daily"):
+        owner.upgrade_existing_sqlite_dataset(path)
+
+
 @pytest.mark.parametrize("state", ["sealed", "different_policy", "malformed"])
 def test_existing_incompatible_authority_is_never_repaired_or_reopened(tmp_path, state):
     from dataclasses import replace

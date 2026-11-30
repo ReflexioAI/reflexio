@@ -114,6 +114,8 @@ _GUARD_COLUMNS = (
     "superseded_by",
     "embedding",
 )
+#: Normalized creation time; stored ``created_at`` text mixes ISO spellings.
+_TARGET_KEY = "strftime('%Y-%m-%dT%H:%M:%f', created_at)"
 _JSON_FIELDS = ("custom_features", "extractor_names", "tags", "source_interaction_ids")
 
 PROFILE_TUNING_DDL = """
@@ -169,6 +171,10 @@ CREATE TABLE IF NOT EXISTS profile_tuning_evidence (
     UNIQUE (packet_id, citation_order)
 );
 
+-- The daily scan's keyset order over active profiles.
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_targets
+    ON profiles(strftime('%Y-%m-%dT%H:%M:%f', created_at), profile_id)
+    WHERE status IS NULL;
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_attempt_profile
     ON profile_tuning_attempts(profile_id);
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_attempt_user
@@ -350,19 +356,21 @@ class SQLiteProfileTuningMixin:
         Stored ``created_at`` text mixes ISO spellings, so order and compare on
         its normalized millisecond form; ``profile_id`` breaks ties.
         """
-        key = "strftime('%Y-%m-%dT%H:%M:%f', created_at)"
+        key = _TARGET_KEY
         query = (
-            f"SELECT user_id, profile_id, created_at FROM profiles "  # noqa: S608
+            "SELECT user_id, profile_id, created_at "
+            "FROM profiles INDEXED BY idx_profile_tuning_targets "
             "WHERE status IS NULL AND expiration_timestamp >= ? AND user_id <> '' "
             f"AND {key} <= strftime('%Y-%m-%dT%H:%M:%f', ?, 'unixepoch')"
         )
         params: tuple[Any, ...] = (now, now)
         if after is not None:
-            query += (
-                f" AND ({key} > strftime('%Y-%m-%dT%H:%M:%f', ?)"
-                f" OR ({key} = strftime('%Y-%m-%dT%H:%M:%f', ?) AND profile_id > ?))"
-            )
+            # The plain lower bound lets the index seek; the row value is exact.
             stamp = after.created_at.isoformat()
+            query += (
+                f" AND {key} >= strftime('%Y-%m-%dT%H:%M:%f', ?)"
+                f" AND ({key}, profile_id) > (strftime('%Y-%m-%dT%H:%M:%f', ?), ?)"
+            )
             params += (stamp, stamp, after.profile_id)
         with self._lock:
             rows = self.conn.execute(
@@ -715,6 +723,11 @@ class SQLiteProfileTuningMixin:
         entry and again at every compute admission inside the scope, the point
         the shared transports reach immediately before sending, after any
         capacity wait. ``finish_profile_tuning`` re-validates before writing.
+
+        Unlike the native store's row locks, the last check commits before the
+        transport hands the request to its worker, so an erasure committing in
+        that instant is not ordered before the send. Closing it would mean
+        holding a lock across the model call, which this backend refuses.
         """
         return self._dispatch_scope(selected)
 

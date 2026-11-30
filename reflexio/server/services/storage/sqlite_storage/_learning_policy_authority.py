@@ -68,7 +68,7 @@ def _profile_tuning_catalog() -> list[dict[str, Any]]:
     reference.row_factory = sqlite3.Row
     try:
         reference.executescript(
-            "CREATE TABLE profiles(profile_id TEXT PRIMARY KEY);"
+            "CREATE TABLE profiles(profile_id TEXT PRIMARY KEY, created_at, status);"
             "CREATE TABLE interactions(interaction_id INTEGER PRIMARY KEY);"
             "CREATE TABLE requests(request_id TEXT PRIMARY KEY);"
         )
@@ -295,6 +295,14 @@ def upgrade_existing_sqlite_dataset(
             conn.commit()
             check_target()
             return SQLiteDatasetUpgradeResult(retained, False, None)
+        for name in ("profile_tuning_attempts", "profile_tuning_daily_progress"):
+            if (
+                any(row["name"] == name for row in catalog)
+                and conn.execute(
+                    f"SELECT 1 FROM {_owned_identifier(name)} LIMIT 1"  # noqa: S608 -- Fixed tuner table names.
+                ).fetchone()
+            ):
+                raise _upgrade_refused(f"retained independent control {name}")
         for name in contract["empty_controls"]:
             if conn.execute(
                 f"SELECT 1 FROM {_owned_identifier(name)} LIMIT 1"  # noqa: S608 -- Exact packaged ordinary-control table list.
