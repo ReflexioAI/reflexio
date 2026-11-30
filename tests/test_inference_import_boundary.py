@@ -5,8 +5,8 @@ import subprocess
 import sys
 
 
-def test_inference_import_does_not_load_application_packages(tmp_path):
-    env = dict(os.environ, REFLEXIO_ENV_FILE=str(tmp_path / "absent.env"))
+def test_inference_import_does_not_load_application_packages():
+    env = dict(os.environ, PYTHON_DOTENV_DISABLED="1")
     code = """
 import importlib.abc
 import sys
