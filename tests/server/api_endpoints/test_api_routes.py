@@ -731,7 +731,8 @@ class TestSetConfigRoute:
                 **payload,
                 "retrieval_experiment_config": None,
                 "retrieval_experiment_history": [],
-            }
+            },
+            legacy_eligibility=True,
         )
         mock_reflexio.set_config.assert_called_once_with(normalized)
         assert mock_reflexio.set_config.call_args.args[0] is normalized
@@ -742,7 +743,7 @@ class TestSetConfigRoute:
         current = Config(storage_config=StorageConfigSQLite())
         configurator = mock_reflexio.request_context.configurator
         configurator.get_config.return_value = current
-        configurator.normalize_config_payload.side_effect = lambda payload: payload
+        configurator.normalize_config_payload.side_effect = lambda payload, **_: payload
         mock_reflexio.set_config.return_value = SetConfigResponse(
             success=True, msg="Configuration set successfully"
         )
@@ -765,7 +766,7 @@ class TestSetConfigRoute:
         configurator.get_config.return_value = Config(
             storage_config=StorageConfigSQLite()
         )
-        configurator.normalize_config_payload.side_effect = lambda payload: payload
+        configurator.normalize_config_payload.side_effect = lambda payload, **_: payload
 
         response = client.post(
             "/api/set_config",
@@ -798,7 +799,9 @@ class TestSetConfigRoute:
         )
         configurator = mock_reflexio.request_context.configurator
         configurator.get_config.return_value = existing
-        configurator.normalize_config_payload.side_effect = Config.model_validate
+        configurator.normalize_config_payload.side_effect = lambda payload, **_: (
+            Config.model_validate(payload)
+        )
         mock_reflexio.set_config.return_value = SetConfigResponse(
             success=True, msg="Configuration set successfully"
         )
@@ -874,6 +877,35 @@ class TestSetConfigRoute:
         saved = Config.model_validate(mock_reflexio.set_config.call_args.args[0])
         assert saved.llm_config is None
 
+    def test_legacy_explicit_switch_and_null_model_block_clear_other_roles(
+        self, client, patched_reflexio, mock_reflexio, tmp_path
+    ):
+        existing = Config(
+            storage_config=StorageConfigSQLite(),
+            llm_config=LLMConfig(
+                should_run_model_name="openai/original",
+                generation_model_name="openai/generator",
+                evaluation_model_name="anthropic/evaluator",
+            ),
+        )
+        _wire_real_configurator(mock_reflexio, existing, tmp_path)
+
+        response = client.post(
+            "/api/set_config",
+            json={
+                "storage_config": {},
+                "skip_should_run_check": True,
+                "llm_config": None,
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        saved = Config.model_validate(mock_reflexio.set_config.call_args.args[0])
+        assert saved.extraction_eligibility_disabled
+        assert saved.llm_config is not None
+        assert saved.llm_config.evaluation_model_name is None
+        assert saved.llm_config.generation_model_name is None
+
 
 class TestUpdateConfigRoute:
     """Tests for POST /api/update_config (PATCH-style partial update).
@@ -900,11 +932,11 @@ class TestUpdateConfigRoute:
         configurator = MagicMock()
         configurator.get_config.return_value = existing
         configurator.get_org_config.return_value = existing
-        configurator.normalize_config_payload.side_effect = lambda payload: payload
-        configurator.prepare_config_patch.side_effect = lambda partial: (
+        configurator.normalize_config_payload.side_effect = lambda payload, **_: payload
+        configurator.prepare_config_patch.side_effect = lambda partial, **kwargs: (
             Config.model_validate(
                 configurator.normalize_config_payload(
-                    {**existing.model_dump(mode="python"), **partial}
+                    {**existing.model_dump(mode="python"), **partial}, **kwargs
                 )
             )
         )
@@ -938,7 +970,7 @@ class TestUpdateConfigRoute:
         assert merged.storage_config == existing.storage_config
         configurator = mock_reflexio.request_context.configurator
         configurator.prepare_config_patch.assert_called_once_with(
-            {"profile_window_size": 25}
+            {"profile_window_size": 25}, legacy_eligibility=True
         )
 
         # Cache invalidated on success.
@@ -1001,8 +1033,8 @@ class TestUpdateConfigRoute:
         self._wire_mock(mock_reflexio, existing)
         configurator = mock_reflexio.request_context.configurator
         # Exercise the shared production merge rather than the mock's copy of it.
-        configurator.prepare_config_patch.side_effect = lambda partial: (
-            BaseConfigurator.prepare_config_patch(configurator, partial)
+        configurator.prepare_config_patch.side_effect = lambda partial, **kwargs: (
+            BaseConfigurator.prepare_config_patch(configurator, partial, **kwargs)
         )
 
         with patch(
@@ -1078,6 +1110,22 @@ class TestUpdateConfigRoute:
         }
         mock_reflexio.set_config.assert_not_called()
         mock_invalidate.assert_not_called()
+
+    def test_legacy_default_patch_preserves_an_absent_model_block(
+        self, client, patched_reflexio, mock_reflexio, tmp_path
+    ):
+        existing = self._existing_config()
+        assert existing.llm_config is None
+        _wire_real_configurator(mock_reflexio, existing, tmp_path)
+        configurator = mock_reflexio.request_context.configurator
+
+        response = client.post(
+            "/api/update_config", json={"skip_should_run_check": False}
+        )
+
+        assert response.json() == {"success": True, "msg": "Configuration unchanged"}
+        assert configurator.get_org_config().llm_config is None
+        mock_reflexio.set_config.assert_not_called()
 
     def test_managed_patch_matching_cache_is_persisted(
         self, client, patched_reflexio, mock_reflexio

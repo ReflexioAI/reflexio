@@ -8,7 +8,16 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
-from reflexio.models.config_schema import Config, StorageConfig, StorageConfigTest
+from reflexio.models.config_schema import (
+    Config,
+    LLMConfig,
+    StorageConfig,
+    StorageConfigTest,
+)
+from reflexio.models.config_wire import (
+    decode_legacy_eligibility_write,
+    legacy_eligibility_response,
+)
 from reflexio.server.services.configurator.config_storage import (
     CONFIG_VERSION_PROBE_FAILED,
     ConfigStorage,
@@ -19,31 +28,34 @@ from reflexio.server.services.storage.storage_base import BaseStorage
 
 logger = logging.getLogger(__name__)
 
-# Nested settings that SDKs released before them cannot express. Such a client
-# drops the field when it reads, edits and writes back a config, so an omitted
-# field keeps the saved value; an explicit null still clears it. Current reads
-# omit these only while they are unset (``exclude_if``), so preservation never
-# restores a value a current client saw as cleared.
-PRESERVED_WHEN_OMITTED: tuple[tuple[str, str], ...] = (
-    ("llm_config", "evaluation_model_name"),
-)
 
-
-def preserve_omitted_settings(request: dict[str, Any], saved: Config) -> dict[str, Any]:
-    """Return *request* with saved values for settings it could not express.
-
-    Only a section the request sends as an object is filled in. A request that
-    omits or nulls the whole section replaces it as before.
-    """
-    result = dict(request)
-    for section, field in PRESERVED_WHEN_OMITTED:
-        incoming = request.get(section)
-        if not isinstance(incoming, dict) or field in incoming:
-            continue
-        stored = getattr(getattr(saved, section), field, None)
-        if stored is not None:
-            result[section] = {**incoming, field: stored}
-    return result
+def preserve_omitted_model_settings(
+    request: dict[str, Any], saved_models: LLMConfig | dict[str, Any] | None
+) -> dict[str, Any]:
+    """Preserve model policy that older clients could omit from a settings write."""
+    current = (
+        saved_models.model_dump(mode="python")
+        if isinstance(saved_models, LLMConfig)
+        else saved_models
+    )
+    if not isinstance(current, dict):
+        return dict(request)
+    incoming = request.get("llm_config")
+    overrides: dict[str, Any] = {}
+    if isinstance(incoming, dict) and current.get("evaluation_model_name") is not None:
+        overrides["evaluation_model_name"] = current["evaluation_model_name"]
+    # Older clients could update model settings without writing the separate
+    # eligibility switch. Carry bypass through the same writes after consolidation.
+    if current.get("should_run_model_name") is False and (
+        incoming is None or isinstance(incoming, dict)
+    ):
+        overrides["should_run_model_name"] = False
+        if incoming is None:
+            # A later normalization must still see the whole-block clear.
+            overrides["evaluation_model_name"] = None
+    if overrides:
+        return {**request, "llm_config": {**overrides, **(incoming or {})}}
+    return dict(request)
 
 
 class BaseConfigurator(ABC):
@@ -142,33 +154,77 @@ class BaseConfigurator(ABC):
         if self._retention_changed is not None:
             self._retention_changed()
 
-    def get_config_for_response(self) -> dict[str, Any]:
-        """Return config serialized for API responses."""
-        return self.config.model_dump(mode="json")
+    def get_config_for_response(
+        self, *, legacy_eligibility: bool = False
+    ) -> dict[str, Any]:
+        """Return config serialized for the selected wire format."""
+        snapshot = self.get_org_config()
+        payload = snapshot.model_dump(mode="json")
+        if legacy_eligibility:
+            return legacy_eligibility_response(
+                payload, snapshot._legacy_eligibility_model
+            )
+        return payload
 
     def normalize_config_payload(
-        self, config: dict[str, Any]
+        self, config: dict[str, Any], *, legacy_eligibility: bool = False
     ) -> Config | dict[str, Any]:
         """Normalize raw API config payloads before Pydantic validation.
 
-        Omitted settings listed in ``PRESERVED_WHEN_OMITTED`` keep their saved
-        values, so an older client's full write cannot erase them.
+        Preserve an omitted evaluator or bypass when older clients write config.
         """
-        return preserve_omitted_settings(config, self.get_org_config())
+        saved = self.get_org_config()
+        write = None
+        if legacy_eligibility:
+            config, write = decode_legacy_eligibility_write(config)
+        normalized = preserve_omitted_model_settings(config, saved.llm_config)
+        if write is None:
+            return normalized
+        result = Config.model_validate(normalized)
+        result._legacy_eligibility_write = write
+        return result
 
-    def prepare_config_patch(self, partial: dict[str, Any]) -> Config:
+    def normalize_typed_config_payload(self, config: Config) -> Config:
+        """Preserve write intent for embedded callers passing a Config instance."""
+        models = config.llm_config
+        if isinstance(models, dict):
+            models = LLMConfig.model_validate(models)
+            config = config.model_copy(update={"llm_config": models})
+        if self.get_org_config().extraction_eligibility_disabled and (
+            models is None or "should_run_model_name" not in models.model_fields_set
+        ):
+            preserved = (models or LLMConfig()).model_copy(
+                update={"should_run_model_name": False}
+            )
+            config = config.model_copy(update={"llm_config": preserved})
+        return config
+
+    def prepare_config_patch(
+        self, partial: dict[str, Any], *, legacy_eligibility: bool = False
+    ) -> Config:
         """Prepare a top-level PATCH payload for persistence.
 
         The shared behavior is intentionally shallow: nested config objects are
         replaced wholesale by the caller's partial.
         """
-        existing = self.get_org_config().model_dump(mode="python")
+        saved = self.get_org_config()
+        existing = saved.model_dump(mode="python")
+        write = None
+        if legacy_eligibility:
+            partial, write = decode_legacy_eligibility_write(
+                partial,
+                saved_models=existing.get("llm_config"),
+                saved_model=saved._legacy_eligibility_model,
+                patch=True,
+            )
         normalized = self.normalize_config_payload({**existing, **partial})
-        return (
+        config = (
             normalized
             if isinstance(normalized, Config)
             else Config.model_validate(normalized)
         )
+        config._legacy_eligibility_write = write
+        return config
 
     def get_prompt_bank_paths(self) -> list[Path]:
         """Return additional prompt banks this configurator contributes."""

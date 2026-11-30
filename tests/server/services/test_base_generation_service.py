@@ -489,19 +489,24 @@ class TestFilterConfigByStride:
 
 
 # ===============================
-# Test: _should_run_before_extraction (skip_should_run_check flag)
+# Test: _should_run_before_extraction eligibility model
 # ===============================
 
 
 class TestShouldRunBeforeExtraction:
-    """Tests for the skip_should_run_check config flag in _should_run_before_extraction."""
+    """Tests for the eligibility model in _should_run_before_extraction."""
 
-    def test_skip_should_run_check_bypasses_llm_call(self, llm_client, request_context):
-        """When skip_should_run_check=True, extraction proceeds without LLM check."""
-        from reflexio.models.config_schema import Config
+    def test_disabled_eligibility_model_bypasses_llm_call(
+        self, llm_client, request_context
+    ):
+        """With the eligibility model disabled, proceed without an LLM check."""
+        from reflexio.models.config_schema import Config, LLMConfig
 
-        config = Config(storage_config={"type": "sqlite"}, skip_should_run_check=True)
-        request_context.configurator._config = config
+        config = Config(
+            storage_config={"type": "sqlite"},
+            llm_config=LLMConfig(should_run_model_name=False),
+        )
+        request_context.configurator.set_config(config)
 
         service = ConcreteGenerationService(llm_client, request_context)
         service.service_config = MockServiceConfig(auto_run=True)
@@ -511,12 +516,12 @@ class TestShouldRunBeforeExtraction:
 
         assert result is True
 
-    def test_default_skip_should_run_check_does_not_bypass(self):
-        """When skip_should_run_check=False (default), the flag guard does not fire."""
+    def test_default_model_does_not_bypass_eligibility(self):
+        """Inheriting a model keeps the eligibility check."""
         from reflexio.models.config_schema import Config
 
         config = Config(storage_config={"type": "sqlite"})
-        assert config.skip_should_run_check is False
+        assert config.extraction_eligibility_disabled is False
 
     def test_completely_empty_scoped_batch_is_rejected(
         self, llm_client, request_context, monkeypatch

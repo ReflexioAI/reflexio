@@ -1387,7 +1387,7 @@ def test_profile_dedup_resolves_contradiction(
     NOTE: this grades model judgement, so a failure means the dedup step did
     not let the newer facts win — not that the pipeline is broken. Do not
     silence it by loosening the assertion; that is the signal. (It was
-    intermittent until the fixture pinned ``skip_should_run_check``: the
+    intermittent until the fixture disabled the eligibility model: the
     pre-extraction gate was skipping batch 2 outright, so the stale batch-1
     profile survived a dedup that never ran.)
 

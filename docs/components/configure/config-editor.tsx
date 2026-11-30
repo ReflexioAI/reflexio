@@ -23,6 +23,8 @@ import {
 	WindowingSection,
 } from "./sections";
 
+const CONFIG_FORMAT_HEADERS = { "Reflexio-Config-Format": "eligibility-selector" };
+
 type Status =
 	| { kind: "idle" }
 	| { kind: "loading" }
@@ -52,7 +54,10 @@ export function ConfigEditor() {
 	const fetchConfig = useCallback(
 		async (signal?: AbortSignal): Promise<ReflexioConfig> => {
 			const res = await fetch(`${baseUrl}/api/get_config`, {
-				headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+				headers: {
+					...CONFIG_FORMAT_HEADERS,
+					...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+				},
 				signal,
 			});
 			if (!res.ok) {
@@ -96,6 +101,10 @@ export function ConfigEditor() {
 		const current = ++operation.current;
 		setStatus({ kind: "saving" });
 		try {
+			const eligibilityModel = config.llm_config?.should_run_model_name;
+			if (typeof eligibilityModel === "string" && !eligibilityModel.trim()) {
+				throw new Error("Enter a custom eligibility model or choose another eligibility mode.");
+			}
 			const payload = serializeConfig(config);
 			if (
 				payload.api_key_config?.custom_endpoint &&
@@ -109,6 +118,7 @@ export function ConfigEditor() {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
+					...CONFIG_FORMAT_HEADERS,
 					...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
 				},
 				body: JSON.stringify(payload),

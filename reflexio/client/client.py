@@ -12,7 +12,7 @@ from urllib.parse import urljoin
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, PrivateAttr, ValidationError
 
 from reflexio.defaults import DEFAULT_AGENT_VERSION
 from reflexio.http_tls import tls_verify_from_env
@@ -157,6 +157,12 @@ from reflexio.models.api_schema.stall_state_schema import (
     StallStateResponse,
 )
 from reflexio.models.config_schema import Config, LLMConfig
+from reflexio.models.config_wire import (
+    CONFIG_FORMAT_HEADER,
+    ELIGIBILITY_SELECTOR_FORMAT,
+    LegacyEligibilitySnapshot,
+    canonical_eligibility_response,
+)
 
 from .cache import InMemoryCache
 
@@ -166,6 +172,9 @@ class OfflineTunerConfigResponse(BaseModel):
 
 
 class ConfigResponse(Config):
+    _legacy_eligibility_snapshot: LegacyEligibilitySnapshot | None = PrivateAttr(
+        default=None
+    )
     offline_tuner_config: OfflineTunerConfigResponse | None = None
     model_config = ConfigDict(extra="allow")
 
@@ -1775,6 +1784,8 @@ class ReflexioClient:
             validated = self._convert_to_model(config, Config)
             llm = validated.llm_config
         payload = validated.model_dump(mode="json")
+        if llm is not None and "should_run_model_name" not in llm.model_fields_set:
+            payload["llm_config"].pop("should_run_model_name", None)
         if (
             llm is not None
             and llm.evaluation_model_name is None
@@ -1783,7 +1794,15 @@ class ReflexioClient:
             # The schema omits inactive settings in reads and stored documents.
             # This is a write instruction, so preserve the intended reset.
             payload["llm_config"]["evaluation_model_name"] = None
-        return self._make_request("POST", "/api/set_config", json=payload)
+        if isinstance(config, ConfigResponse) and config._legacy_eligibility_snapshot:
+            legacy_payload = config._legacy_eligibility_snapshot.encode_save(payload)
+            return self._make_request("POST", "/api/set_config", json=legacy_payload)
+        return self._make_request(
+            "POST",
+            "/api/set_config",
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
+            json=payload,
+        )
 
     def update_config(self, partial: dict) -> dict:
         """Apply a partial (PATCH-style) update to the org config.
@@ -1812,7 +1831,12 @@ class ReflexioClient:
             raise TypeError(
                 f"update_config requires a dict, got {type(partial).__name__}"
             )
-        return self._make_request("POST", "/api/update_config", json=partial)
+        return self._make_request(
+            "POST",
+            "/api/update_config",
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
+            json=partial,
+        )
 
     def list_retrieval_experiments(self) -> RetrievalExperimentListResponse:
         """List the active and historical user-level retrieval experiments."""
@@ -1865,8 +1889,12 @@ class ReflexioClient:
         response = self._make_request(
             "GET",
             "/api/get_config",
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
         )
-        return ConfigResponse(**response)
+        payload, legacy_snapshot = canonical_eligibility_response(response)
+        config = ConfigResponse.model_validate(payload)
+        config._legacy_eligibility_snapshot = legacy_snapshot
+        return config
 
     def invalidate_cache(self, org_id: str | None = None) -> dict:
         """Explicitly evict the server-side per-org Reflexio cache entry.

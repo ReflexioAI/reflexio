@@ -40,6 +40,59 @@ def test_client_get_config_accepts_unknown_overlay(mock_session_class) -> None:
 
 
 @patch("reflexio.client.client.httpx.Client")
+def test_current_sdk_reads_legacy_bypass_without_exposing_the_old_switch(mock_session):
+    session = mock_session.return_value
+    session.request.return_value = _json_response(
+        {
+            "storage_config": None,
+            "llm_config": {"should_run_model_name": "openai/dormant"},
+            "skip_should_run_check": True,
+        }
+    )
+    config = ReflexioClient(
+        api_key="test", url_endpoint="http://localhost"
+    ).get_config()
+
+    assert config.extraction_eligibility_disabled
+    assert "skip_should_run_check" not in config.model_dump()
+    assert (
+        session.request.call_args.kwargs["headers"]["Reflexio-Config-Format"]
+        == "eligibility-selector"
+    )
+
+
+@pytest.mark.parametrize("reset", [False, True])
+@patch("reflexio.client.client.httpx.Client")
+def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset):
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response(
+            {
+                "storage_config": None,
+                "llm_config": {"should_run_model_name": "openai/dormant"},
+                "skip_should_run_check": True,
+            }
+        ),
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    config = client.get_config()
+    config.profile_window_size = 25
+    assert config.llm_config is not None
+    if reset:
+        config.llm_config.should_run_model_name = None
+
+    assert client.set_config(config)["success"]
+    request = session.request.call_args.kwargs
+    assert "Reflexio-Config-Format" not in request["headers"]
+    assert request["json"]["skip_should_run_check"] is not reset
+    assert request["json"]["llm_config"]["should_run_model_name"] == (
+        None if reset else "openai/dormant"
+    )
+    assert request["json"]["profile_window_size"] == 25
+
+
+@patch("reflexio.client.client.httpx.Client")
 def test_client_get_config_types_offline_tuner_overlay(mock_session_class) -> None:
     mock_session = MagicMock()
     mock_session_class.return_value = mock_session
@@ -89,7 +142,7 @@ def test_client_set_config_does_not_send_response_overlay(mock_session_class) ->
 @pytest.mark.parametrize("shape", ["raw", "typed", "mixed", "copied"])
 @pytest.mark.parametrize("explicit", [False, True])
 @patch("reflexio.client.client.httpx.Client")
-def test_set_config_distinguishes_evaluator_reset_from_omission(
+def test_set_config_distinguishes_model_resets_from_omission(
     mock_session_class, shape, explicit
 ):
     client = ReflexioClient(api_key="test_key", url_endpoint="http://localhost:8000")
@@ -98,6 +151,7 @@ def test_set_config_distinguishes_evaluator_reset_from_omission(
     llm: dict[str, str | None] = {"generation_model_name": "openai/gpt-4o"}
     if explicit:
         llm["evaluation_model_name"] = None
+        llm["should_run_model_name"] = None
     raw: dict[str, object] = {"storage_config": None, "llm_config": llm}
 
     if shape == "mixed":
@@ -111,5 +165,7 @@ def test_set_config_distinguishes_evaluator_reset_from_omission(
 
     sent = session.request.call_args.kwargs["json"]["llm_config"]
     assert ("evaluation_model_name" in sent) is explicit
+    assert ("should_run_model_name" in sent) is explicit
     if explicit:
         assert sent["evaluation_model_name"] is None
+        assert sent["should_run_model_name"] is None

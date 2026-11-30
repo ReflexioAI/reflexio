@@ -115,7 +115,7 @@ class ShouldRunPrecheckMixin(Generic[TExtractorConfig, TGenerationServiceConfig]
 
         if self._skip_eligibility_check():
             logger.info(
-                "skip_should_run_check is enabled for %s, bypassing pre-extraction check",
+                "Eligibility model is bypassed for %s",
                 self._get_service_name(),
             )
             return True
@@ -331,7 +331,7 @@ class ShouldRunPrecheckMixin(Generic[TExtractorConfig, TGenerationServiceConfig]
         if frozen_skip is not None:
             return bool(frozen_skip)
         root_config = self.request_context.configurator.get_config()
-        return root_config is not None and root_config.skip_should_run_check
+        return root_config is not None and root_config.extraction_eligibility_disabled
 
     def _resolve_should_run_model(self) -> str:
         """
@@ -348,8 +348,16 @@ class ShouldRunPrecheckMixin(Generic[TExtractorConfig, TGenerationServiceConfig]
         llm_config = root_config.llm_config if root_config else None
         api_key_config = root_config.api_key_config if root_config else None
 
+        # The legacy override preserves routing for admitted work and selection
+        # of the compatibility adapter. A new, explicit model takes precedence.
+        legacy_model = (
+            root_config._legacy_eligibility_model
+            if root_config and root_config.extraction_eligibility_disabled
+            else None
+        )
         return resolve_model_name(
             ModelRole.SHOULD_RUN,
+            config_override=legacy_model,
             llm_config=llm_config,
             api_key_config=api_key_config,
         )

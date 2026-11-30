@@ -1749,6 +1749,32 @@ need their historical launcher contract and do not use the workload role to
 select this child. This SDK foundation alone claims no configuration reduction.
 
 
+### Extraction eligibility
+
+Set `llm_config.should_run_model_name` to a model name to select the extraction
+eligibility model, `null` to inherit the default, or JSON `false` to skip the
+check. Manual and forced extraction keep their existing behavior. Windows
+queued before a policy change retain the eligibility decision made at admission.
+
+Clearing the LLM settings block clears the other model overrides and retains a
+saved bypass. Set the eligibility selector itself to `null` to resume the
+default check.
+
+Use `Reflexio-Config-Format: eligibility-selector` with the settings HTTP
+endpoints for the selector representation. Existing clients continue to read
+and write the legacy switch through the same endpoints. The legacy spelling
+is accepted by the HTTP compatibility path and rejected by the canonical
+policy schema. A full SDK save of the configuration returned by a pre-upgrade
+server uses that server's format.
+
+Local file generation18 replaces the old `skip_should_run_check` field. Launch
+through normal preparation or use `reflexio config upgrade-file` to convert a
+saved file while keeping the source. Preparation retains a historical custom
+model for older queued work outside the editable settings. An explicit full
+replacement of an older file also retains its original bytes. Storage-only
+edits require startup preparation first. Use the preserved original file when
+returning to an earlier SDK.
+
 ### Custom gateway model authority
 
 Custom endpoint configuration contains only `api_key` and `api_base`. Select

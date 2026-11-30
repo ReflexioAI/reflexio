@@ -46,7 +46,7 @@ export interface APIKeyConfig {
 }
 
 export interface LLMConfig {
-	should_run_model_name: string | null;
+	should_run_model_name: string | false | null;
 	generation_model_name: string | null;
 	evaluation_model_name?: string | null;
 	embedding_model_name: string | null;
@@ -201,7 +201,9 @@ export function hydrateConfig(raw: unknown): ReflexioConfig {
 	const incoming = raw as Partial<ReflexioConfig>;
 	const rawConfig = raw as Record<string, unknown>;
 	if (
-		["window_size", "stride_size"].some((key) => Object.hasOwn(rawConfig, key)) ||
+		["window_size", "stride_size", "skip_should_run_check"].some((key) =>
+			Object.hasOwn(rawConfig, key),
+		) ||
 		["profile_extractor_config", "user_playbook_extractor_config"].some((key) => {
 			const extractor = rawConfig[key];
 			return (
@@ -223,9 +225,14 @@ export function hydrateConfig(raw: unknown): ReflexioConfig {
 			"This server uses the retired custom endpoint model setting. Upgrade its saved configuration and reload before editing.",
 		);
 	}
+	const models = incoming.llm_config;
+	const eligibility = models?.should_run_model_name;
 	return {
 		...base,
 		...incoming,
+		...(models && typeof eligibility === "string" && !eligibility.trim()
+			? { llm_config: { ...models, should_run_model_name: null } }
+			: {}),
 		agent_success_config: incoming.agent_success_config ?? null,
 	};
 }
@@ -290,14 +297,19 @@ export function serializeConfig(config: ReflexioConfig) {
 		const evaluationModel = clean(evaluation_model_name);
 		const out: LLMConfig = {
 			...otherModels,
-			...(evaluationModel != null ? { evaluation_model_name: evaluationModel } : {}),
-			should_run_model_name: clean(llm.should_run_model_name),
+			...(evaluation_model_name !== undefined ? { evaluation_model_name: evaluationModel } : {}),
+			// A null selector explicitly re-enables the default check.
+			should_run_model_name: llm.should_run_model_name,
 			generation_model_name: clean(llm.generation_model_name),
 			embedding_model_name: clean(llm.embedding_model_name),
 			pre_retrieval_model_name: clean(llm.pre_retrieval_model_name),
 			generation_timeout_seconds: clean(llm.generation_timeout_seconds),
 		};
-		return Object.values(out).some((v) => v !== null) ? out : null;
+		return Object.values(out).some((v) => v != null) ||
+			llm.should_run_model_name === null ||
+			evaluation_model_name !== undefined
+			? out
+			: null;
 	};
 
 	const cleanExtractor = <

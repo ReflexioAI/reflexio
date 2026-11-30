@@ -2,7 +2,10 @@ from typing import Any
 
 from reflexio.lib._base import ReflexioBase
 from reflexio.models.api_schema.retriever_schema import SetConfigResponse
-from reflexio.models.config_schema import Config, StorageConfigManagedSupabase
+from reflexio.models.config_schema import (
+    Config,
+    StorageConfigManagedSupabase,
+)
 from reflexio.server.services.configurator.config_storage import (
     ConfigVersionProbe,
     ConfigWriteConflictError,
@@ -28,6 +31,9 @@ class ConfigMixin(ReflexioBase):
                     if isinstance(normalized, Config)
                     else Config(**normalized)
                 )
+
+            else:
+                config = configurator.normalize_typed_config_payload(config)
 
             # Validate storage connection before setting config.
             # If no storage_config provided, or the caller round-tripped the
@@ -81,12 +87,12 @@ class ConfigMixin(ReflexioBase):
             )
 
     def get_config(self) -> Config:
-        """Get configuration for the organization.
+        """Get a copy of the configuration for the organization.
 
         Returns:
             Config: The current configuration
         """
-        return self.request_context.configurator.get_config()
+        return self.request_context.configurator.get_config().model_copy(deep=True)
 
     def loaded_config_version(self) -> ConfigVersionProbe:
         """Return the revision captured before this instance loaded its config.

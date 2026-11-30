@@ -14,10 +14,11 @@ from reflexio.cli import run_services
 from reflexio.cli.bootstrap_config import default_config_path
 from reflexio.config_document import decode_config_document
 from reflexio.config_file import (
-    FILE_FORMAT_VERSION,
+    PROFILE_EXECUTION_POLICY_VERSION,
     LocalConfigFile,
     encode_local_config_document,
 )
+from reflexio.models.config_schema import StorageConfigSQLite
 
 
 @pytest.fixture
@@ -343,8 +344,10 @@ def test_default_sqlite_path_scan_is_startup_recovery(monkeypatch, tmp_path, cap
 
 
 @pytest.mark.parametrize("database_present", [True, False])
-def test_embedded_preparation_preserves_an_existing_sqlite_binding(
-    saved_local_config, monkeypatch, database_present
+@pytest.mark.parametrize("launcher", ["embedded", "cli", "cli-explicit", "module"])
+@pytest.mark.parametrize("tagged", [True, False])
+def test_preparation_preserves_an_existing_sqlite_binding(
+    saved_local_config, monkeypatch, database_present, launcher, tagged
 ):
     from reflexio.local_instance import (
         LocalInstanceError,
@@ -359,7 +362,11 @@ def test_embedded_preparation_preserves_an_existing_sqlite_binding(
         pass
     config_path = default_config_path()
     original = json.loads(config_path.read_text())
-    original["_reflexio_config_file"]["version"] = FILE_FORMAT_VERSION - 1
+    original["_reflexio_config_file"]["version"] = PROFILE_EXECUTION_POLICY_VERSION
+    original["skip_should_run_check"] = True
+    original["llm_config"] = {"should_run_model_name": "openai/retained"}
+    if not tagged:
+        original["storage_config"].pop("type")
     historical = json.dumps(original)
     config_path.write_text(historical)
     inode = db_path.stat().st_ino
@@ -373,19 +380,51 @@ def test_embedded_preparation_preserves_an_existing_sqlite_binding(
         run_services, "run_services", lambda *args, **_kwargs: launches.append(args)
     )
 
+    def launch():
+        if launcher == "embedded":
+            run_services.start_embedded_backend(host="127.0.0.1", port=port)
+        elif launcher == "module":
+            from reflexio.server import __main__ as server_main
+
+            monkeypatch.setattr(
+                server_main.uvicorn,
+                "run",
+                lambda *args, **_kwargs: launches.append(args),
+            )
+            server_main.main(["--host", "127.0.0.1", "--port", str(port)])
+        else:
+            args = [
+                "--only",
+                "backend",
+                "--backend-host",
+                "127.0.0.1",
+                "--backend-port",
+                str(port),
+                "--no-reload",
+                "--workers",
+                "1",
+            ]
+            run_services.execute(
+                run_services._build_run_services_parser().parse_args(args),
+                storage="sqlite" if launcher == "cli-explicit" else None,
+            )
+
     if not database_present:
         with pytest.raises(LocalInstanceError):
-            run_services.start_embedded_backend(host="127.0.0.1", port=port)
+            launch()
         assert config_path.read_text() == historical
+        assert not (config_path.parent / ".config-migrations").exists()
         assert not launches
         return
-    run_services.start_embedded_backend(host="127.0.0.1", port=port)
 
+    launch()
     assert len(launches) == 1
     assert db_path.stat().st_ino == inode
-    assert LocalConfigFile(config_path).read_document()["storage_config"][
-        "db_path"
-    ] == str(db_path)
+    config = LocalConfigFile(config_path).read_config()
+    assert isinstance(config.storage_config, StorageConfigSQLite)
+    assert config.storage_config.db_path == str(db_path)
+    assert config.extraction_eligibility_disabled
+    assert config._legacy_eligibility_model == "openai/retained"
 
 
 @pytest.mark.parametrize(
@@ -484,6 +523,7 @@ def test_ordinary_restart_preserves_database_and_unrelated_raw_fields(
     assert logical["storage_config"] == before["storage_config"]
     expected = dict(before)
     expected.pop("playbook_optimizer_config")
+    assert expected.pop("skip_should_run_check") is False
     floor = dict(expected["retrieval_floor"])
     assert floor.pop("enabled") is False
     assert floor.pop("pool_size") == 30

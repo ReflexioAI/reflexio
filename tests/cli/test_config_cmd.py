@@ -229,11 +229,16 @@ class TestConfigUpdate:
         ):
             result = runner.invoke(
                 cli_app,
-                ["config", "update", "--field", "skip_should_run_check=:json:true"],
+                [
+                    "config",
+                    "update",
+                    "--field",
+                    "llm_config.should_run_model_name=:json:false",
+                ],
             )
         assert result.exit_code == 0, result.output
         mock_client.update_config.assert_called_once_with(
-            {"skip_should_run_check": True}
+            {"llm_config": {"should_run_model_name": False}}
         )
 
     def test_field_dotted_path_one_level(self, runner: CliRunner, cli_app) -> None:
