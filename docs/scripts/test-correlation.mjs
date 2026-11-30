@@ -355,8 +355,14 @@ for (const evaluationModel of [undefined, null, " "]) {
 		...gatewayConfig,
 		llm_config: { ...gatewayConfig.llm_config, evaluation_model_name: evaluationModel },
 	});
-	assert.equal("evaluation_model_name" in inherited.llm_config, false);
+	assert.equal("evaluation_model_name" in inherited.llm_config, evaluationModel !== undefined);
+	if (evaluationModel !== undefined) assert.equal(inherited.llm_config.evaluation_model_name, null);
 }
+const evaluatorOnly = configSchema.hydrateConfig({
+	llm_config: { should_run_model_name: null, evaluation_model_name: "openai/judge" },
+});
+evaluatorOnly.llm_config.evaluation_model_name = null;
+assert.equal(configSchema.serializeConfig(evaluatorOnly).llm_config.evaluation_model_name, null);
 assert.equal(gatewaySaved.llm_config.should_run_model_name, "openai/check");
 for (const eligibility of [false, "off", null]) {
 	const selected = configSchema.hydrateConfig({

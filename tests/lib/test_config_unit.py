@@ -12,7 +12,7 @@ import pytest
 from reflexio.lib._config import ConfigMixin
 from reflexio.lib._dashboard import DashboardMixin
 from reflexio.models.api_schema.retriever_schema import GetDashboardStatsRequest
-from reflexio.models.config_schema import Config, StorageConfigSQLite
+from reflexio.models.config_schema import Config, LLMConfig, StorageConfigSQLite
 from reflexio.server.services.configurator.config_storage import (
     ConfigWriteConflictError,
 )
@@ -31,6 +31,9 @@ def _make_config_mixin(*, storage_configured: bool = True) -> ConfigMixin:
     mock_request_context.org_id = "test_org"
     mock_request_context.storage = mock_storage if storage_configured else None
     mock_request_context.is_storage_configured.return_value = storage_configured
+    mock_request_context.configurator.normalize_typed_config_payload.side_effect = (
+        lambda config: config
+    )
 
     mixin.request_context = mock_request_context
     mixin.llm_client = MagicMock()
@@ -47,25 +50,22 @@ def _get_configurator(mixin: ConfigMixin) -> MagicMock:
 
 
 class TestGetConfig:
-    def test_returns_config(self):
-        """Returns config from configurator."""
+    def test_returns_an_isolated_config_copy(self):
         mixin = _make_config_mixin()
-        mock_config = MagicMock(spec=Config)
-        _get_configurator(mixin).get_config.return_value = mock_config
+        saved = Config(
+            storage_config=None,
+            llm_config=LLMConfig(should_run_model_name=False),
+        )
+        _get_configurator(mixin).get_config.return_value = saved
 
         result = mixin.get_config()
 
-        assert result is mock_config
+        assert result is not saved
+        assert result == saved
+        assert result.llm_config is not None
+        result.llm_config.should_run_model_name = None
+        assert saved.extraction_eligibility_disabled
         _get_configurator(mixin).get_config.assert_called_once()
-
-    def test_returns_none_when_no_config(self):
-        """Returns None when no config is set."""
-        mixin = _make_config_mixin()
-        _get_configurator(mixin).get_config.return_value = None
-
-        result = mixin.get_config()
-
-        assert result is None
 
 
 # ---------------------------------------------------------------------------

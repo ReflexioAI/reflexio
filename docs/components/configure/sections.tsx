@@ -388,7 +388,6 @@ function emptyLlm(): LLMConfig {
 	return {
 		should_run_model_name: null,
 		generation_model_name: null,
-		evaluation_model_name: null,
 		embedding_model_name: null,
 		pre_retrieval_model_name: null,
 		// Deliberately absent from LLM_FIELDS: those render text inputs and hand

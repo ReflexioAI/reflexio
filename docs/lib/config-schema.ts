@@ -297,7 +297,7 @@ export function serializeConfig(config: ReflexioConfig) {
 		const evaluationModel = clean(evaluation_model_name);
 		const out: LLMConfig = {
 			...otherModels,
-			...(evaluationModel != null ? { evaluation_model_name: evaluationModel } : {}),
+			...(evaluation_model_name !== undefined ? { evaluation_model_name: evaluationModel } : {}),
 			// A null selector explicitly re-enables the default check.
 			should_run_model_name: llm.should_run_model_name,
 			generation_model_name: clean(llm.generation_model_name),
@@ -305,7 +305,9 @@ export function serializeConfig(config: ReflexioConfig) {
 			pre_retrieval_model_name: clean(llm.pre_retrieval_model_name),
 			generation_timeout_seconds: clean(llm.generation_timeout_seconds),
 		};
-		return Object.values(out).some((v) => v != null) || llm.should_run_model_name === null
+		return Object.values(out).some((v) => v != null) ||
+			llm.should_run_model_name === null ||
+			evaluation_model_name !== undefined
 			? out
 			: null;
 	};
