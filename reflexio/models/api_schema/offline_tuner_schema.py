@@ -47,6 +47,26 @@ class OfflineTunerRunResponse(BaseModel):
     job_id: int | None = None
 
 
+class OfflineTunerRefusalDetail(BaseModel):
+    """Why a tuner route refused. Extra keys carry structured context.
+
+    ``code`` is one of ``offline_tuner_disabled``, ``attempt_already_running``,
+    ``needs_embeddings``, ``tuner_not_composed``, ``evidence_not_eligible``,
+    ``admission_timed_out`` or ``learning_held``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    code: str
+    message: str
+
+
+class OfflineTunerRefusal(BaseModel):
+    """409 body of a refused tuner request."""
+
+    detail: OfflineTunerRefusalDetail
+
+
 class OfflineTunerRunningAttempt(BaseModel):
     """An attempt holding a live lease right now."""
 

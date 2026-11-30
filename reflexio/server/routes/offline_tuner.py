@@ -28,6 +28,7 @@ from fastapi import (
 from reflexio.models.api_schema.offline_tuner_schema import (
     OfflineTunerConfigRequest,
     OfflineTunerConfigResponse,
+    OfflineTunerRefusal,
     OfflineTunerRunningAttempt,
     OfflineTunerRunRequest,
     OfflineTunerRunResponse,
@@ -100,6 +101,13 @@ def _request_started() -> float:
     status_code=status.HTTP_202_ACCEPTED,
     response_model=OfflineTunerRunResponse,
     response_model_exclude_none=True,
+    responses={
+        200: {
+            "model": OfflineTunerRunResponse,
+            "description": "queue_empty: every playbook had its turn today.",
+        },
+        409: {"model": OfflineTunerRefusal, "description": "Refused; nothing ran."},
+    },
 )
 def run_offline_tuner(
     body: OfflineTunerRunRequest,
@@ -192,7 +200,11 @@ def get_offline_tuner_status(
     )
 
 
-@router.put("/config", response_model=OfflineTunerConfigResponse)
+@router.put(
+    "/config",
+    response_model=OfflineTunerConfigResponse,
+    responses={409: {"model": OfflineTunerRefusal}},
+)
 def set_offline_tuner_switch(
     body: OfflineTunerConfigRequest,
     context: RequestContext = Depends(get_local_tuner_context),  # noqa: B008

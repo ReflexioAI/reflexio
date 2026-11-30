@@ -4263,6 +4263,29 @@ export interface components {
             enabled: boolean;
         };
         /**
+         * OfflineTunerRefusal
+         * @description 409 body of a refused tuner request.
+         */
+        OfflineTunerRefusal: {
+            detail: components["schemas"]["OfflineTunerRefusalDetail"];
+        };
+        /**
+         * OfflineTunerRefusalDetail
+         * @description Why a tuner route refused. Extra keys carry structured context.
+         *
+         *     ``code`` is one of ``offline_tuner_disabled``, ``attempt_already_running``,
+         *     ``needs_embeddings``, ``tuner_not_composed``, ``evidence_not_eligible``,
+         *     ``admission_timed_out`` or ``learning_held``.
+         */
+        OfflineTunerRefusalDetail: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
          * OfflineTunerRunRequest
          * @description Which tuner one run-now request starts.
          */
@@ -9802,6 +9825,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description queue_empty: every playbook had its turn today. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRunResponse"];
+                };
+            };
             /** @description Successful Response */
             202: {
                 headers: {
@@ -9809,6 +9841,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OfflineTunerRunResponse"];
+                };
+            };
+            /** @description Refused; nothing ran. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
                 };
             };
             /** @description Validation Error */
@@ -9862,6 +9903,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OfflineTunerConfigResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
                 };
             };
             /** @description Validation Error */
