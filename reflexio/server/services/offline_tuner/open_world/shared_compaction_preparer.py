@@ -136,9 +136,14 @@ def prepare_shared_evidence(
     before_call: Callable[[], None],
     now: Callable[[], int],
     model: str,
-    project_id: str,
+    project_id: str | Callable[[], str],
 ) -> RehydratedEvidence:
-    """Prepare frozen originals with job-local, non-refundable dispatch receipts."""
+    """Prepare frozen originals with job-local, non-refundable dispatch receipts.
+
+    ``project_id`` scopes the compaction checkpoints. A callable is asked only
+    once evidence actually needs compressing, so a small attempt that passes
+    through unchanged never resolves a project.
+    """
     before_call()
     frozen = freeze.frozen
     if frozen.claim is None or pipeline.compaction_generation_client is None:
@@ -195,6 +200,8 @@ def prepare_shared_evidence(
         for index, session in enumerate(data.sessions)
     ]
     context = verified_native_context(model)
+    if callable(project_id):
+        project_id = project_id()
     for position, index in enumerate(pending):
         original = data.sessions[index]
         before_call()

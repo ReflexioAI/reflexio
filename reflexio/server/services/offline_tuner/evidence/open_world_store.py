@@ -130,7 +130,16 @@ class OpenWorldEvidenceBundleStore:
         owner: str,
         lease_seconds: int,
         now: int,
+        *,
+        shared_compaction: bool = True,
     ) -> FrozenOpenWorldEvidence:
+        """Freeze ``selection`` into a claimed job and its evidence artifact.
+
+        ``shared_compaction`` marks the job for the shared session-compaction
+        protocol, whose preparation and consumer admission price requests
+        against the generation route's verified context. A route that owns
+        its own context (a host CLI) freezes without it.
+        """
         if type(selection) is not OpenWorldEvidenceSelection:
             raise TypeError("selection must be an OpenWorldEvidenceSelection")
         if not owner.strip():
@@ -151,7 +160,7 @@ class OpenWorldEvidenceBundleStore:
             target_kind="user_playbook",
             target_id=bundle.target.user_playbook_id,
             metadata_json=self._metadata_json(
-                bundle, subject_epochs, shared_compaction=True
+                bundle, subject_epochs, shared_compaction=shared_compaction
             ),
             discovery_key=discovery_key,
             attempt_key=attempt_key,
