@@ -113,14 +113,7 @@ class ShouldRunPrecheckMixin(Generic[TExtractorConfig, TGenerationServiceConfig]
         if getattr(self.service_config, "force_extraction", False):
             return True
 
-        # Skip if org config disables the pre-extraction check
-        root_config = self.request_context.configurator.get_config()
-        skip_check = getattr(self, "_window_skip_should_run", None)
-        if (
-            skip_check
-            if skip_check is not None
-            else (root_config and root_config.skip_should_run_check)
-        ):
+        if self._skip_eligibility_check():
             logger.info(
                 "skip_should_run_check is enabled for %s, bypassing pre-extraction check",
                 self._get_service_name(),
@@ -331,6 +324,14 @@ class ShouldRunPrecheckMixin(Generic[TExtractorConfig, TGenerationServiceConfig]
             dict: Extra kwargs to pass to get_last_k_interactions_grouped
         """
         return {}
+
+    def _skip_eligibility_check(self) -> bool:
+        """Use the admitted window decision, or live policy for an unbound run."""
+        frozen_skip = getattr(self, "_window_skip_should_run", None)
+        if frozen_skip is not None:
+            return bool(frozen_skip)
+        root_config = self.request_context.configurator.get_config()
+        return root_config is not None and root_config.skip_should_run_check
 
     def _resolve_should_run_model(self) -> str:
         """
