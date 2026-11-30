@@ -200,6 +200,7 @@ class BaseConfigurator(ABC):
     def normalize_typed_config_payload(self, config: Config) -> Config:
         """Preserve write intent for embedded callers passing a Config instance."""
         if config._normalized_full_settings:
+            config._normalized_full_settings = False
             return config
         models = config.llm_config
         if isinstance(models, dict):

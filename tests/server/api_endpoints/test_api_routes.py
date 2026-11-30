@@ -912,6 +912,12 @@ class TestSetConfigRoute:
         assert saved.extraction_eligibility_disabled is not legacy
         if legacy:
             assert saved.llm_config is None
+            revised = saved.model_copy(
+                update={"llm_config": {"generation_model_name": "openai/generator"}}
+            )
+            normalized = configurator.normalize_typed_config_payload(revised)
+            assert normalized.extraction_eligibility_disabled
+            assert normalized.llm_config.generation_model_name == "openai/generator"
 
     def test_legacy_explicit_switch_and_null_model_block_clear_other_roles(
         self, client, patched_reflexio, mock_reflexio, tmp_path
