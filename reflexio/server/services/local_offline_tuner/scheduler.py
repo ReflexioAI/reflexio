@@ -66,23 +66,25 @@ class LocalTunerStep:
 
     Attributes:
         name (str): Stable label for logs and tick results.
-        run (Callable[[Any, int, Callable[[], bool]], runner.LocalTunerTickResult]):
-            Takes one turn for ``(context, now, stop_requested)`` through the
+        run (Callable[[Any, Callable[[], bool]], runner.LocalTunerTickResult]):
+            Takes one turn for ``(context, stop_requested)`` through the
             runner's admission, and returns what it did; a refusal is a
-            result, not an exception. ``stop_requested`` must reach the
+            result, not an exception. The runner reads its own clock at
+            freeze time, so the frozen instant and the UTC day its progress
+            record is charged to agree. ``stop_requested`` must reach the
             runner's pre-dispatch check, so a stopping scheduler starts no
             further model call.
     """
 
     name: str
-    run: Callable[[Any, int, Callable[[], bool]], runner.LocalTunerTickResult]
+    run: Callable[[Any, Callable[[], bool]], runner.LocalTunerTickResult]
 
 
 def _playbook_turn(
-    context: Any, now: int, stop_requested: Callable[[], bool]
+    context: Any, stop_requested: Callable[[], bool]
 ) -> runner.LocalTunerTickResult:
     return runner.run_local_offline_tuner_once(
-        context, tuner="playbook", now=now, stop_requested=stop_requested
+        context, tuner="playbook", stop_requested=stop_requested
     )
 
 
@@ -154,7 +156,8 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
             request context; called once per tick so a reloaded configuration
             or storage is picked up.
         steps (Sequence[LocalTunerStep]): The tuners, in turn order.
-        clock (Callable[[], float]): Unix-seconds clock; injectable for tests.
+        clock (Callable[[], float]): Unix-seconds clock the retention window is
+            measured from; injectable for tests.
     """
 
     def __init__(
@@ -191,13 +194,9 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
         try:
             context = self._context_provider()
             enabled = runner.offline_tuner_enabled(context)
-            # Read again after loading: the queue and progress records take
-            # their UTC day from the storage clock at admission, so the
-            # freeze's instant must not be one taken before a slow load.
-            now = int(self._clock())
             for step in self._steps if enabled else ():
                 unit = step.name
-                result = step.run(context, now, self._stop_event.is_set)
+                result = step.run(context, self._stop_event.is_set)
                 taken.append((step.name, result))
                 if started_attempt(result):
                     break

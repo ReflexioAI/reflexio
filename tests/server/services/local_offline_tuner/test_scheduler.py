@@ -65,9 +65,9 @@ class _Step:
         self.calls: list[tuple[Any, int]] = []
 
     def __call__(
-        self, context: Any, now: int, stop_requested: Any
+        self, context: Any, stop_requested: Any
     ) -> runner.LocalTunerTickResult:
-        self.calls.append((context, now))
+        self.calls.append(context)
         self.stop_requested = stop_requested
         if isinstance(self.result, BaseException):
             raise self.result
@@ -130,7 +130,7 @@ def test_a_tick_admits_at_most_one_attempt(reports: dict[str, list[Any]]) -> Non
     # An empty queue does not spend the tick; the first attempt does.
     assert [name for name, _ in tick.steps] == ["playbook", "profile"]
     assert later.calls == []
-    assert empty.calls == [(context, NOW)] and frozen.calls == [(context, NOW)]
+    assert empty.calls == [context] and frozen.calls == [context]
     assert tick.retained == 2 and tick.failed == ()
     assert reports["success"] == [
         "local-tuner-attempt:local",
@@ -262,3 +262,23 @@ def test_each_step_receives_the_schedulers_stop_signal() -> None:
     assert step.stop_requested() is False
     tuner.stop()
     assert step.stop_requested() is True
+
+
+def test_the_playbook_step_lets_the_runner_read_the_freeze_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def run_once(context: Any, **kwargs: Any) -> runner.LocalTunerTickResult:
+        seen.append(kwargs)
+        return EMPTY
+
+    monkeypatch.setattr(runner, "run_local_offline_tuner_once", run_once)
+    stop = lambda: False  # noqa: E731
+
+    (playbook,) = scheduler.LOCAL_TUNER_STEPS
+    playbook.run(_context(), stop)
+
+    # No instant from the tick: the freeze samples its own clock after the
+    # embedding preflight, on the same UTC day its progress record is charged.
+    assert seen == [{"tuner": "playbook", "stop_requested": stop}]
