@@ -620,6 +620,33 @@ def test_switch_off_during_embedding_capacity_wait_sends_nothing(h: Harness) -> 
     assert h.store.finished[0]["outcome"] == "failed"
 
 
+def test_switch_off_while_the_probe_waits_sends_nothing(h: Harness) -> None:
+    sent: list[str] = []
+
+    def embed(text: str) -> list[float]:
+        h.switch_off()  # while the transport waited for a provider slot
+        admit_external_compute()
+        sent.append(text)
+        return list(VECTOR)
+
+    h.embed = embed
+
+    result = h.run()
+
+    assert (result.outcome, result.refusal) == ("refused", "offline_tuner_disabled")
+    assert sent == [] and h.store.reserved == []
+
+
+def test_the_clients_output_cap_is_sent(h: Harness) -> None:
+    h.client = LiteLLMClient(LiteLLMConfig(model=h.route.model, max_tokens=321))
+    h.replies.append(PRESERVE)
+
+    h.run()
+
+    (params,) = h.calls
+    assert params["max_tokens"] == 321
+
+
 def test_correction_without_a_vector_fails(h: Harness) -> None:
     vectors = [list(VECTOR), []]
     h.embed = lambda _text: vectors.pop(0)

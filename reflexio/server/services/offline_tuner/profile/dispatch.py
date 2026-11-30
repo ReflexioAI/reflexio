@@ -303,8 +303,19 @@ def _prepare(
         )
     except ValueError:
         return ProfileTuningDispatchResult("refused", "not_eligible")
-    if not _embeddings_serve(embed):
-        return ProfileTuningDispatchResult("refused", "needs_embeddings")
+
+    def may_dispatch() -> bool:
+        return _switch_refusal(configurator, should_stop) is None
+
+    try:
+        with _admitted_while(may_dispatch):
+            serving = _embeddings_serve(embed)
+    except ProviderRequestGuardError:
+        # Refused at compute admission: the probe was not sent.
+        serving = False
+    if not serving:
+        refused = _switch_refusal(configurator, should_stop)
+        return refused or ProfileTuningDispatchResult("refused", "needs_embeddings")
     # Again after the probe, which can take a while: a switch turned off
     # meanwhile must not spend this input on a call the hook would refuse.
     return _switch_refusal(configurator, should_stop) or prepared
@@ -323,9 +334,10 @@ def dispatch_profile_tuning(
 
     Args:
         store (ProfileTuningStore): The bound project's tuner store.
-        client (LiteLLMClient): A client configured with the organization's
-            generation model (``open_world_generation_client`` builds one).
-            The request goes to that model only: no fallback model is used.
+        client (LiteLLMClient): The organization's generation client, built
+            by ``create_generation_litellm_client`` so it carries the
+            generation model, timeout and output cap. The request goes to that
+            model only: no fallback model is used.
         embed (EmbedDocument): The storage's document embedding path, the one
             profile embeddings use (e.g. ``SQLiteStorage._get_embedding``).
         selected (ProfileTuningInput): The input to decide.
