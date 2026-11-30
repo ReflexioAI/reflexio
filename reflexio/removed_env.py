@@ -11,6 +11,7 @@ from dataclasses import dataclass
 # this assignment with ast.literal_eval. Callers extend it with their own names.
 REMOVED_ENV_ALIASES = {
     "RATELIMIT_ENABLED": "RATELIMIT_STORAGE_URL",
+    "REFLEXIO_RERANK_ENABLED": "REFLEXIO_RERANK_DEVICE",
     "RATELIMIT_STORAGE_OPTIONS": "",
     "RATELIMIT_HEADERS_ENABLED": "",
     "RATELIMIT_HEADER_LIMIT": "",
@@ -124,6 +125,15 @@ _OPTIMIZATION_GUIDANCE = (
 # Registry order is the order of appended guidance; keep new guidance-bearing
 # records where their paragraph belongs and plain renames after them.
 REMOVED_ENV: tuple[RemovedEnv, ...] = (
+    _renamed(
+        "REFLEXIO_RERANK_ENABLED",
+        "REFLEXIO_RERANK_DEVICE",
+        (
+            "; select REFLEXIO_RERANK_DEVICE=off for a disabled reranker. "
+            "When enabled, retain the previous device or the CPU default. "
+            "Remove the old assignment without copying its boolean"
+        ),
+    ),
     _renamed(
         "RATELIMIT_ENABLED",
         "RATELIMIT_STORAGE_URL",
