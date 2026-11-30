@@ -1,7 +1,8 @@
 """The local tuner scheduler's place in the app lifespan.
 
 Started only by a local app (no enterprise capabilities, which own their own
-tuner scheduling), and stopped when the app shuts down.
+tuner scheduling) bound to its launch-time dataset, and stopped when the app
+shuts down.
 """
 
 from __future__ import annotations
@@ -78,6 +79,16 @@ def test_a_local_app_starts_the_scheduler_and_stops_it_on_shutdown(
 
 def test_an_app_with_capabilities_never_starts_it(recorder: _Recorder) -> None:
     with TestClient(api.create_app(capabilities=CapabilityRegistry([]))):
+        pass
+
+    assert recorder.started == []
+
+
+def test_a_custom_org_resolver_never_starts_it(recorder: _Recorder) -> None:
+    def org_from_request() -> str:  # pragma: no cover - no request is served
+        return "tenant-from-token"
+
+    with TestClient(api.create_app(get_org_id=org_from_request)):
         pass
 
     assert recorder.started == []
