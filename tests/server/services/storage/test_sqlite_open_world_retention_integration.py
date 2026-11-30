@@ -313,6 +313,7 @@ def test_old_sweep_records_go_but_each_playbooks_latest_stays(storage: Any) -> N
         (1, today),
         (2, before),  # playbook 2's latest: the queue's fairness reads it
         (3, on_cutoff),
+        (4, before),  # latest, but playbook 4 was deleted: deleted
     )
     with storage.commit_scope():
         for playbook_id, day in rows:
@@ -322,7 +323,16 @@ def test_old_sweep_records_go_but_each_playbooks_latest_stays(storage: Any) -> N
                 (playbook_id, day),
             )
 
-    assert _gc(storage, older_than=cutoff) == 1
+    with storage.commit_scope():
+        for playbook_id in (1, 2, 3):
+            storage.conn.execute(
+                "INSERT INTO user_playbooks (user_playbook_id, user_id,"
+                " playbook_name, agent_version, request_id, content, created_at)"
+                " VALUES (?, 'owner', 'p', 'v1', 'r', 'c', 0)",
+                (playbook_id,),
+            )
+
+    assert _gc(storage, older_than=cutoff) == 2
 
     remaining = {
         (row["user_playbook_id"], row["progress_day"])
