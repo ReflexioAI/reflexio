@@ -181,6 +181,7 @@ class BaseConfigurator(ABC):
         return context.strip()
 
     def set_config(self, config: Config) -> None:
+        config._legacy_eligibility_model = self.config._legacy_eligibility_model
         self.config_storage.save_config(config=config)
         self.config = config
         self._notify_retention_changed()

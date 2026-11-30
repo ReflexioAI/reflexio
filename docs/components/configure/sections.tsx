@@ -358,15 +358,10 @@ export function APIKeysSection({
 }
 
 const LLM_FIELDS: {
-	key: Exclude<keyof LLMConfig, "generation_timeout_seconds">;
+	key: Exclude<keyof LLMConfig, "generation_timeout_seconds" | "should_run_model_name">;
 	label: string;
 	hint: string;
 }[] = [
-	{
-		key: "should_run_model_name",
-		label: "Should-run model",
-		hint: "Model that decides whether to run extraction on a window.",
-	},
 	{
 		key: "generation_model_name",
 		label: "Generation model",
@@ -413,12 +408,55 @@ export function LLMModelsSection({
 	setConfig: SetConfig;
 }) {
 	const llm = value ?? emptyLlm();
+	const eligibility = llm.should_run_model_name;
+	const eligibilityMode =
+		eligibility === false ? "disabled" : typeof eligibility === "string" ? "custom" : "default";
+	const setEligibility = (next: LLMConfig["should_run_model_name"]) => {
+		setConfig((prev) => ({
+			...prev,
+			llm_config: { ...(prev.llm_config ?? emptyLlm()), should_run_model_name: next },
+		}));
+	};
 	return (
 		<Section
 			title="LLM model overrides"
 			description="A custom gateway requires a generation model. Unset text roles inherit it. Otherwise, unset roles use provider defaults unless evaluation inherits a configured generation model."
 			defaultOpen={false}
 		>
+			<FieldRow
+				label="Extraction eligibility"
+				htmlFor="llm-extraction-eligibility"
+				hint="Choose how Reflexio decides whether to extract from a conversation."
+			>
+				<Select
+					value={eligibilityMode}
+					onValueChange={(mode) => {
+						if (mode === "disabled") setEligibility(false);
+						if (mode === "default") setEligibility(null);
+						if (mode === "custom")
+							setEligibility(typeof eligibility === "string" ? eligibility : "");
+					}}
+				>
+					<SelectTrigger id="llm-extraction-eligibility" className="h-8 w-full text-xs">
+						<SelectValue />
+					</SelectTrigger>
+					<SelectContent>
+						<SelectItem value="default">Use default model</SelectItem>
+						<SelectItem value="custom">Use a custom model</SelectItem>
+						<SelectItem value="disabled">Skip the check</SelectItem>
+					</SelectContent>
+				</Select>
+			</FieldRow>
+			{typeof eligibility === "string" && (
+				<FieldRow label="Eligibility model" htmlFor="llm-eligibility-model-name">
+					<TextField
+						id="llm-eligibility-model-name"
+						value={eligibility}
+						onChange={(name) => setEligibility(name ?? "")}
+						placeholder="provider/model"
+					/>
+				</FieldRow>
+			)}
 			{LLM_FIELDS.map((f) => (
 				<FieldRow key={f.key} label={f.label} htmlFor={`llm-${f.key}`} hint={f.hint}>
 					<TextField

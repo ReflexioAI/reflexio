@@ -7,7 +7,7 @@ import pytest
 
 from reflexio.config_document import encode_config_document
 from reflexio.config_env import StoredConfigurationError
-from reflexio.config_file import FILE_FORMAT_VERSION, LocalConfigFile
+from reflexio.config_file import PROFILE_EXECUTION_POLICY_VERSION, LocalConfigFile
 from reflexio.config_migration import canonicalize_config_document
 
 pytestmark = pytest.mark.unit
@@ -69,9 +69,11 @@ def test_explicit_conversion_resolves_old_window_before_manual_mode(
     path = tmp_path / "config.json"
     original = encode_config_document(_historical(version, manual)).encode()
     path.write_bytes(original)
-    converted = canonicalize_config_document(
-        LocalConfigFile(path).read_document_for_conversion()
-    )
+    source, legacy_eligibility_model = LocalConfigFile(
+        path
+    ).read_document_for_conversion()
+    assert legacy_eligibility_model is None
+    converted = canonicalize_config_document(source)
     assert converted["profile_window_size"] == 23
     assert converted["profile_stride_size"] == (0 if manual else 11)
     assert path.read_bytes() == original
@@ -89,7 +91,9 @@ def test_current_zero_is_preserved_and_old_writer_envelopes_refuse(tmp_path):
             encode_config_document(
                 {
                     **current,
-                    "_reflexio_config_file": {"version": FILE_FORMAT_VERSION - 1},
+                    "_reflexio_config_file": {
+                        "version": PROFILE_EXECUTION_POLICY_VERSION - 1
+                    },
                 }
             )
         )

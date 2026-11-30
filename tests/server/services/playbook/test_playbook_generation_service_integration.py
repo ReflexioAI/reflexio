@@ -657,7 +657,7 @@ def test_multimodal_playbook_generation_with_should_not_generate(
 
     # Exercise the automatic judge; manual runs deliberately bypass it.
     root_config = mock_request_context.configurator.get_config.return_value
-    root_config.skip_should_run_check = False
+    assert not root_config.extraction_eligibility_disabled
     root_config.playbook_stride_size = 1
 
     # Create request interaction data model

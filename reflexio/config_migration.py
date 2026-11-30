@@ -324,6 +324,43 @@ def normalize_legacy_config_shape(data: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def retire_extraction_eligibility_switch(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    """Convert legacy gate policy and return the model needed by older work.
+
+    The storage owner retains the second result as upgrade evidence, outside
+    the writable configuration schema. Validate the legacy spelling before
+    resolving the historical effective gateway model.
+    """
+    if "skip_should_run_check" not in payload:
+        return payload, None
+
+    try:
+        skip = _LEGACY_POLICY_BOOL.validate_python(payload["skip_should_run_check"])
+    except ValidationError:
+        raise StoredConfigurationError(
+            "Invalid historical eligibility switch"
+        ) from None
+
+    raw_llm = payload.get("llm_config")
+    if raw_llm is not None and not isinstance(raw_llm, dict):
+        raise StoredConfigurationError("Invalid historical eligibility model policy")
+    llm = raw_llm or {}
+    model = llm.get("should_run_model_name")
+    if model is not None and not isinstance(model, str):
+        raise StoredConfigurationError("Invalid historical eligibility model policy")
+
+    current = dict(canonicalize_custom_endpoint_policy(payload))
+    del current["skip_should_run_check"]
+    if not skip:
+        return current, None
+    models = current.get("llm_config") or {}
+    historical_model = models.get("should_run_model_name")
+    current["llm_config"] = {**models, "should_run_model_name": False}
+    return current, historical_model or None
+
+
 def canonicalize_custom_endpoint_policy(payload: dict[str, Any]) -> dict[str, Any]:
     """Retain the historical effective text model, not its ignored overrides."""
     keys = payload.get("api_key_config")

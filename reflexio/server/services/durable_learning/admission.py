@@ -54,6 +54,6 @@ def extraction_admission(
             "stride_size": stride,
             # Extractor policy contains prompts and window controls, never API keys.
             "extractor": snapshot_extractor_config(extractor),
-            "skip_should_run_check": config.skip_should_run_check,
+            "skip_should_run_check": config.extraction_eligibility_disabled,
         }
     return admission

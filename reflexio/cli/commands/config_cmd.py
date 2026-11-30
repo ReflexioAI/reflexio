@@ -365,7 +365,7 @@ def update_config(
             message="Must provide one of --data, --file, or one or more --field",
             hint=(
                 "Examples: --data '{\"enable_document_expansion\":true}'  |  "
-                "--file partial.json  |  --field skip_should_run_check=true"
+                "--file partial.json  |  --field profile_window_size=:json:40"
             ),
             exit_code=EXIT_VALIDATION,
         )

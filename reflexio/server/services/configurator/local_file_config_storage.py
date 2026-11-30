@@ -10,7 +10,6 @@ from reflexio.models.config_schema import (
     PlaybookConfig,
     ProfileExtractorConfig,
     StorageConfigSQLite,
-    validate_stored_config,
 )
 from reflexio.server.services.configurator.config_storage import ConfigStorage
 
@@ -101,7 +100,7 @@ class LocalFileConfigStorage(ConfigStorage):
         """
         file = LocalConfigFile(self.config_file)
         try:
-            data = file.read_document()
+            return file.read_config()
         except FileNotFoundError:
             config = self.get_default_config()
             if self._publish_config_document(
@@ -109,8 +108,7 @@ class LocalFileConfigStorage(ConfigStorage):
             ):
                 return config
             # Another creator won. Never replace its complete document with defaults.
-            data = file.read_document()
-        return validate_stored_config(data)
+            return file.read_config()
 
     def save_config(self, config: Config) -> None:
         """

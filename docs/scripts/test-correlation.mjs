@@ -358,6 +358,15 @@ for (const evaluationModel of [undefined, null, " "]) {
 	assert.equal("evaluation_model_name" in inherited.llm_config, false);
 }
 assert.equal(gatewaySaved.llm_config.should_run_model_name, "openai/check");
+for (const eligibility of [false, "off", null]) {
+	const selected = configSchema.hydrateConfig({
+		...gatewayConfig,
+		llm_config: { ...gatewayConfig.llm_config, should_run_model_name: eligibility },
+	});
+	const saved = configSchema.serializeConfig(selected);
+	assert.equal(saved.llm_config.should_run_model_name, eligibility);
+	assert.equal(saved.llm_config.generation_model_name, "openai/chosen");
+}
 assert.deepEqual(gatewaySaved.opaque, { keep: true });
 assert.throws(
 	() =>

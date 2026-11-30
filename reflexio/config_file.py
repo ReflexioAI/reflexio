@@ -13,12 +13,15 @@ import tempfile
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from filelock import FileLock
 
 from reflexio.config_document import decode_config_document, encode_config_document
 from reflexio.config_env import StoredConfigurationError
+
+if TYPE_CHECKING:
+    from reflexio.models.config_schema import Config
 
 NATIVE_POOL_AUTHORITY_VERSION = 10
 SINGLE_OWNER_EXECUTION_VERSION = 11
@@ -29,7 +32,8 @@ EXTRACTION_WINDOW_POLICY_VERSION = 15
 # Generation 15 was written both before and after evaluator support.
 EVALUATION_MODEL_POLICY_VERSION = 16
 PROFILE_EXECUTION_POLICY_VERSION = 17
-FILE_FORMAT_VERSION = PROFILE_EXECUTION_POLICY_VERSION
+EXTRACTION_ELIGIBILITY_VERSION = 18
+FILE_FORMAT_VERSION = EXTRACTION_ELIGIBILITY_VERSION
 _METADATA_KEY = "_reflexio_config_file"
 
 
@@ -45,7 +49,15 @@ def _decode(raw: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
     metadata = document.pop(_METADATA_KEY)
     if (
         not isinstance(metadata, dict)
-        or set(metadata) - {"version", "original_sha256"}
+        or set(metadata) - {"version", "original_sha256", "legacy_eligibility_model"}
+        or (
+            "legacy_eligibility_model" in metadata
+            and (
+                metadata.get("version") != EXTRACTION_ELIGIBILITY_VERSION
+                or not isinstance(metadata["legacy_eligibility_model"], str)
+                or not metadata["legacy_eligibility_model"]
+            )
+        )
         or type(metadata.get("version")) is not int
         or not 1 <= metadata["version"] <= FILE_FORMAT_VERSION
         or (
@@ -139,6 +151,18 @@ def _reject_ambiguous_evaluation_model(data: dict[str, Any], version: int) -> No
             "evaluation-aware file generation. Stop old writers and review the "
             "effective evaluator. Use config upgrade-file to publish an explicit "
             "policy in a separate file."
+        )
+
+
+def _require_canonical_eligibility(data: dict[str, Any], version: int) -> None:
+    llm = data.get("llm_config")
+    if "skip_should_run_check" in data or (
+        version < EXTRACTION_ELIGIBILITY_VERSION
+        and isinstance(llm, dict)
+        and llm.get("should_run_model_name") is False
+    ):
+        raise StoredConfigurationError(
+            "Saved extraction eligibility requires generation18 preparation"
         )
 
 
@@ -248,13 +272,16 @@ def _prepare_pending_creation(data: dict[str, Any], version: int) -> dict[str, A
     }
 
 
-def _prepare_document(data: dict[str, Any], version: int) -> dict[str, Any]:
+def _prepare_document(
+    data: dict[str, Any], version: int
+) -> tuple[dict[str, Any], str | None]:
     """Transform only generations older than this artifact, without publishing."""
     from reflexio.config_migration import (
         canonicalize_audit_retention_policy,
         canonicalize_custom_endpoint_policy,
         canonicalize_lineage_retention_policy,
         canonicalize_retrieval_floor_policy,
+        retire_extraction_eligibility_switch,
         retire_playbook_consolidation_strategy,
         retire_profile_manual_trigger,
     )
@@ -262,8 +289,10 @@ def _prepare_document(data: dict[str, Any], version: int) -> dict[str, Any]:
     if version == FILE_FORMAT_VERSION:
         current = deepcopy(data)
         current.pop("playbook_optimizer_config", None)
-        return current
+        return current, None
     _reject_ambiguous_policy(data, version)
+    if "skip_should_run_check" not in data:
+        _require_canonical_eligibility(data, version)
     if version >= EXTRACTION_WINDOW_POLICY_VERSION:
         _require_prepared_extraction_windows(data, version)
     # Apply only changes introduced after this file's generation.
@@ -279,7 +308,11 @@ def _prepare_document(data: dict[str, Any], version: int) -> dict[str, Any]:
         canonical["governance_retention"] = canonicalize_audit_retention_policy(
             canonical["governance_retention"]
         )
-    canonical = canonicalize_custom_endpoint_policy(canonical)
+    if "skip_should_run_check" in canonical:
+        canonical, historical_model = retire_extraction_eligibility_switch(canonical)
+    else:
+        canonical = canonicalize_custom_endpoint_policy(canonical)
+        historical_model = None
     if version < 8 and "user_playbook_extractor_config" in canonical:
         canonical["user_playbook_extractor_config"] = (
             retire_playbook_consolidation_strategy(
@@ -314,7 +347,8 @@ def _prepare_document(data: dict[str, Any], version: int) -> dict[str, Any]:
         canonical = convert_canonical_legacy_extraction_windows(canonical)
     if version < PROFILE_EXECUTION_POLICY_VERSION:
         canonical = retire_profile_manual_trigger(canonical)
-    return canonical
+    _require_canonical_eligibility(canonical, FILE_FORMAT_VERSION)
+    return canonical, historical_model
 
 
 def _admit_storage_transition(
@@ -358,6 +392,7 @@ class LocalConfigFile:
         # supplies a different logical schema validator.
         _require_prepared_storage_queue(data)
         _require_prepared_extraction_windows(data, FILE_FORMAT_VERSION)
+        _require_canonical_eligibility(data, FILE_FORMAT_VERSION)
         self._schema_validator(data)
 
     def _target(self) -> Path:
@@ -374,8 +409,8 @@ class LocalConfigFile:
             raise StoredConfigurationError("Saved configuration must be a regular file")
         return _decode(target.read_bytes())
 
-    def read_document(self) -> dict[str, Any]:
-        """Read strict runtime policy without transforming or writing it."""
+    def _read_current(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read strict runtime policy and its storage-owned upgrade evidence."""
         document, metadata = self._read_snapshot()
         _require_prepared_pending_creation(document, metadata.get("version", 0))
         _require_prepared_storage_queue(document)
@@ -383,9 +418,28 @@ class LocalConfigFile:
         _reject_ambiguous_evaluation_model(document, metadata.get("version", 0))
         _require_prepared_extraction_windows(document, metadata.get("version", 0))
         _require_prepared_profile_execution(metadata.get("version", 0))
-        return document
+        _require_canonical_eligibility(document, metadata.get("version", 0))
+        return document, metadata
 
-    def read_document_for_conversion(self) -> dict[str, Any]:
+    def read_document(self) -> dict[str, Any]:
+        """Read the configuration document without exposing file metadata."""
+        return self._read_current()[0]
+
+    def read_document_with_eligibility_evidence(
+        self,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Read the document and historical gate route from one snapshot."""
+        document, metadata = self._read_current()
+        return document, metadata.get("legacy_eligibility_model")
+
+    def read_config(self) -> Config:
+        """Load the OSS model with storage-owned historical routing evidence."""
+        from reflexio.models.config_schema import validate_stored_config
+
+        document, legacy_model = self.read_document_with_eligibility_evidence()
+        return validate_stored_config(document, legacy_eligibility_model=legacy_model)
+
+    def read_document_for_conversion(self) -> tuple[dict[str, Any], str | None]:
         """Read historical policy only for an explicitly selected offline conversion.
 
         Future/foreign formats still refuse; unlike runtime loading, conversion
@@ -409,7 +463,15 @@ class LocalConfigFile:
         # A lifetime existed before consent became lifetime-owned. Preserve
         # its historical opt-out while physical generation is still available;
         # the subsequent logical canonicalizer cannot recover that evidence.
-        return _prepare_pending_creation(document, metadata.get("version", 0))
+        from reflexio.config_migration import retire_extraction_eligibility_switch
+
+        if "skip_should_run_check" not in document:
+            _require_canonical_eligibility(document, version)
+        current, historical_model = retire_extraction_eligibility_switch(document)
+        return (
+            _prepare_pending_creation(current, version),
+            historical_model or metadata.get("legacy_eligibility_model"),
+        )
 
     def publish_document(
         self,
@@ -434,6 +496,9 @@ class LocalConfigFile:
         _require_prepared_profile_execution(
             supplied_metadata.get("version", FILE_FORMAT_VERSION)
         )
+        _require_canonical_eligibility(
+            data, supplied_metadata.get("version", FILE_FORMAT_VERSION)
+        )
         self._validate(data)
         target = self._target()
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -452,7 +517,9 @@ class LocalConfigFile:
                 previous, metadata = _decode(original)
                 source_version = metadata.get("version", 0)
                 metadata = {**metadata, "version": FILE_FORMAT_VERSION}
-            if admit is not None:
+            if admit is not None or (
+                previous is not None and "skip_should_run_check" in previous
+            ):
                 if (
                     previous is not None
                     and source_version < EVALUATION_MODEL_POLICY_VERSION
@@ -461,11 +528,16 @@ class LocalConfigFile:
                     # Storage admission needs the old dataset, not an
                     # ambiguous role value from the replaced document.
                     previous_llm.pop("evaluation_model_name", None)
-                _admit_storage_transition(
-                    admit,
+                prepared, historical_model = (
                     _prepare_document(previous, source_version)
                     if previous is not None
-                    else None,
+                    else (None, None)
+                )
+                if historical_model is not None:
+                    metadata["legacy_eligibility_model"] = historical_model
+                _admit_storage_transition(
+                    admit,
+                    prepared,
                     data,
                     incompatible=source_version < PROFILE_EXECUTION_POLICY_VERSION,
                 )
@@ -539,6 +611,7 @@ class LocalConfigFile:
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with FileLock(f"{target}.lock", timeout=30, mode=0o600):
             original = target.read_bytes() if target.exists() else None
+            metadata: dict[str, Any]
             if original is None:
                 if initial_document is None:
                     raise StoredConfigurationError(
@@ -551,7 +624,9 @@ class LocalConfigFile:
             version = metadata.get("version", 0)
             if version == FILE_FORMAT_VERSION:
                 self._validate(data)
-            canonical = _prepare_document(data, version)
+            canonical, historical_model = _prepare_document(data, version)
+            if historical_model is not None:
+                metadata["legacy_eligibility_model"] = historical_model
             source = deepcopy(canonical)
             if edit is not None:
                 edit(canonical, version)
@@ -588,7 +663,7 @@ class LocalConfigFile:
                 return True
             digest = hashlib.sha256(original).hexdigest()
             encoded = encode_local_config_document(
-                canonical, {"original_sha256": digest}
+                canonical, {**metadata, "original_sha256": digest}
             ).encode()
             root = target.parent / ".config-migrations"
             if root.is_symlink():

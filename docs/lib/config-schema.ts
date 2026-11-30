@@ -46,7 +46,7 @@ export interface APIKeyConfig {
 }
 
 export interface LLMConfig {
-	should_run_model_name: string | null;
+	should_run_model_name: string | false | null;
 	generation_model_name: string | null;
 	evaluation_model_name?: string | null;
 	embedding_model_name: string | null;

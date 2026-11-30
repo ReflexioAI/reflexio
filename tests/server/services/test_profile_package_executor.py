@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import litellm
 import pytest
 
+from reflexio.models.config_schema import LLMConfig, validate_stored_config
 from reflexio.server.llm.input_budget import (
     InputBudgetConfigurationError,
     InputBudgetExceededError,
@@ -195,7 +196,11 @@ def test_profile_package_preserves_admitted_eligibility_after_config_changes(
     configurator = engine.request_context.configurator
     configurator.set_config(
         configurator.get_config().model_copy(
-            update={"skip_should_run_check": admitted_skip}
+            update={
+                "llm_config": LLMConfig(
+                    should_run_model_name=False if admitted_skip else None
+                )
+            }
         )
     )
     _, storage, window, token, client, calls = setup(pipeline, monkeypatch)
@@ -204,7 +209,11 @@ def test_profile_package_preserves_admitted_eligibility_after_config_changes(
 
     configurator.set_config(
         configurator.get_config().model_copy(
-            update={"skip_should_run_check": not admitted_skip}
+            update={
+                "llm_config": LLMConfig(
+                    should_run_model_name=None if admitted_skip else False
+                )
+            }
         )
     )
     executor = ProfilePackageWindowExecutor(engine.request_context, client)
@@ -216,6 +225,34 @@ def test_profile_package_preserves_admitted_eligibility_after_config_changes(
     ]
     assert bool(consumer["ladders"]["gate"]) is not admitted_skip
     assert len(calls) == (2 if admitted_skip else 3)
+    assert storage.extraction_status("u", "package-parent")["status"] == "done"
+
+
+def test_queued_package_uses_historical_model_after_policy_upgrade(
+    pipeline, monkeypatch
+):
+    model = "gpt-4.1-mini"
+    resolve = ProfileGenerationService._resolve_should_run_model
+    engine, storage, window, token, client, calls = setup(pipeline, monkeypatch)
+    monkeypatch.setattr(ProfileGenerationService, "_resolve_should_run_model", resolve)
+    monkeypatch.setenv(
+        "REFLEXIO_LLM_CONTEXT_LIMITS_JSON",
+        '{"gpt-4o-mini":128000,"gpt-4.1-mini":128000}',
+    )
+    assert window.policy["skip_should_run_check"] is False
+    configurator = engine.request_context.configurator
+    previous = configurator.get_org_config()
+    migrated = validate_stored_config(
+        {
+            **previous.model_dump(mode="json"),
+            "llm_config": {"should_run_model_name": False},
+        },
+        legacy_eligibility_model=model,
+    )
+    monkeypatch.setattr(configurator, "config", migrated)
+    ProfilePackageWindowExecutor(engine.request_context, client).execute(window, token)
+
+    assert calls[0]["model"].split("/")[-1] == model
     assert storage.extraction_status("u", "package-parent")["status"] == "done"
 
 

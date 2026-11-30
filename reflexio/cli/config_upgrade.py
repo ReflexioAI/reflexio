@@ -26,9 +26,14 @@ def convert_config_file(source: Path, destination: Path) -> None:
             "Input and output paths must differ; keep the original configuration."
         )
     try:
-        payload = LocalConfigFile(source).read_document_for_conversion()
+        payload, historical_model = LocalConfigFile(
+            source
+        ).read_document_for_conversion()
         converted = canonicalize_config_document(payload)
-        encoded = encode_local_config_document(converted)
+        metadata = (
+            {"legacy_eligibility_model": historical_model} if historical_model else None
+        )
+        encoded = encode_local_config_document(converted, metadata)
     except ValueError:
         raise ValueError(
             "Input is not a valid configuration for safe conversion."

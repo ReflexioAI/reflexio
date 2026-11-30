@@ -1138,7 +1138,7 @@ class BaseGenerationService(
         # Reset BEFORE the should-run gate runs. The gate
         # (_collect_scoped_interactions_for_precheck) stashes its fetched window
         # here for the billing path to reuse. On bypass paths (auto_run=False,
-        # force_extraction, skip_should_run_check, mock mode) the gate never runs,
+        # force_extraction, disabled eligibility, mock mode) the gate never runs,
         # so this stays None and billing falls back to its own fetch.
         explicit_window = getattr(self, "_window_interactions", None)
         self._last_precheck_sessions = explicit_window
