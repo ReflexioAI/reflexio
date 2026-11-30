@@ -26,6 +26,7 @@ Description: Engine of the offline user-playbook tuner: deterministic evidence s
 | `exposure_receipts.py` | Signed search receipts and their verification; `receipt_project_id()` is the project resolver issuer and local verifier share |
 | `search_projection.py`, `models.py` | Immutable candidate search projection and `CandidateRevision` |
 | `exposure_ledger.py` | `ExposureLedgerRecorder`: turns a final search batch into user-playbook exposure events on the org's storage |
+| `profile/method.py`, `profile/prompt.py` | Content-only profile tuning method: the frozen prompt, the model-agnostic request a host dispatches to any provider, and validation of the returned preserve/repair decision. `VERSION`, the prompt text and the request bytes are persisted identities: change them only with a new `VERSION` |
 | `retention.py`, `sweep_progress.py` | Bounded retention sweeps over a supplied storage, and per-tick progress records |
 
 Package data: `open_world/qualification_cases/` and `open_world/qualification_responses/`
