@@ -310,20 +310,25 @@ def _remaining(request: dict[str, Any]) -> float:
 
 
 def reject_invalid_launch_strings(
-    argv: list[Any], cwd: Any = None, env: dict[Any, Any] | None = None
+    argv: list[Any],
+    cwd: Any = None,
+    env: dict[Any, Any] | None = None,
+    *,
+    encode: bool = False,
 ) -> None:
     """Raise the ``Popen`` error for OS strings no native launch can carry.
 
     OpenClaw carries user prompt text in argv, including potentially NUL. The
     completion worker checks before dispatch, so a rejected request never
     takes a launch owner; the owner checks again before its own ``Popen``.
-    The values are inspected as given, never encoded: the worker and the
-    ``-I`` owner can disagree on the filesystem encoding, and an encodable
-    string is the owner's ``Popen`` to judge.
+    The worker inspects values as given: it and the ``-I`` owner can resolve
+    different filesystem encodings. The owner passes ``encode=True`` so an
+    unencodable string fails here, before child ownership becomes uncertain,
+    rather than inside ``Popen``.
     """
 
     def contains(value: Any, char: str) -> bool:
-        path = os.fspath(value)
+        path = os.fsencode(value) if encode else os.fspath(value)
         if isinstance(path, bytes):
             return char.encode() in path
         return char in path
@@ -358,7 +363,9 @@ def _run(
     kwargs.pop("check", None)
     kwargs.pop("capture_output", None)
     # Reject malformed OS strings before entering uncertain child ownership.
-    reject_invalid_launch_strings(argv, kwargs.get("cwd"), kwargs.get("env"))
+    reject_invalid_launch_strings(
+        argv, kwargs.get("cwd"), kwargs.get("env"), encode=True
+    )
     execution.exit_confirmed = False
     try:
         process = subprocess.Popen(  # noqa: S603 — constructed provider argv

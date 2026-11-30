@@ -1450,6 +1450,26 @@ def test_launch_owner_rejects_invalid_strings_before_popen(
     assert execution.exit_confirmed and execution.process is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows encodes lone surrogates")
+def test_launch_owner_rejects_unencodable_strings_before_popen(monkeypatch, tmp_path):
+    """Popen's encoding failure must not happen after ownership turns uncertain."""
+    from reflexio.server.llm import _native_cli_process as process_module
+
+    def never_launch(*_args, **_kwargs):
+        raise AssertionError("unencodable launch reached Popen")
+
+    monkeypatch.setattr(process_module.subprocess, "Popen", never_launch)
+    execution = process_module._NativeExecution()
+    request = {
+        "argv": [sys.executable, "-c", "pass", "lone\ud800surrogate"],
+        "kwargs": {"timeout": 5, "env": {}, "cwd": str(tmp_path)},
+        "deadline": time.monotonic() + 5,
+    }
+    with pytest.raises(UnicodeEncodeError):
+        process_module._run(request, tmp_path, execution)
+    assert execution.exit_confirmed and execution.process is None
+
+
 def test_launch_string_check_does_not_depend_on_filesystem_encoding(monkeypatch):
     """A worker in an ASCII locale must still pass text its owner can encode."""
     from reflexio.server.llm import _native_cli_process as process_module
