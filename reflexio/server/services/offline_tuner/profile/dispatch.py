@@ -11,7 +11,11 @@ Call sequence for one selected input:
 1. Refuse, writing nothing and sending nothing, when the saved switch is off,
    the caller asked to stop, the input is not eligible, or the embedding path
    cannot serve (``needs_embeddings``: a correction is unusable without its
-   vector, so no model call is paid for one that cannot be stored).
+   vector, so no model call is paid for one that cannot be stored). The
+   embedding check sends one constant probe text, with no user data, before
+   the reservation -- the same preflight the playbook runner makes once per
+   tick. Probing after reserving would spend the input on an outage, since a
+   reserved packet is never dispatched again.
 2. ``reserve_profile_tuning`` -- before any provider I/O. ``False`` ends the
    run with no call.
 3. Inside ``profile_tuning_dispatch_scope``, send the method's request once.
@@ -48,7 +52,7 @@ from typing import Any, Literal, Protocol
 from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm.completion_io import completion_io_scope
-from reflexio.server.llm.litellm_client import LiteLLMClient
+from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMClientError
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
 )
@@ -148,7 +152,8 @@ def parse_profile_tuning_reply(reply: str) -> Any:
     bare ```` ``` ````) around the JSON is unwrapped once; everything else is
     decoded as it is. There is no further leniency: prose around a fence, two
     fences or a nested fence leave text that is not JSON, so they fail to
-    decode. (Backticks inside a JSON string are content, not a fence.)
+    decode. (Backticks inside a JSON string are content, not a fence.) A
+    repeated object key is rejected too.
 
     Args:
         reply (str): The model's text answer.
@@ -163,7 +168,16 @@ def parse_profile_tuning_reply(reply: str) -> Any:
     fenced = _FENCED_REPLY.match(text)
     if fenced is not None:
         text = fenced.group("body")
-    return json.loads(text)
+    return json.loads(text, object_pairs_hook=_unique_keys)
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # A repeated key is an ambiguous answer (two ``action`` values, say);
+    # ``json.loads`` would silently keep the last one.
+    decoded = dict(pairs)
+    if len(decoded) != len(pairs):
+        raise ValueError("Profile tuner reply repeats a JSON key")
+    return decoded
 
 
 def accept_profile_tuning_decision(
@@ -214,7 +228,9 @@ def _embedding(vector: Sequence[float] | None) -> list[float] | None:
 def _embeddings_serve(embed: EmbedDocument) -> bool:
     try:
         return _embedding(embed(EMBEDDING_PROBE_TEXT)) is not None
-    except EmbeddingUnavailableError:
+    except (EmbeddingUnavailableError, LiteLLMClientError):
+        # A local provider that is not serving, or a hosted one that timed out
+        # or refused its credentials: either way no vector can be stored.
         return False
 
 
@@ -317,9 +333,10 @@ def dispatch_profile_tuning(
             projected = UserProfile.model_validate(
                 packet.profiles[0].native
             ).model_copy(update={"content": outcome.content, "embedding": []})
-            if not may_dispatch():
-                raise ValueError("Profile tuning stopped before the embedding call")
             with store.profile_tuning_dispatch_scope(selected):
+                # Checked once the scope is held, immediately before the call.
+                if not may_dispatch():
+                    raise ValueError("Profile tuning stopped before the embedding")
                 vector = _embedding(embed(embedding_text(projected)))
             if vector is None:
                 raise EmbeddingUnavailableError("No embedding for the correction")

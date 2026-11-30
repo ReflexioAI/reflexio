@@ -28,7 +28,11 @@ import pytest
 from litellm.exceptions import InternalServerError
 
 from reflexio.models.api_schema.domain.entities import UserProfile
-from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
+from reflexio.server.llm.litellm_client import (
+    LiteLLMClient,
+    LiteLLMClientError,
+    LiteLLMConfig,
+)
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
 )
@@ -499,13 +503,16 @@ def test_disabled_switch_reserves_nothing(h: Harness) -> None:
     assert h.store.reserved == [] and h.calls == []
 
 
-@pytest.mark.parametrize("failure", ["empty", "raises"])
+@pytest.mark.parametrize("failure", ["empty", "unavailable", "provider-error"])
 def test_no_embedding_provider_refuses_before_reserving(
     h: Harness, failure: str
 ) -> None:
     def embed(_text: str) -> list[float]:
-        if failure == "raises":
+        if failure == "unavailable":
             raise EmbeddingUnavailableError("no embedding provider")
+        if failure == "provider-error":
+            # What a hosted embedding endpoint's timeout or bad key raises.
+            raise LiteLLMClientError("embedding request failed")
         return []
 
     h.embed = embed
@@ -528,6 +535,28 @@ def test_unavailable_reservation_is_settled_without_a_call(h: Harness) -> None:
         "embedding": None,
         "served_model": None,
     }
+
+
+def test_switch_off_while_entering_the_embedding_scope_sends_nothing(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    enter = FakeStore.profile_tuning_dispatch_scope
+
+    @contextmanager
+    def scope(self: FakeStore, selected: ProfileTuningInput) -> Iterator[None]:
+        if self.scopes:  # the second scope: the correction's embedding
+            h.switch_off()
+        with enter(self, selected):
+            yield
+
+    monkeypatch.setattr(FakeStore, "profile_tuning_dispatch_scope", scope)
+    h.replies.append(_repair())
+
+    result = h.run()
+
+    assert (result.outcome, result.served_model) == ("failed", h.route.served)
+    assert h.embedded == ["profile tuner embedding probe"]
+    assert h.store.finished[0]["outcome"] == "failed"
 
 
 def test_correction_without_a_vector_fails(h: Harness) -> None:
@@ -587,6 +616,7 @@ def test_parse_accepts_bare_json_and_one_fence(reply: str, decoded: Any) -> None
         '```json {"a": 1}```',
         '```JSON\n{"a": 1}\n```',
         '```json\n{"a": 1}',
+        '{"action": "preserve", "action": "repair"}',
     ],
 )
 def test_parse_rejects_everything_else(reply: str) -> None:
