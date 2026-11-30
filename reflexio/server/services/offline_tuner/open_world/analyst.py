@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from reflexio.models.structured_output import StrictStructuredOutput
 from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm._azure_transport import normalize_azure_v1_endpoints
+from reflexio.server.llm._litellm_text_generation import provider_temperature
 from reflexio.server.llm._native_model_ref import PROVIDER_KEY as _NATIVE_CLI_ROUTE
 from reflexio.server.llm._native_model_ref import (
     native_launch_identity_digest,
@@ -196,6 +197,37 @@ _GENERATION_SETTINGS = {
     "top_p": 1,
     "transport_admission": "litellm-exact-reviewed-io-v2",
 }
+
+
+def _qualified_generation_settings(model_revision: str) -> dict[str, Any]:
+    """Return the generation settings the provider actually receives for a model.
+
+    Some models accept only one temperature, and the shared LLM layer sends
+    that value whatever was requested (``provider_temperature``). The qualified
+    request must name what crosses the wire, so for such a model the settings
+    -- and therefore the digest that feeds every persisted identity -- carry
+    the substituted temperature. Every other model gets ``_GENERATION_SETTINGS``
+    itself, so its settings, digest and identities are byte-identical to the
+    model-independent values they always had.
+
+    Args:
+        model_revision (str): The configured model the request is routed to.
+
+    Returns:
+        dict[str, Any]: The qualified generation settings for that model.
+    """
+    requested = _GENERATION_SETTINGS["temperature"]
+    received = provider_temperature(model_revision, requested)
+    if received == requested:
+        return _GENERATION_SETTINGS
+    # The settings are hashed with `canonical_json_bytes`, which admits integers
+    # only. The guard compares by value, so an integral 1.0 on the wire still
+    # matches the recorded 1; a fractional value cannot be recorded at all.
+    if not isinstance(received, int | float) or not float(received).is_integer():
+        raise ValueError(f"cannot qualify provider temperature {received!r}")
+    return {**_GENERATION_SETTINGS, "temperature": int(received)}
+
+
 # How many times the ONE qualified question may cross the wire. Two, because
 # the shared client's `_run_rung_plain` makes exactly one same-model re-issue
 # when the first structured body fails to parse. This is a ceiling on
@@ -1666,7 +1698,8 @@ class _LiteLLMOpenWorldModelClient:
             output_kind,
         )
 
-        settings = dict(_GENERATION_SETTINGS)
+        qualified = _qualified_generation_settings(self._transport.model_revision)
+        settings = dict(qualified)
         profile = {}
         if issubclass(response_format, (BoundedTargetDiagnostic, GlobalRuleAudit)):
             profile = generation_profile(
@@ -1683,7 +1716,7 @@ class _LiteLLMOpenWorldModelClient:
             "fallback_models": [],
             "max_retries": _GENERATION_SETTINGS["shared_max_retries_argument"],
             "max_tokens": settings["max_tokens"],
-            "temperature": _GENERATION_SETTINGS["temperature"],
+            "temperature": qualified["temperature"],
             "top_p": _GENERATION_SETTINGS["top_p"],
             "seed": _GENERATION_SETTINGS["seed"],
             "timeout": _GENERATION_SETTINGS["request_timeout_seconds"],
@@ -1894,7 +1927,11 @@ class _LiteLLMOpenWorldModelClient:
                 "model": model_revision,
                 "num_retries": _GENERATION_SETTINGS["provider_num_retries"],
                 "seed": _GENERATION_SETTINGS["seed"],
-                "temperature": _GENERATION_SETTINGS["temperature"],
+                # The temperature the provider receives for this model, which
+                # is what the qualified settings digest records.
+                "temperature": _qualified_generation_settings(model_revision)[
+                    "temperature"
+                ],
                 # Pinned like every other sampling knob: the token cap is only
                 # meaningful together with the budget that makes it reachable,
                 # and a silently-inherited shorter one would truncate the very
@@ -2301,7 +2338,10 @@ def _require_qualification_subject_identity(
        and template digest, output schema id, version and digest, generation
        settings digest, qualification suite version -- must equal the packaged
        gate identity's exactly. Only ``provider`` and
-       ``immutable_model_revision`` are free.
+       ``immutable_model_revision`` are free. The one model-dependent value:
+       for a model the LLM layer sends a substituted temperature
+       (``_qualified_generation_settings``), the settings digest is the one
+       derived for that model, since that is the request it will receive.
     2. Those two are free only when a real composed transport attests them. A
        ``ComponentIdentity`` is inert data and can be spelled at will; the
        attestation cannot, because ``provider`` is
@@ -2340,9 +2380,21 @@ def _require_qualification_subject_identity(
     if type(identity) is not ComponentIdentity:
         raise TypeError("qualification subject must be a ComponentIdentity")
     expected = _FROZEN_REFERENCE_IDENTITIES[role]
-    if _qualification_subject_contract(identity) != _qualification_subject_contract(
-        expected
+    expected_contract = _qualification_subject_contract(expected)
+    model_revision = identity.immutable_model_revision
+    # Substitute only the temperature variant of the PACKAGED settings: when the
+    # reviewed settings no longer hash to the packaged digest, nothing is
+    # substituted and the stale identity is refused as before.
+    if (
+        subject_transport is not None
+        and _qualified_generation_settings(model_revision) is not _GENERATION_SETTINGS
+        and hashlib.sha256(canonical_json_bytes(_GENERATION_SETTINGS)).hexdigest()
+        == expected.generation_settings_digest
     ):
+        expected_contract["generation_settings_digest"] = _settings_digest(
+            model_revision
+        )
+    if _qualification_subject_contract(identity) != expected_contract:
         raise ValueError(
             "qualification subject identity does not match the packaged gate contract"
         )
@@ -2414,13 +2466,22 @@ def _schema_digest(role: AdapterRole) -> str:
     ).hexdigest()
 
 
-def _settings_digest() -> str:
-    return hashlib.sha256(canonical_json_bytes(_GENERATION_SETTINGS)).hexdigest()
+def _settings_digest(model_revision: str) -> str:
+    return hashlib.sha256(
+        canonical_json_bytes(_qualified_generation_settings(model_revision))
+    ).hexdigest()
 
 
-def generation_settings_digest() -> str:
-    """Identity of the reviewed native generation/retry settings."""
-    return _settings_digest()
+def generation_settings_digest(model_revision: str) -> str:
+    """Identity of the reviewed native generation/retry settings for a model.
+
+    Args:
+        model_revision (str): The configured model the settings are sent to.
+
+    Returns:
+        str: Hex digest of the settings the provider receives for that model.
+    """
+    return _settings_digest(model_revision)
 
 
 def component_identity_for_adapter(
@@ -2447,7 +2508,7 @@ def component_identity_for_adapter(
         output_schema_id=_OUTPUT_SCHEMA_IDS[role],
         output_schema_version=_OUTPUT_SCHEMA_VERSION,
         output_schema_digest=_schema_digest(role),
-        generation_settings_digest=_settings_digest(),
+        generation_settings_digest=_settings_digest(immutable_model_revision),
         qualification_suite_version=qualification_suite_version,
     )
 

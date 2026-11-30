@@ -178,6 +178,59 @@ _LADDER_WALL_CLOCK_BUDGET_SECONDS = 600.0
 
 StructuredOutputValidator = Callable[[BaseModel], Sequence[str]]
 
+# Models that only support temperature=1.0 (custom values cause errors or
+# degraded performance). Matched by prefix on the routed name with any provider
+# prefix stripped, so ``gpt-5`` covers ``gpt-5.5`` and ``openai/gpt-5-mini``.
+TEMPERATURE_RESTRICTED_MODELS = frozenset(
+    {
+        "gpt-5",
+        "gpt-5.4-mini",
+        "gpt-5-nano",
+        "gpt-5-codex",
+        "gemini-3-flash-preview",
+        "gemini-3-pro-preview",
+    }
+)
+RESTRICTED_MODEL_TEMPERATURE = 1.0
+
+
+def is_temperature_restricted_model(model: str) -> bool:
+    """Return whether ``model`` only accepts ``RESTRICTED_MODEL_TEMPERATURE``.
+
+    Args:
+        model (str): Routed model name, with or without provider prefixes
+            (e.g. ``openrouter/openai/gpt-5-nano``).
+
+    Returns:
+        bool: True when the model has a temperature restriction.
+    """
+    model_name = model.lower().rsplit("/", 1)[-1]
+    return any(
+        model_name.startswith(restricted)
+        for restricted in TEMPERATURE_RESTRICTED_MODELS
+    )
+
+
+def provider_temperature(model: str, requested: float | None) -> float | None:
+    """Return the temperature the provider receives when ``requested`` is asked.
+
+    Mirrors the substitution ``_build_completion_params`` applies, from the
+    same model list and value, so a caller that must attest the exact request
+    (the offline tuner's qualified analyst) derives it instead of copying the
+    list.
+
+    Args:
+        model (str): Routed model name the request is sent to.
+        requested (float | None): Temperature the caller asked for.
+
+    Returns:
+        float | None: ``RESTRICTED_MODEL_TEMPERATURE`` for a restricted model,
+        otherwise ``requested`` unchanged.
+    """
+    if is_temperature_restricted_model(model):
+        return RESTRICTED_MODEL_TEMPERATURE
+    return requested
+
 
 class LadderBudgetExhaustedError(LiteLLMClientError):
     """The walk's wall-clock budget ran out before a turn could start.
@@ -837,16 +890,6 @@ class TextGenerationMixin:
 
     SUPPORTED_IMAGE_FORMATS: set[str] = set(SUPPORTED_IMAGE_MIME_TYPES.keys())
 
-    # Models that only support temperature=1.0 (custom values cause errors or degraded performance)
-    TEMPERATURE_RESTRICTED_MODELS = {
-        "gpt-5",
-        "gpt-5.4-mini",
-        "gpt-5-nano",
-        "gpt-5-codex",
-        "gemini-3-flash-preview",
-        "gemini-3-pro-preview",
-    }
-
     # Base-owned attributes these methods read (init'd in the facade ``__init__``).
     config: "LiteLLMConfig"
     logger: logging.Logger
@@ -1204,7 +1247,7 @@ class TextGenerationMixin:
         reject_removed_env(os.environ, {"REFLEXIO_LLM_SEED": ""})
         temperature = kwargs.pop("temperature", self.config.temperature)
         if self._is_temperature_restricted_model(actual_model):
-            params["temperature"] = 1.0
+            params["temperature"] = RESTRICTED_MODEL_TEMPERATURE
         else:
             params["temperature"] = temperature
 
@@ -3107,8 +3150,7 @@ class TextGenerationMixin:
             raise LiteLLMClientError(str(exc)) from exc
 
     def _is_temperature_restricted_model(self, model: str) -> bool:
-        """
-        Check if a model has temperature restrictions (e.g., GPT-5 and Gemini 3 models only support temperature=1.0).
+        """Check if a model only supports ``RESTRICTED_MODEL_TEMPERATURE``.
 
         Args:
             model: Model name to check.
@@ -3116,11 +3158,4 @@ class TextGenerationMixin:
         Returns:
             True if the model has temperature restrictions.
         """
-        model_lower = model.lower()
-        # Strip provider routing prefixes (e.g., "openrouter/openai/gpt-6-luna" -> "gpt-6-luna")
-        model_name = model_lower.rsplit("/", 1)[-1]
-        # Check if model starts with any of the restricted model prefixes
-        return any(
-            model_name.startswith(restricted) or model_name == restricted
-            for restricted in self.TEMPERATURE_RESTRICTED_MODELS
-        )
+        return is_temperature_restricted_model(model)

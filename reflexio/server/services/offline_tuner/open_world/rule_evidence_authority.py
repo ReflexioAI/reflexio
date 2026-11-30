@@ -360,7 +360,9 @@ def qualify_rule_evidence_method(transport: Any) -> RuleEvidenceMethod:
                 output_schema_digest=_digest(schema.model_json_schema()),
                 generation_settings_digest=_digest(
                     {
-                        "transport": generation_settings_digest(),
+                        "transport": generation_settings_digest(
+                            transport.transport_identity.model_revision
+                        ),
                         "input_budget_policy": input_budget_policy(),
                         "wire_normalization": WIRE_NORMALIZATION_VERSION,
                         "stage": generation_profile(
@@ -396,7 +398,9 @@ def qualify_rule_evidence_method(transport: Any) -> RuleEvidenceMethod:
                 output_schema_digest=_digest(schema.model_json_schema()),
                 generation_settings_digest=_digest(
                     {
-                        "transport": generation_settings_digest(),
+                        "transport": generation_settings_digest(
+                            transport.transport_identity.model_revision
+                        ),
                         "profile": PROFILE,
                         "input_budget_policy": input_budget_policy(),
                         "implementation_digest": _trigger_implementation_digest(),

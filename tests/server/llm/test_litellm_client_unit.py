@@ -42,7 +42,10 @@ from reflexio.models.config_schema import (
 from reflexio.models.structured_output import find_schema_keyword
 from reflexio.server import error_reporting
 from reflexio.server.llm._litellm_subprocess import _snapshot_completion_response
-from reflexio.server.llm._litellm_text_generation import _run_isolated_completion
+from reflexio.server.llm._litellm_text_generation import (
+    _run_isolated_completion,
+    provider_temperature,
+)
 from reflexio.server.llm._litellm_types import CompletionResult, ModelProvenance
 from reflexio.server.llm._provider_concurrency import ProviderCapSaturatedError
 from reflexio.server.llm.litellm_client import (
@@ -3085,10 +3088,34 @@ class TestTemperatureRestriction:
             "gpt-5-nano",
             "gpt-5-codex",
             "GPT-5.4-Mini",
+            "gpt-5.5",
+            "gemini/gemini-3-flash-preview",
         ],
     )
     def test_restricted_models(self, client, model):
         assert client._is_temperature_restricted_model(model) is True
+
+    @pytest.mark.parametrize(
+        ("model", "requested", "received"),
+        [
+            ("gpt-5.5", 0, 1.0),
+            ("gemini/gemini-3-flash-preview", 0.2, 1.0),
+            ("gpt-4o", 0, 0),
+            ("minimax/MiniMax-M3", None, None),
+            ("anthropic/claude-sonnet-4-5", 0, 0),
+        ],
+    )
+    def test_provider_temperature_matches_the_built_request(
+        self, client, model, requested, received
+    ):
+        """The analyst's derivation equals what ``_build_completion_params`` sends."""
+        assert provider_temperature(model, requested) == received
+        params = client._build_completion_params(
+            messages=[{"role": "user", "content": "hi"}],
+            model=model,
+            temperature=requested,
+        )[0]
+        assert params["temperature"] == received
 
     @pytest.mark.parametrize(
         "model",
