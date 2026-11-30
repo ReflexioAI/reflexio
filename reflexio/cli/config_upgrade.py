@@ -29,7 +29,7 @@ def convert_config_file(source: Path, destination: Path) -> None:
     try:
         payload, historical_model = LocalConfigFile(
             source
-        ).read_document_for_conversion()
+        ).read_conversion_document_with_eligibility_evidence()
         converted = canonicalize_config_document(payload)
         metadata = (
             {"legacy_eligibility_model": historical_model} if historical_model else None

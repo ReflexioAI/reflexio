@@ -351,7 +351,7 @@ class ShouldRunPrecheckMixin(Generic[TExtractorConfig, TGenerationServiceConfig]
         # The legacy override preserves routing for admitted work and selection
         # of the compatibility adapter. A new, explicit model takes precedence.
         legacy_model = (
-            self.request_context.configurator.get_org_config()._legacy_eligibility_model
+            root_config._legacy_eligibility_model
             if root_config and root_config.extraction_eligibility_disabled
             else None
         )

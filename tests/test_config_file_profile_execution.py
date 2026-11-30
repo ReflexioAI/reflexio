@@ -69,10 +69,7 @@ def test_explicit_conversion_resolves_old_window_before_manual_mode(
     path = tmp_path / "config.json"
     original = encode_config_document(_historical(version, manual)).encode()
     path.write_bytes(original)
-    source, legacy_eligibility_model = LocalConfigFile(
-        path
-    ).read_document_for_conversion()
-    assert legacy_eligibility_model is None
+    source = LocalConfigFile(path).read_document_for_conversion()
     converted = canonicalize_config_document(source)
     assert converted["profile_window_size"] == 23
     assert converted["profile_stride_size"] == (0 if manual else 11)

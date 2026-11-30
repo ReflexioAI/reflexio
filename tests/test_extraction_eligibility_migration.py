@@ -168,6 +168,8 @@ def test_explicit_offline_conversion_keeps_older_model_evidence(tmp_path):
         }
     )
     original.write_text(raw)
+    historical = LocalConfigFile(original).read_document_for_conversion()
+    assert historical["llm_config"]["should_run_model_name"] == "openai/example"
     convert_config_file(original, converted)
     convert_config_file(converted, copy_path)
     assert original.read_text() == raw

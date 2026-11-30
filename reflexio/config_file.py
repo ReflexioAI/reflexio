@@ -463,7 +463,7 @@ class LocalConfigFile:
         document, legacy_model = self.read_document_with_eligibility_evidence()
         return validate_stored_config(document, legacy_eligibility_model=legacy_model)
 
-    def read_document_for_conversion(self) -> tuple[dict[str, Any], str | None]:
+    def _read_conversion_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Read historical policy only for an explicitly selected offline conversion.
 
         Future/foreign formats still refuse; unlike runtime loading, conversion
@@ -484,16 +484,27 @@ class LocalConfigFile:
             # generation. Logical conversion resolves old geometry before it
             # projects the actual mode; do not install zero before that step.
             retire_profile_manual_trigger(document)
-        # A lifetime existed before consent became lifetime-owned. Preserve
-        # its historical opt-out while physical generation is still available;
-        # the subsequent logical canonicalizer cannot recover that evidence.
+        # Resolve pending creation consent while its physical generation is available.
+        return _prepare_pending_creation(document, version), metadata
+
+    def read_document_for_conversion(self) -> dict[str, Any]:
+        """Read historical policy for inspection without rewriting the saved file."""
+        return self._read_conversion_snapshot()[0]
+
+    def read_conversion_document_with_eligibility_evidence(
+        self,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Prepare a copy for offline conversion, retaining historical route evidence."""
         from reflexio.config_migration import retire_extraction_eligibility_switch
+
+        document, metadata = self._read_conversion_snapshot()
+        version = metadata.get("version", 0)
 
         if "skip_should_run_check" not in document:
             _require_canonical_eligibility(document, version)
         current, historical_model = retire_extraction_eligibility_switch(document)
         return (
-            _prepare_pending_creation(current, version),
+            current,
             historical_model or metadata.get("legacy_eligibility_model"),
         )
 
