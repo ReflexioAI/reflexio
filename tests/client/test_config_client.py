@@ -99,9 +99,7 @@ def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset, ro
 
 @pytest.mark.parametrize("clear_models", [False, True])
 @patch("reflexio.client.client.httpx.Client")
-def test_full_save_selects_a_projection_both_server_versions_accept(
-    mock_session, clear_models
-):
+def test_full_save_can_clear_overrides_after_a_rollback(mock_session, clear_models):
     legacy = {
         "storage_config": None,
         "llm_config": {"should_run_model_name": "openai/dormant"},
@@ -124,7 +122,7 @@ def test_full_save_selects_a_projection_both_server_versions_accept(
     read, probe, write = session.request.call_args_list
     assert [call.args[0] for call in (read, probe, write)] == ["GET", "GET", "POST"]
     assert "Reflexio-Config-Format" in read.kwargs["headers"]
-    assert "Reflexio-Config-Format" not in probe.kwargs["headers"]
+    assert "Reflexio-Config-Format" in probe.kwargs["headers"]
     assert "Reflexio-Config-Format" not in write.kwargs["headers"]
     payload = write.kwargs["json"]
     assert payload["skip_should_run_check"] is True
@@ -135,6 +133,21 @@ def test_full_save_selects_a_projection_both_server_versions_accept(
             "should_run_model_name": "openai/dormant",
             "evaluation_model_name": None,
         }
+
+
+@patch("reflexio.client.client.httpx.Client")
+def test_full_save_leaves_omitted_eligibility_to_the_current_server(mock_session):
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response({"storage_config": None, "llm_config": None}),
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    assert client.set_config({"storage_config": None, "llm_config": None})["success"]
+    write = session.request.call_args.kwargs
+    assert write["headers"]["Reflexio-Config-Format"] == "eligibility-selector"
+    assert "skip_should_run_check" not in write["json"]
+    assert write["json"]["llm_config"] is None
 
 
 @pytest.mark.parametrize("kind", ["set_config", "update_config"])
@@ -163,9 +176,7 @@ def test_explicit_eligibility_writes_use_the_pre_upgrade_protocol(
     assert getattr(client, kind)(payload)["success"]
     probe, write = session.request.call_args_list
     assert probe.args[0] == "GET"
-    assert ("Reflexio-Config-Format" in probe.kwargs["headers"]) is (
-        kind == "update_config"
-    )
+    assert "Reflexio-Config-Format" in probe.kwargs["headers"]
     assert write.args[0] == "POST"
     assert write.args[1].endswith(f"/api/{kind}")
     assert "Reflexio-Config-Format" not in write.kwargs["headers"]
