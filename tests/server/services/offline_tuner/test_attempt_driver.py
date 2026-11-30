@@ -825,6 +825,35 @@ def test_a_claimless_freeze_is_refused_with_its_job_id(
     assert exc_info.value.job_id == 88
 
 
+def test_first_eligible_freeze_activates_qualified_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frozen = SimpleNamespace(
+        claim=OptimizationJobClaim(job_id=88, owner="worker", fence=3, expires_at=1),
+        job=SimpleNamespace(job_id=88),
+        bundle=SimpleNamespace(digest="f" * 64),
+    )
+    freezes = _with_eligible_selection(monkeypatch, frozen)
+    activations = []
+
+    @dataclass
+    class AnalysisStore:
+        clock: Any
+
+        def reconcile_authority(self) -> None:
+            assert not freezes
+            activations.append(self.clock())
+
+    pipeline = SimpleNamespace(analysis_store=AnalysisStore(clock=lambda: 0))
+    now = 3 * _DAY + 10
+    assert (
+        _freeze(_FreezeStorage(playbook=_playbook()), now=now, pipeline=pipeline).job_id
+        == 88
+    )
+    assert activations == [now]
+    assert len(freezes) == 1
+
+
 def test_a_claimed_freeze_carries_the_callers_lease_and_a_unique_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
