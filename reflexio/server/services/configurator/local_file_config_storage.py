@@ -192,7 +192,7 @@ class LocalFileConfigStorage(ConfigStorage):
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return OfflineTunerConfig()
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             logger.warning(
                 "Offline tuner switch at %s is unreadable (%s); treating it as off",
                 path,

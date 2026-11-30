@@ -13,6 +13,7 @@ outcome.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from fastapi import (
@@ -35,11 +36,18 @@ from reflexio.models.api_schema.offline_tuner_schema import (
 from reflexio.server.api_endpoints.request_context import RequestContext
 from reflexio.server.auth import default_get_org_id
 from reflexio.server.cache import reflexio_cache
+from reflexio.server.middleware import backstop_for
 from reflexio.server.services.local_offline_tuner import runner
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/offline_tuner", tags=["offline_tuner"])
+
+_RUN_PATH = "/api/offline_tuner/run"
+#: Admission must finish well inside the request's HTTP timeout: a request the
+#: timeout middleware abandons never sends its response, so its background half
+#: would never run.
+_ADMISSION_SHARE_OF_BACKSTOP = 0.5
 
 
 def get_local_tuner_context(
@@ -102,10 +110,16 @@ def run_offline_tuner(
     Raises:
         HTTPException: 409 with ``code`` ``offline_tuner_disabled``,
             ``attempt_already_running``, ``needs_embeddings``,
-            ``tuner_not_composed`` or ``evidence_not_eligible``.
+            ``tuner_not_composed``, ``evidence_not_eligible`` or
+            ``admission_timed_out``.
     """
+    deadline = time.monotonic() + _ADMISSION_SHARE_OF_BACKSTOP * backstop_for(
+        _RUN_PATH, False
+    )
     try:
-        start = runner.begin_local_playbook_attempt(context)
+        start = runner.begin_local_playbook_attempt(
+            context, admission_deadline=deadline
+        )
     except runner.LocalTunerRefusedError as exc:
         raise _refusal(exc) from exc
     attempt = start.attempt

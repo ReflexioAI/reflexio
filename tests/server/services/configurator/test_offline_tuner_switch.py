@@ -61,4 +61,7 @@ def test_an_invalid_sidecar_reads_as_off(tmp_path: Path) -> None:
         sidecar.write_text(garbage)
         assert configurator.get_offline_tuner_config(read_saved=True).enabled is False
 
+    sidecar.write_bytes(b'\xff\xfe{"enabled": true}')
+    assert configurator.get_offline_tuner_config(read_saved=True).enabled is False
+
     assert not list(sidecar.parent.glob("*.tmp")), "no temp file left behind"

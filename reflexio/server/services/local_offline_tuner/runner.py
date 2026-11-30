@@ -9,9 +9,11 @@ needs around them:
 * **One switch.** ``configurator.get_offline_tuner_config()`` gates every run,
   and the saved value is re-read before each model dispatch, so switching the
   tuner off stops a run that is already in flight before its next paid call.
-* **No overlap.** An in-process lock per org, plus a durable read of any
-  attempt holding a live lease, so two runs never overlap -- across the
-  run-now route, the daily scheduler and a second server process.
+* **No overlap.** A run lock held from admission until the attempt finishes
+  (an in-process lock per org plus an OS file lock beside the SQLite file, so
+  it also covers a second server process on the same dataset), plus a durable
+  read of any attempt holding a live lease -- so two runs never overlap across
+  the run-now route, the daily scheduler and other processes.
 * **The same bounded choice as the hosted sweep.** One playbook per tick, taken
   from the head of the queue of playbooks without a progress record today.
 * **Refusals before spending.** Disabled, already running, no embeddings and a
@@ -38,8 +40,11 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, cast
+
+from filelock import FileLock
+from filelock import Timeout as FileLockTimeout
 
 from reflexio.models.config_schema import Config
 from reflexio.server.llm import ProviderRequestGuardError
@@ -93,6 +98,7 @@ RefusalCode = Literal[
     "needs_embeddings",
     "tuner_not_composed",
     "evidence_not_eligible",
+    "admission_timed_out",
 ]
 
 _REFUSAL_MESSAGES: dict[str, str] = {
@@ -107,6 +113,9 @@ _REFUSAL_MESSAGES: dict[str, str] = {
     ),
     "evidence_not_eligible": (
         "The evidence for this playbook does not warrant a tuning attempt."
+    ),
+    "admission_timed_out": (
+        "Starting the run took too long, so nothing was started. Try again."
     ),
 }
 
@@ -174,7 +183,7 @@ class LocalPlaybookAttempt:
     storage: Any
     freeze: driver.OpenWorldAttemptFreeze
     configurator: OfflineTunerSwitchConfigurator
-    lock: threading.Lock
+    lock: RunLock
 
     @property
     def job_id(self) -> int:
@@ -217,6 +226,64 @@ _org_locks: dict[str, threading.Lock] = {}
 def _org_lock(org_id: str) -> threading.Lock:
     with _locks_guard:
         return _org_locks.setdefault(org_id, threading.Lock())
+
+
+def _dataset_lock_path(storage: Any) -> str | None:
+    """The cross-process run-lock file for a file-backed SQLite dataset."""
+    db_path = getattr(storage, "db_path", None)
+    if not isinstance(db_path, str) or db_path in ("", ":memory:"):
+        return None
+    if db_path.startswith("file:"):
+        return None
+    return f"{db_path}.offline_tuner.lock"
+
+
+@dataclass
+class RunLock:
+    """One org's run lock: this process's threads and every other process.
+
+    Held from admission until the attempt finishes, possibly released by a
+    different thread (the background half), which is why the file lock is not
+    thread-local.
+    """
+
+    thread_lock: threading.Lock
+    file_lock: FileLock | None = None
+    _held: bool = field(default=False, init=False)
+
+    def try_acquire(self) -> bool:
+        """Take both locks without waiting; take neither on failure."""
+        if not self.thread_lock.acquire(blocking=False):
+            return False
+        if self.file_lock is not None:
+            try:
+                self.file_lock.acquire()
+            except FileLockTimeout:
+                self.thread_lock.release()
+                return False
+        self._held = True
+        return True
+
+    def release(self) -> None:
+        """Release both locks; a second call is a no-op."""
+        if not self._held:
+            return
+        self._held = False
+        try:
+            if self.file_lock is not None:
+                self.file_lock.release()
+        finally:
+            self.thread_lock.release()
+
+
+def _run_lock(org_id: str, storage: Any) -> RunLock:
+    path = _dataset_lock_path(storage)
+    return RunLock(
+        thread_lock=_org_lock(org_id),
+        file_lock=(
+            None if path is None else FileLock(path, blocking=False, thread_local=False)
+        ),
+    )
 
 
 def _switch(context: LocalTunerContext) -> OfflineTunerSwitchConfigurator:
@@ -293,7 +360,10 @@ def _build_pipeline(
 
 
 def begin_local_playbook_attempt(
-    context: LocalTunerContext, *, now: int | None = None
+    context: LocalTunerContext,
+    *,
+    now: int | None = None,
+    admission_deadline: float | None = None,
 ) -> LocalTunerStart:
     """Run the fast half of one tick: gate, queue head, embeddings, freeze.
 
@@ -303,6 +373,10 @@ def begin_local_playbook_attempt(
     Args:
         context (LocalTunerContext): The org's request context.
         now (int | None): Unix-seconds clock override.
+        admission_deadline (float | None): A ``time.monotonic()`` instant
+            after which nothing is frozen. A request passes one below its HTTP
+            timeout, so a response that will never be sent cannot leave a
+            frozen attempt behind; a scheduler passes none.
 
     Returns:
         LocalTunerStart: ``queue_empty`` with no attempt, or ``attempt_frozen``
@@ -321,8 +395,8 @@ def begin_local_playbook_attempt(
         raise LocalTunerRefusedError("tuner_not_composed")
     status_reads = _status_reads(storage)
     org_id = context.org_id
-    lock = _org_lock(org_id)
-    if not lock.acquire(blocking=False):
+    lock = _run_lock(org_id, storage)
+    if not lock.try_acquire():
         raise LocalTunerRefusedError("attempt_already_running")
     handed_off = False
     try:
@@ -356,6 +430,8 @@ def begin_local_playbook_attempt(
                 exc,
             )
             raise LocalTunerRefusedError("needs_embeddings") from exc
+        if admission_deadline is not None and time.monotonic() >= admission_deadline:
+            raise LocalTunerRefusedError("admission_timed_out")
         try:
             freeze = driver.freeze_open_world_attempt(
                 org_id=org_id,

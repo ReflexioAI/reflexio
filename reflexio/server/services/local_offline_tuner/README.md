@@ -36,7 +36,8 @@ finish_local_playbook_attempt  <------------+
 
 
 - **One switch, a sidecar file** - `DefaultConfigurator.get_offline_tuner_config()` reads `configs/offline_tuner_<org>.json`, kept out of the org config so clearing data or rewriting the config does not switch tuning off. Missing or invalid reads as off.
-- **Re-read before each dispatch** - `finish_local_playbook_attempt` runs the attempt inside a `completion_io_scope` hook that re-reads the saved switch and refuses the next physical model call once it is off. The hook never alters a request.
-- **Never overlap** - an in-process lock per org and a durable read of any attempt holding a live lease (`load_in_flight_open_world_attempt`). The lease lapses on its own after a crash.
+- **Re-read before each dispatch** - `finish_local_playbook_attempt` runs the attempt inside a `completion_io_scope` hook that re-reads the saved switch and refuses the next physical model completion once it is off. The hook never alters a request. It does not cover publication: an attempt whose last analyst call was already accepted still embeds and publishes its successor.
+- **Never overlap** - a run lock held from admission until the attempt finishes (an in-process lock per org plus a file lock beside the SQLite file, `<db>.offline_tuner.lock`, for other processes on the same dataset) and a durable read of any attempt holding a live lease (`load_in_flight_open_world_attempt`). The lease lapses on its own after a crash.
+- **Admission stays inside the HTTP timeout** - the run route gives admission half the route's backstop; past it nothing is frozen (`admission_timed_out`), because a response the timeout middleware abandons never starts its background half.
 - **No environment reads, no named provider** - the generation model comes from the org config through `resolve_model_name(ModelRole.GENERATION)`, so API-key providers and `local-cli/<host>` routes on a subscription login both run.
 - **No text-only fallback** - publication embeds the successor, so a run without a working embedding provider is refused (`needs_embeddings`), never degraded.

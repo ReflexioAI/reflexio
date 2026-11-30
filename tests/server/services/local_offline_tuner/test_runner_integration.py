@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import pytest
+from filelock import FileLock
 
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
@@ -128,12 +130,13 @@ def test_a_held_lock_or_a_live_lease_refuses_a_second_run(
     attempt = start.attempt
     assert attempt is not None and attempt.playbook_id == playbook_id
 
-    # Same process: the in-process lock answers.
+    # Same process: the run lock answers.
     with pytest.raises(runner.LocalTunerRefusedError) as in_process:
         runner.begin_local_playbook_attempt(cli_context)
     assert in_process.value.code == "attempt_already_running"
+    assert in_process.value.detail == {}
 
-    # Another process: only the durable lease is visible to it.
+    # With the run lock free (a crashed holder), the durable lease still answers.
     attempt.lock.release()
     try:
         with pytest.raises(runner.LocalTunerRefusedError) as durable:
@@ -144,9 +147,45 @@ def test_a_held_lock_or_a_live_lease_refuses_a_second_run(
             "user_playbook_id": playbook_id,
         }
     finally:
-        assert attempt.lock.acquire(blocking=False)
+        assert attempt.lock.try_acquire()
     runner.finish_local_playbook_attempt(attempt)
     assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
+
+
+def test_another_process_holding_the_dataset_lock_refuses_a_run(
+    cli_context: Any,
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    other_process = FileLock(
+        f"{cli_context.storage.db_path}.offline_tuner.lock", blocking=False
+    )
+    other_process.acquire()
+    try:
+        with pytest.raises(runner.LocalTunerRefusedError) as refused:
+            runner.begin_local_playbook_attempt(cli_context)
+        assert refused.value.code == "attempt_already_running"
+    finally:
+        other_process.release()
+    # This process's own lock was not left held by the refusal.
+    start = runner.begin_local_playbook_attempt(cli_context)
+    assert start.attempt is not None
+    start.attempt.lock.release()
+
+
+def test_a_passed_admission_deadline_freezes_nothing(cli_context: Any) -> None:
+    seed_served_playbook(cli_context.storage)
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(
+            cli_context, admission_deadline=time.monotonic()
+        )
+
+    assert refused.value.code == "admission_timed_out"
+    assert _progress(cli_context) == []
+    assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
+    start = runner.begin_local_playbook_attempt(cli_context)
+    assert start.attempt is not None, "the refusal released the run lock"
+    start.attempt.lock.release()
 
 
 def test_one_tick_freezes_runs_and_publishes_through_a_host_cli(
