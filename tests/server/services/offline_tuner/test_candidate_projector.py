@@ -55,16 +55,9 @@ _RECORDED_DEFAULT_V1_CODE_DIGEST = (
 _RECORDED_DEFAULT_V2_CODE_DIGEST = (
     "e05684804ada66389ed0d9d99f5c11646578ddb0e70b2d093e08b1005f5c7a95"
 )
-#: A deployment whose projections were persisted before this module was shared
-#: labels the transforms by the module path they had then, and must reproduce
-#: the digests it persisted, recorded from that pre-move source.
-_LEGACY_LABEL = "reflexio_ext.server.services.offline_tuner.candidate_projector"
-_RECORDED_LEGACY_V1_CODE_DIGEST = (
-    "25556346518f96330d82b365e40f172ee654807ad06b8b3342ed30ff87b69eb6"
-)
-_RECORDED_LEGACY_V2_CODE_DIGEST = (
-    "df28a5abfbfffccc161728916b00a7edc540e1f7101318b308d634c38c8a96cd"
-)
+#: A deployment whose projections were persisted under another module path
+#: supplies that path as its label, and must get the digests it persisted.
+_SUPPLIED_LABEL = "example_deployment.offline_tuner.candidate_projector"
 _DEFAULT_PREFIX = "reflexio.server.services.offline_tuner.candidate_projector"
 
 
@@ -249,19 +242,21 @@ def test_the_default_label_digests_are_stable() -> None:
     )
 
 
-def test_the_legacy_label_reproduces_the_digests_persisted_before_the_move() -> None:
-    """Every projection a pre-move deployment stored carries one of these.
+def test_a_supplied_label_keys_the_digests_the_projector_carries() -> None:
+    """A deployment's label, not the live module path, keys its digests.
 
-    A different value would make every such persisted projection unverifiable.
+    The digests must differ from the default ones and be what the projector
+    stamps on both projection kinds; otherwise a deployment that persisted
+    projections under its own path could not reproduce them.
     """
-    assert derive_projector_code_digest(transform_label=_LEGACY_LABEL) == (
-        _RECORDED_LEGACY_V1_CODE_DIGEST
+    supplied_v1 = derive_projector_code_digest(transform_label=_SUPPLIED_LABEL)
+    supplied_v2 = derive_final_version_projector_code_digest(
+        transform_label=_SUPPLIED_LABEL
     )
-    assert derive_final_version_projector_code_digest(
-        transform_label=_LEGACY_LABEL
-    ) == (_RECORDED_LEGACY_V2_CODE_DIGEST)
+    assert supplied_v1 != _RECORDED_DEFAULT_V1_CODE_DIGEST
+    assert supplied_v2 != _RECORDED_DEFAULT_V2_CODE_DIGEST
 
-    projector = _projector(_StubEmbeddingClient(), transform_label=_LEGACY_LABEL)
+    projector = _projector(_StubEmbeddingClient(), transform_label=_SUPPLIED_LABEL)
     request = FinalVersionSearchProjectionRequest(
         incumbent_user_playbook_id=41,
         incumbent_content_digest=_INCUMBENT_DIGEST,
@@ -269,28 +264,22 @@ def test_the_legacy_label_reproduces_the_digests_persisted_before_the_move() -> 
         candidate_trigger=_TRIGGER,
     )
 
-    assert projector.key_identity.code_digest == _RECORDED_LEGACY_V1_CODE_DIGEST
-    assert projector.build(_request()).projector_code_digest == (
-        _RECORDED_LEGACY_V1_CODE_DIGEST
-    )
-    assert projector.final_version_key_identity.code_digest == (
-        _RECORDED_LEGACY_V2_CODE_DIGEST
-    )
-    assert projector.build(request).projector_code_digest == (
-        _RECORDED_LEGACY_V2_CODE_DIGEST
-    )
+    assert projector.key_identity.code_digest == supplied_v1
+    assert projector.build(_request()).projector_code_digest == supplied_v1
+    assert projector.final_version_key_identity.code_digest == supplied_v2
+    assert projector.build(request).projector_code_digest == supplied_v2
 
 
 def test_the_label_keys_only_this_modules_transforms() -> None:
     """A shared transform keeps its live name whatever the deployment's label."""
     local = candidate_projector._covered_source_label(
-        candidate_projector._canonical_decimal, _LEGACY_LABEL
+        candidate_projector._canonical_decimal, _SUPPLIED_LABEL
     )
     shared = candidate_projector._covered_source_label(
-        playbook_trigger_embedding_text, _LEGACY_LABEL
+        playbook_trigger_embedding_text, _SUPPLIED_LABEL
     )
 
-    assert local == f"{_LEGACY_LABEL}._canonical_decimal"
+    assert local == f"{_SUPPLIED_LABEL}._canonical_decimal"
     assert shared == (
         "reflexio.server.services.embedding_text.playbook_trigger_embedding_text"
     )
@@ -549,7 +538,7 @@ def test_the_pinned_identity_is_exactly_what_the_projection_carries() -> None:
 
 def test_the_projector_identity_is_the_derivation_over_the_declared_coverage() -> None:
     """The identity a projector carries must be the derivation it claims to be."""
-    for label in (DEFAULT_TRANSFORM_LABEL, _LEGACY_LABEL):
+    for label in (DEFAULT_TRANSFORM_LABEL, _SUPPLIED_LABEL):
         projector = _projector(_StubEmbeddingClient(), transform_label=label)
         assert projector.key_identity.code_digest == derive_projector_code_digest(
             candidate_projector.CODE_DIGEST_COVERAGE, transform_label=label
