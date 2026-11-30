@@ -189,9 +189,9 @@ def run_native_cli(argv: list[str], **kwargs: Any) -> subprocess.CompletedProces
     timeout = float(kwargs["timeout"])
     if not math.isfinite(timeout) or timeout <= 0:
         raise subprocess.TimeoutExpired(argv, timeout)
+    deadline = min(worker.deadline, time.monotonic() + timeout)
     # Fail here, as Popen would, before a launch owner or its capacity is taken.
     reject_invalid_launch_strings(argv, kwargs.get("cwd"), kwargs.get("env"))
-    deadline = min(worker.deadline, time.monotonic() + timeout)
     if not worker.lock.acquire(timeout=remaining_native_time(deadline)):
         raise LLMHardTimeoutError("Native CLI request expired waiting for its launcher")
     try:

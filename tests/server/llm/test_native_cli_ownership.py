@@ -1450,6 +1450,21 @@ def test_launch_owner_rejects_invalid_strings_before_popen(
     assert execution.exit_confirmed and execution.process is None
 
 
+def test_launch_string_check_does_not_depend_on_filesystem_encoding(monkeypatch):
+    """A worker in an ASCII locale must still pass text its owner can encode."""
+    from reflexio.server.llm import _native_cli_process as process_module
+
+    def ascii_only(value):
+        return os.fspath(value).encode("ascii")
+
+    monkeypatch.setattr(process_module.os, "fsencode", ascii_only)
+    process_module.reject_invalid_launch_strings(
+        ["cli", "café"], "répertoire", {"PROMPT": "naïve"}
+    )
+    with pytest.raises(ValueError, match="embedded null byte"):
+        process_module.reject_invalid_launch_strings([b"cli\x00"])
+
+
 class NativeProbeAnswer(BaseModel):
     answer: str
 

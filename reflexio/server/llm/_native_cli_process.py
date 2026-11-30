@@ -310,22 +310,32 @@ def _remaining(request: dict[str, Any]) -> float:
 
 
 def reject_invalid_launch_strings(
-    argv: list[str], cwd: Any = None, env: dict[str, str] | None = None
+    argv: list[Any], cwd: Any = None, env: dict[Any, Any] | None = None
 ) -> None:
     """Raise the ``Popen`` error for OS strings no native launch can carry.
 
     OpenClaw carries user prompt text in argv, including potentially NUL. The
     completion worker checks before dispatch, so a rejected request never
     takes a launch owner; the owner checks again before its own ``Popen``.
+    The values are inspected as given, never encoded: the worker and the
+    ``-I`` owner can disagree on the filesystem encoding, and an encodable
+    string is the owner's ``Popen`` to judge.
     """
+
+    def contains(value: Any, char: str) -> bool:
+        path = os.fspath(value)
+        if isinstance(path, bytes):
+            return char.encode() in path
+        return char in path
+
     os_strings = list(argv)
     if cwd is not None:
         os_strings.append(cwd)
     for key, value in (env or {}).items():
-        if os.name != "nt" and b"=" in os.fsencode(key):
+        if os.name != "nt" and contains(key, "="):
             raise ValueError("illegal environment variable name")
         os_strings.extend((key, value))
-    if any(b"\x00" in os.fsencode(value) for value in os_strings):
+    if any(contains(value, "\x00") for value in os_strings):
         raise ValueError("embedded null byte")
 
 
