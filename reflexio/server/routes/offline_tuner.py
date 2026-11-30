@@ -126,11 +126,7 @@ def run_offline_tuner(
     if attempt is None:
         response.status_code = status.HTTP_200_OK
         return OfflineTunerRunResponse(status="queue_empty", tuner=body.tuner)
-    try:
-        background_tasks.add_task(_finish_in_background, attempt)
-    except BaseException:
-        attempt.lock.release()
-        raise
+    background_tasks.add_task(_finish_in_background, attempt)
     return OfflineTunerRunResponse(
         status="accepted",
         tuner=body.tuner,

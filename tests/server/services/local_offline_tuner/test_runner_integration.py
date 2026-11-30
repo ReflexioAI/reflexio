@@ -119,35 +119,37 @@ def test_an_unresolvable_generation_model_is_not_composed(
     context.storage.conn.close()
 
 
-def test_a_held_lock_or_a_live_lease_refuses_a_second_run(
+def test_an_admission_in_progress_or_a_live_lease_refuses_a_second_run(
     cli_context: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     playbook_id = seed_served_playbook(cli_context.storage)
     fake_dispatch(
         monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
     )
-    start = runner.begin_local_playbook_attempt(cli_context)
-    attempt = start.attempt
-    assert attempt is not None and attempt.playbook_id == playbook_id
 
-    # Same process: the run lock answers.
-    with pytest.raises(runner.LocalTunerRefusedError) as in_process:
-        runner.begin_local_playbook_attempt(cli_context)
-    assert in_process.value.code == "attempt_already_running"
-    assert in_process.value.detail == {}
-
-    # With the run lock free (a crashed holder), the durable lease still answers.
-    attempt.lock.release()
+    # Another admission holds the lock: refused before anything is read.
+    other = runner._admission_lock(cli_context.org_id, cli_context.storage)  # noqa: SLF001
+    assert other.try_acquire()
     try:
-        with pytest.raises(runner.LocalTunerRefusedError) as durable:
+        with pytest.raises(runner.LocalTunerRefusedError) as admitting:
             runner.begin_local_playbook_attempt(cli_context)
-        assert durable.value.code == "attempt_already_running"
-        assert durable.value.detail == {
-            "job_id": attempt.job_id,
-            "user_playbook_id": playbook_id,
-        }
+        assert admitting.value.code == "attempt_already_running"
+        assert admitting.value.detail == {}
     finally:
-        assert attempt.lock.try_acquire()
+        other.release()
+
+    # A frozen attempt's live lease refuses every later admission, in this
+    # process or any other, with no lock held in memory.
+    attempt = runner.begin_local_playbook_attempt(cli_context).attempt
+    assert attempt is not None and attempt.playbook_id == playbook_id
+    with pytest.raises(runner.LocalTunerRefusedError) as durable:
+        runner.begin_local_playbook_attempt(cli_context)
+    assert durable.value.code == "attempt_already_running"
+    assert durable.value.detail == {
+        "job_id": attempt.job_id,
+        "user_playbook_id": playbook_id,
+    }
+
     runner.finish_local_playbook_attempt(attempt)
     assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
 
@@ -166,10 +168,8 @@ def test_another_process_holding_the_dataset_lock_refuses_a_run(
         assert refused.value.code == "attempt_already_running"
     finally:
         other_process.release()
-    # This process's own lock was not left held by the refusal.
-    start = runner.begin_local_playbook_attempt(cli_context)
-    assert start.attempt is not None
-    start.attempt.lock.release()
+    # The refusal left neither lock held.
+    assert runner.begin_local_playbook_attempt(cli_context).attempt is not None
 
 
 def test_a_passed_admission_deadline_freezes_nothing(cli_context: Any) -> None:
@@ -184,8 +184,7 @@ def test_a_passed_admission_deadline_freezes_nothing(cli_context: Any) -> None:
     assert _progress(cli_context) == []
     assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
     start = runner.begin_local_playbook_attempt(cli_context)
-    assert start.attempt is not None, "the refusal released the run lock"
-    start.attempt.lock.release()
+    assert start.attempt is not None, "the refusal released the admission lock"
 
 
 def test_one_tick_freezes_runs_and_publishes_through_a_host_cli(
@@ -317,3 +316,18 @@ def test_concurrent_begins_admit_exactly_one(
     attempt = started[0].attempt
     assert attempt is not None
     runner.finish_local_playbook_attempt(attempt)
+
+
+def test_a_failing_lock_file_does_not_strand_the_admission_lock() -> None:
+    class Unopenable:
+        def acquire(self) -> None:
+            raise PermissionError("lock file is not writable")
+
+    thread_lock = threading.Lock()
+    lock = runner.AdmissionLock(thread_lock=thread_lock, file_lock=Unopenable())  # type: ignore[arg-type]
+
+    with pytest.raises(PermissionError):
+        lock.try_acquire()
+
+    assert thread_lock.acquire(blocking=False), "the in-process lock was released"
+    thread_lock.release()

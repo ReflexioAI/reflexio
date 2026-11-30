@@ -9,11 +9,13 @@ needs around them:
 * **One switch.** ``configurator.get_offline_tuner_config()`` gates every run,
   and the saved value is re-read before each model dispatch, so switching the
   tuner off stops a run that is already in flight before its next paid call.
-* **No overlap.** A run lock held from admission until the attempt finishes
-  (an in-process lock per org plus an OS file lock beside the SQLite file, so
-  it also covers a second server process on the same dataset), plus a durable
-  read of any attempt holding a live lease -- so two runs never overlap across
-  the run-now route, the daily scheduler and other processes.
+* **No overlap.** Admission reads whether any attempt holds a live lease and
+  freezes its own under an admission lock (an in-process lock per org plus a
+  file lock beside the SQLite file, so a second server process on the same
+  dataset is covered too). Once frozen, the attempt's own lease refuses every
+  other admission until it terminalizes or lapses, so nothing in process memory
+  has to outlive the request -- across the run-now route, the daily scheduler
+  and other processes.
 * **The same bounded choice as the hosted sweep.** One playbook per tick, taken
   from the head of the queue of playbooks without a progress record today.
 * **Refusals before spending.** Disabled, already running, no embeddings and a
@@ -172,9 +174,8 @@ class OpenWorldTunerStatusReads(Protocol):
 class LocalPlaybookAttempt:
     """A frozen attempt whose model calls have not run yet.
 
-    Holds the org's run lock. ``finish_local_playbook_attempt`` releases it,
-    so every attempt returned by ``begin_local_playbook_attempt`` must be
-    finished exactly once.
+    Its live job lease is what keeps other runs out until it finishes, so an
+    attempt that is never finished blocks new runs only until the lease lapses.
     """
 
     org_id: str
@@ -183,7 +184,6 @@ class LocalPlaybookAttempt:
     storage: Any
     freeze: driver.OpenWorldAttemptFreeze
     configurator: OfflineTunerSwitchConfigurator
-    lock: RunLock
 
     @property
     def job_id(self) -> int:
@@ -239,12 +239,11 @@ def _dataset_lock_path(storage: Any) -> str | None:
 
 
 @dataclass
-class RunLock:
-    """One org's run lock: this process's threads and every other process.
+class AdmissionLock:
+    """Serializes admission for one dataset: this process's threads and others.
 
-    Held from admission until the attempt finishes, possibly released by a
-    different thread (the background half), which is why the file lock is not
-    thread-local.
+    Held only while one admission reads the in-flight lease and freezes; the
+    frozen attempt's lease takes over from there.
     """
 
     thread_lock: threading.Lock
@@ -261,6 +260,9 @@ class RunLock:
             except FileLockTimeout:
                 self.thread_lock.release()
                 return False
+            except BaseException:
+                self.thread_lock.release()
+                raise
         self._held = True
         return True
 
@@ -276,9 +278,9 @@ class RunLock:
             self.thread_lock.release()
 
 
-def _run_lock(org_id: str, storage: Any) -> RunLock:
+def _admission_lock(org_id: str, storage: Any) -> AdmissionLock:
     path = _dataset_lock_path(storage)
-    return RunLock(
+    return AdmissionLock(
         thread_lock=_org_lock(org_id),
         file_lock=(
             None if path is None else FileLock(path, blocking=False, thread_local=False)
@@ -367,8 +369,9 @@ def begin_local_playbook_attempt(
 ) -> LocalTunerStart:
     """Run the fast half of one tick: gate, queue head, embeddings, freeze.
 
-    Makes no model call. On success the returned attempt holds the org's run
-    lock until ``finish_local_playbook_attempt`` releases it.
+    Makes no model call. The returned attempt holds a live job lease, which
+    refuses other admissions until ``finish_local_playbook_attempt``
+    terminalizes it.
 
     Args:
         context (LocalTunerContext): The org's request context.
@@ -395,10 +398,9 @@ def begin_local_playbook_attempt(
         raise LocalTunerRefusedError("tuner_not_composed")
     status_reads = _status_reads(storage)
     org_id = context.org_id
-    lock = _run_lock(org_id, storage)
+    lock = _admission_lock(org_id, storage)
     if not lock.try_acquire():
         raise LocalTunerRefusedError("attempt_already_running")
-    handed_off = False
     try:
         clock = int(time.time()) if now is None else now
         in_flight = status_reads.load_in_flight_open_world_attempt(now=clock)
@@ -486,13 +488,10 @@ def begin_local_playbook_attempt(
             storage=storage,
             freeze=freeze,
             configurator=configurator,
-            lock=lock,
         )
-        handed_off = True
         return LocalTunerStart(outcome=OUTCOME_FROZEN, attempt=attempt)
     finally:
-        if not handed_off:
-            lock.release()
+        lock.release()
 
 
 def _dispatch_only_while_enabled(
@@ -543,7 +542,7 @@ def outcome_label(result: driver.OpenWorldAttemptResult) -> str:
 
 
 def finish_local_playbook_attempt(attempt: LocalPlaybookAttempt) -> str:
-    """Run the paid half of one attempt, record its outcome, release the lock.
+    """Run the paid half of one attempt and record its outcome.
 
     The runner converts analysis failures into durable terminal records, so an
     exception here is an infrastructure fault; it is recorded as
@@ -556,46 +555,41 @@ def finish_local_playbook_attempt(attempt: LocalPlaybookAttempt) -> str:
         str: The outcome label recorded for this attempt.
     """
     try:
-        try:
-            with completion_io_scope(
-                _dispatch_only_while_enabled(attempt.configurator)
-            ):
-                result = driver.complete_open_world_attempt(
-                    pipeline=attempt.pipeline,
-                    storage=attempt.storage,
-                    freeze=attempt.freeze,
-                    # One project per local org, so the org names it.
-                    project_id=lambda: attempt.org_id,
-                )
-        except Exception:
-            _record(
-                org_id=attempt.org_id,
+        with completion_io_scope(_dispatch_only_while_enabled(attempt.configurator)):
+            result = driver.complete_open_world_attempt(
+                pipeline=attempt.pipeline,
                 storage=attempt.storage,
-                playbook_id=attempt.playbook_id,
-                outcome=OUTCOME_ERROR,
-                job_id=attempt.job_id,
+                freeze=attempt.freeze,
+                # One project per local org, so the org names it.
+                project_id=lambda: attempt.org_id,
             )
-            raise
-        label = outcome_label(result)
+    except Exception:
         _record(
             org_id=attempt.org_id,
             storage=attempt.storage,
             playbook_id=attempt.playbook_id,
-            outcome=label,
-            job_id=result.job_id,
-            detail=result.failure_detail,
+            outcome=OUTCOME_ERROR,
+            job_id=attempt.job_id,
         )
-        _ops.info(
-            "event=local_offline_tuner_attempt org=%s user_playbook_id=%s "
-            "job_id=%s outcome=%s",
-            attempt.org_id,
-            attempt.playbook_id,
-            result.job_id,
-            label,
-        )
-        return label
-    finally:
-        attempt.lock.release()
+        raise
+    label = outcome_label(result)
+    _record(
+        org_id=attempt.org_id,
+        storage=attempt.storage,
+        playbook_id=attempt.playbook_id,
+        outcome=label,
+        job_id=result.job_id,
+        detail=result.failure_detail,
+    )
+    _ops.info(
+        "event=local_offline_tuner_attempt org=%s user_playbook_id=%s "
+        "job_id=%s outcome=%s",
+        attempt.org_id,
+        attempt.playbook_id,
+        result.job_id,
+        label,
+    )
+    return label
 
 
 def run_local_offline_tuner_once(
@@ -694,6 +688,7 @@ __all__ = [
     "OUTCOME_FROZEN",
     "OUTCOME_QUEUE_EMPTY",
     "LocalPlaybookAttempt",
+    "AdmissionLock",
     "LocalTunerContext",
     "LocalTunerRefusedError",
     "LocalTunerStart",
