@@ -626,6 +626,26 @@ class SQLiteProfileTuningMixin:
             )
             return True
 
+    def release_profile_tuning_reservation(self, selected: ProfileTuningInput) -> bool:
+        """Delete a still-``reserved`` packet after a refusal before any answer.
+
+        The delete and its status check are one statement inside the writer,
+        so a concurrent settlement either commits first (the delete then
+        matches nothing) or finds no reserved row.
+        """
+        user = self._user_in_scope(selected)
+        with self.commit_scope():
+            if self._subject_erasing(user):
+                return False
+            return (
+                self.conn.execute(
+                    "DELETE FROM profile_tuning_attempts "
+                    "WHERE packet_id = ? AND user_id = ? AND status = 'reserved'",
+                    (selected.packet.packet_id, user),
+                ).rowcount
+                == 1
+            )
+
     @contextmanager
     def _dispatch_scope(self, selected: ProfileTuningInput) -> Iterator[None]:
         user = self._user_in_scope(selected)

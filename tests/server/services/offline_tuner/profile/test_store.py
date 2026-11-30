@@ -25,6 +25,7 @@ MEMBERS = {
     "advance_daily_profile_tuning_progress",
     "profile_tuning_dispatch_scope",
     "reserve_profile_tuning",
+    "release_profile_tuning_reservation",
     "finish_profile_tuning",
     "get_pending_profile_tuning",
     "list_pending_profile_tunings",
@@ -69,6 +70,9 @@ class _EmptyStore:
         yield
 
     def reserve_profile_tuning(self, selected: ProfileTuningInput) -> bool:
+        return False
+
+    def release_profile_tuning_reservation(self, selected: ProfileTuningInput) -> bool:
         return False
 
     def finish_profile_tuning(

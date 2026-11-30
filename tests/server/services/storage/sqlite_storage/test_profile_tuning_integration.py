@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from typing import Any
 
@@ -767,3 +769,72 @@ def test_erasure_barrier_hides_and_refuses(
         user_id=USER, proposal_id=correction.operation_id
     )
     assert world.rows("profile_tuning_attempts")[0]["status"] == "pending"
+
+
+def test_released_reservation_can_be_reserved_again(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert not storage.release_profile_tuning_reservation(selected)
+    assert storage.reserve_profile_tuning(selected)
+    assert storage.release_profile_tuning_reservation(selected)
+    assert _tuning_rows(storage)[:2] == (0, 0)
+    assert not storage.release_profile_tuning_reservation(selected)
+    assert storage.reserve_profile_tuning(selected)
+    assert len(world.rows("profile_tuning_evidence")) == 3
+
+
+@pytest.mark.parametrize("outcome", ["preserve", "failed", "pending"])
+def test_settled_packet_is_never_released(
+    world: World, storage: SQLiteStorage, outcome: str
+) -> None:
+    selected = world.load()
+    if outcome == "pending":
+        world.pending(selected)
+    else:
+        assert storage.reserve_profile_tuning(selected)
+        assert storage.finish_profile_tuning(selected, outcome)  # type: ignore[arg-type]
+    assert not storage.release_profile_tuning_reservation(selected)
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert attempt["status"] == outcome
+    assert storage.reserve_profile_tuning(selected) is False
+
+
+def test_release_refused_once_erasure_begins(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    world.erase()
+    assert not storage.release_profile_tuning_reservation(selected)
+
+
+def test_concurrent_finish_and_release_have_one_winner(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    other = SQLiteStorage(org_id=storage.org_id, db_path=storage.db_path)
+    try:
+        for _ in range(5):
+            assert storage.reserve_profile_tuning(selected)
+            start = threading.Barrier(2)
+
+            def finish(start: threading.Barrier = start) -> bool:
+                start.wait()
+                return storage.finish_profile_tuning(selected, "failed")
+
+            def release(start: threading.Barrier = start) -> bool:
+                start.wait()
+                return other.release_profile_tuning_reservation(selected)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = [pool.submit(finish), pool.submit(release)]
+                finished, released = (future.result() for future in results)
+            assert finished != released
+            rows = world.rows("profile_tuning_attempts")
+            assert [row["status"] for row in rows] == ([] if released else ["failed"])
+            # Reset for the next round.
+            storage.conn.execute("DELETE FROM profile_tuning_attempts")
+            storage.conn.commit()
+    finally:
+        other.conn.close()

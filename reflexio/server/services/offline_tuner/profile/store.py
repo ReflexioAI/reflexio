@@ -11,7 +11,9 @@ Decision lifecycle, keyed by ``packet_id`` (unique per project)::
     pending  -> confirmed | rejected | invalidated
 
 ``reserved``
-    Written by ``reserve_profile_tuning`` before any provider I/O.
+    Written by ``reserve_profile_tuning`` before any provider I/O. Only
+    ``release_profile_tuning_reservation`` removes it, and only while it is
+    still ``reserved``.
 ``preserve``
     The model kept the profile unchanged. Terminal.
 ``failed``
@@ -27,7 +29,8 @@ Decision lifecycle, keyed by ``packet_id`` (unique per project)::
     The owner withdrew the proposal. Terminal.
 
 Because ``packet_id`` holds no wall-clock value (see ``inputs``), a reserved
-packet is never dispatched again, on any later day.
+packet is never dispatched again, on any later day, unless its reservation
+was released because the provider refused before answering.
 
 Once erasure of a subject has begun, no member may dispatch, write or return
 that subject's tuning content: writes return False and reads return nothing.
@@ -138,6 +141,17 @@ class ProfileTuningStore(Protocol):
         Called before any provider I/O. Returns False, writing nothing, when the
         packet already exists in any status or its evidence no longer matches,
         so the same input is never dispatched twice.
+        """
+        ...
+
+    def release_profile_tuning_reservation(self, selected: ProfileTuningInput) -> bool:
+        """Remove a packet's reservation so it can be dispatched again later.
+
+        Only for a provider that clearly refused before answering (a rate
+        limit or an outage): call it only when no model answer was received.
+        Atomically removes the packet and its evidence while the packet is
+        still ``reserved``; returns False, changing nothing, once it reached
+        any other status or no longer exists.
         """
         ...
 
