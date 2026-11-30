@@ -10,6 +10,11 @@ already accepted 0 are pinned unchanged by ``test_qualified_settings_pin.py``.
 
 from __future__ import annotations
 
+# Complete provider initialization before importing the third-party library.
+import reflexio.provider_bootstrap  # noqa: F401
+
+# isort: split
+
 import hashlib
 from dataclasses import replace
 from typing import Any
@@ -176,3 +181,27 @@ def test_an_unqualified_normalization_is_still_refused_before_io(
     with pytest.raises(ProviderRequestGuardError, match="qualified settings"):
         _complete(compose_litellm_open_world_model_client(lite))
     assert sent == []
+
+
+def test_restricted_qualification_still_pins_the_other_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the temperature may differ from the packaged settings digest."""
+    model = "gpt-5.5"
+    transport = _transport(model)
+    monkeypatch.setattr(
+        analyst, "_GENERATION_SETTINGS", {**analyst._GENERATION_SETTINGS, "seed": 7}
+    )
+    identity = replace(
+        analyst._FROZEN_REFERENCE_IDENTITIES["discovery"],
+        provider=transport.transport_identity.provider,
+        immutable_model_revision=model,
+        generation_settings_digest=analyst.generation_settings_digest(model),
+    )
+    with pytest.raises(ValueError, match="packaged gate contract"):
+        qualification_fixture_model_client(
+            suite=load_qualification_suite(),
+            role="discovery",
+            identity=identity,
+            subject_transport=transport,
+        )

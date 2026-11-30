@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+# Complete provider initialization before importing the third-party library.
+import reflexio.provider_bootstrap  # noqa: F401
+
+# isort: split
+
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
+import litellm
 import pytest
 
 from reflexio.models.structured_output import StrictStructuredOutput
@@ -53,6 +60,12 @@ def _digest(value: object) -> str:
 
 
 def _compose(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model: str) -> Any:
+    # The pins describe the default endpoints; an operator endpoint override
+    # adds ``api_base`` to the request without touching any sampling setting.
+    monkeypatch.setattr(litellm, "api_base", None)
+    for name in list(os.environ):
+        if name.endswith(("_API_BASE", "_BASE_URL")):
+            monkeypatch.delenv(name)
     if model.startswith("local-cli/"):
         own_launch_environment(monkeypatch)
         monkeypatch.setenv(ENV_NATIVE_MODEL, model)

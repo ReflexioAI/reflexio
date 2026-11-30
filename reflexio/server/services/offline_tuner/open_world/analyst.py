@@ -2382,9 +2382,14 @@ def _require_qualification_subject_identity(
     expected = _FROZEN_REFERENCE_IDENTITIES[role]
     expected_contract = _qualification_subject_contract(expected)
     model_revision = identity.immutable_model_revision
+    # Substitute only the temperature variant of the PACKAGED settings: when the
+    # reviewed settings no longer hash to the packaged digest, nothing is
+    # substituted and the stale identity is refused as before.
     if (
         subject_transport is not None
         and _qualified_generation_settings(model_revision) is not _GENERATION_SETTINGS
+        and hashlib.sha256(canonical_json_bytes(_GENERATION_SETTINGS)).hexdigest()
+        == expected.generation_settings_digest
     ):
         expected_contract["generation_settings_digest"] = _settings_digest(
             model_revision
