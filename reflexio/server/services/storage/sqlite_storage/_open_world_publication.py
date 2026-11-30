@@ -439,6 +439,44 @@ def _payload_of(artifact: PlaybookOptimizationArtifact | None) -> Any:
     return None if artifact is None else json.loads(artifact.content_json)
 
 
+def _require_open_learning_authority(conn: sqlite3.Connection) -> None:
+    """Refuse a publication unless the dataset's learning authority admits it.
+
+    Publishing a tuned successor is a learning write, so it is held whenever
+    the one durable learning policy authority is absent, sealed, armed or on a
+    policy other than the one this SDK runs.
+
+    Raises:
+        LearningTransitionBlockedError: Learning is held on this dataset.
+    """
+    from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
+    from reflexio.server.services.storage.storage_base.learning_transition import (
+        LearningPolicyAuthority,
+        LearningTransitionBlockedError,
+    )
+
+    present = conn.execute(
+        "SELECT 1 FROM sqlite_schema"
+        " WHERE type='table' AND name='_learning_policy_authority'"
+    ).fetchone()
+    rows = (
+        conn.execute(
+            "SELECT authority FROM _learning_policy_authority WHERE singleton = 1"
+        ).fetchall()
+        if present is not None
+        else []
+    )
+    if len(rows) != 1:
+        raise LearningTransitionBlockedError(
+            "provisional publication is held: no dataset learning authority"
+        )
+    authority = LearningPolicyAuthority.from_dict(json.loads(rows[0][0]))
+    if authority.phase != "open" or authority.active_policy != PROFILE_AUTHORING_POLICY:
+        raise LearningTransitionBlockedError(
+            "provisional publication is held by the dataset learning authority"
+        )
+
+
 class SQLiteOpenWorldPublicationMixin:
     """``OpenWorldProvisionalPublicationStore`` on SQLite."""
 
@@ -834,6 +872,10 @@ class SQLiteOpenWorldPublicationMixin:
             if result["staging_digest"] != digest:
                 raise StorageError("committed provisional publication identity changed")
             return _result(result)
+        # Read in the publishing transaction, so a seal or arm that landed while
+        # the last analyst call was in flight wins over its late result. No
+        # lock spans model work: this is the one write that publishes.
+        _require_open_learning_authority(self.conn)
         job = self._evidence_job_locked(job_id)
         claim = self._claim_row_locked(job_id)
         staging = self._staging_row_locked(job_id)

@@ -428,3 +428,52 @@ def test_a_seal_after_the_freeze_stops_the_next_model_call(
 
     assert dispatched == []
     assert outcome.startswith("terminal_failure_"), outcome
+
+
+def test_a_seal_after_the_last_model_call_publishes_nothing(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reflexio.server.services.storage.storage_base.learning_transition import (
+        LearningTransitionBlockedError,
+        _change_learning_policy_authority_db,
+    )
+
+    storage = cli_context.storage
+    playbook_id = seed_served_playbook(storage)
+    dispatched = fake_dispatch(
+        monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
+    )
+    real_claim = storage.claim_user_playbook_provisional_publication
+
+    def seal_then_claim(**kwargs: Any) -> Any:
+        # Every analyst call has returned; the operator seals learning now.
+        with storage._learning_policy_authority_scope() as (db, root):  # noqa: SLF001
+            _change_learning_policy_authority_db(
+                db,
+                action="seal",
+                operation_id="op",
+                expected_nonce=root.authority_nonce,
+                expected_generation=root.generation,
+                target_policy=root.active_policy,
+            )
+        return real_claim(**kwargs)
+
+    monkeypatch.setattr(
+        storage, "claim_user_playbook_provisional_publication", seal_then_claim
+    )
+
+    with pytest.raises(LearningTransitionBlockedError):
+        runner.run_local_offline_tuner_once(cli_context)
+
+    assert dispatched, "the analysts ran before the seal"
+    assert _progress(cli_context)[0] == (playbook_id, "attempt_error")
+    assert storage.read_learning_policy_authority().phase == "sealed"
+    (current,) = storage.conn.execute(
+        "SELECT user_playbook_id FROM user_playbooks WHERE status IS NULL"
+        " OR status NOT IN ('superseded', 'archived')"
+    ).fetchall()
+    assert current[0] == playbook_id, "the incumbent is still the live playbook"
+    assert (
+        storage.list_playbook_deployment_lifecycles(user_playbook_ids=(playbook_id,))
+        == ()
+    )
