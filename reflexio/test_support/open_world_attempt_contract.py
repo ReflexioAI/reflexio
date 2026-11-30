@@ -508,12 +508,14 @@ def _attempt(
     )
     assert frozen.claim is not None
     transport = transport or GroundedTransport(called_at=now)
-    method = qualify_rule_evidence_method(transport)
-    if not v2:
-        # Keep historical v1 receipts/forgeries as executable compatibility tests.
-        method = type(method)(
-            method.diagnostic, method.proposal, method.qualification_receipt
+    if v2:
+        method = qualify_rule_evidence_method(transport)
+    else:
+        from reflexio.server.services.offline_tuner.open_world.rule_evidence_v1_authority import (
+            qualify_rule_evidence_v1,
         )
+
+        method = qualify_rule_evidence_v1(transport)
     store = store_type(storage, method, transport, lambda: now)
     store.reconcile_authority()
     return Attempt(
@@ -1265,12 +1267,11 @@ class OpenWorldAttemptContract:
         moved = GroundedTransport(
             called_at=attempt.now, model_revision="contract-model-2"
         )
-        moved_method = qualify_rule_evidence_method(moved)
-        moved_method = type(moved_method)(
-            moved_method.diagnostic,
-            moved_method.proposal,
-            moved_method.qualification_receipt,
+        from reflexio.server.services.offline_tuner.open_world.rule_evidence_v1_authority import (
+            qualify_rule_evidence_v1,
         )
+
+        moved_method = qualify_rule_evidence_v1(moved)
         newer = RuleEvidenceAnalysisStore(
             storage, moved_method, moved, lambda: attempt.now
         ).reconcile_authority()

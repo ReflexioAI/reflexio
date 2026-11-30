@@ -33,6 +33,7 @@ REDUCER_POLICY_ID = "adverse-veto-coverage-75-v1"
 RULE_EVIDENCE_POLICY_ID = "evidence-grounded-exact-edit-v1"
 # Distinct writer authority; the frozen source/eligibility policy above is unchanged.
 PLAYBOOK_REVISION_POLICY_ID = "evidence-grounded-playbook-revision-v2"
+PROCEDURAL_BUNDLE_QUALIFICATION = "native-global-rule-audit-procedural-bundle-v1"
 TRIGGER_QUALIFICATION_CHECK_NAMES = (
     "source_only_builder",
     "trigger_only_revision",

@@ -103,6 +103,7 @@ from ..evidence.open_world_store import (
     OpenWorldEvidenceBundleStore,
     _parse_canonical_bundle,
 )
+from ..procedural_bundle import ProceduralBundleRevisionError
 from .diagnostics import (
     TERMINAL_DIAGNOSTIC_METADATA_KEY,
     build_terminal_failure_diagnostic,
@@ -1103,7 +1104,8 @@ class RuleEvidenceAttemptRunner:
             diagnostic = build_terminal_failure_diagnostic(reason, exc)
             failure_detail = diagnostic_log_fragment(diagnostic)
             output_rejected = reason == "infrastructure_failure" and (
-                rejected_model_output(exc)
+                (isinstance(exc, ProceduralBundleRevisionError) and exc.output_rejected)
+                or rejected_model_output(exc)
             )
             claim = self._terminal_claim()
             if claim is None:

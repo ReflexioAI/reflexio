@@ -46,6 +46,7 @@ from reflexio.server.services.playbook.rule_evidence.wire import (
     GlobalRuleAudit as Proposal,
 )
 
+from ..procedural_bundle import validate_procedural_bundle_revision
 from .models import AbstainDecision, AcceptDecision, EvidenceDocument
 from .rule_evidence import (
     diagnostic_population_digest,
@@ -236,6 +237,9 @@ def finish_attempt(
         population_digest=diagnostic_population_digest(diagnostics),
     )
     content = _content(common, incumbent, result, proposal_receipt)
+    validate_procedural_bundle_revision(
+        incumbent.content, content["final_content"], result.rule_audit
+    )
     content_artifact = store.write(
         "open_world_content_result",
         artifact_payload("rule_evidence_content_result", content, schema_version="v2"),
@@ -481,6 +485,9 @@ def load_publication_inputs(
         content, _content(common, incumbent, result, receipt)
     ):
         raise OpenWorldInvocationConflictError("admitted Content result changed")
+    validate_procedural_bundle_revision(
+        incumbent.content, content["final_content"], result.rule_audit
+    )
     frame = _frame(
         bundle, incumbent, content["final_content"], content_artifact.content_digest
     )
