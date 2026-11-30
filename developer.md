@@ -1741,6 +1741,15 @@ The common encoder owns lazy loading and serialized encoding; Nomic's model,
 input truncation, vector normalization and configurable mini-batch budget retain
 their prior behavior.
 
+### Reranker device selection
+
+`REFLEXIO_RERANK_DEVICE` selects the reranker device and defaults to `cpu`.
+Set it to `off` to skip reranker prewarm, scoring, and client discovery.
+A query-only workload still refuses rerank requests independently. Before
+starting the new SDK, remove `REFLEXIO_RERANK_ENABLED`. For a previously
+disabled deployment, set the device to `off`. For an enabled deployment,
+keep the configured device or leave it unset for the CPU default.
+
 ### One explicit inference workload role
 
 `reflexio.inference_launch.inference_workload` validates the existing `shared`

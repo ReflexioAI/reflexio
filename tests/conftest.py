@@ -27,7 +27,12 @@ if str(PROJECT_ROOT) not in sys.path:
 # `~/.reflexio/.env` or the enterprise worktree `.env`. CI sets none of these,
 # so the suite passes there even without the cleanup. Cleared once per session
 # before any test imports modules that read them at call time.
-_JUDGE_ENV = ("REFLEXIO_SEARCH_JUDGE", "REFLEXIO_SEARCH_JUDGE_API_KEY")
+_ISOLATED_STARTUP_ENV = (
+    "REFLEXIO_SEARCH_JUDGE",
+    "REFLEXIO_SEARCH_JUDGE_API_KEY",
+    "REFLEXIO_RERANK_ENABLED",
+    "REFLEXIO_RERANK_DEVICE",
+)
 _OSS_TEST_POLLUTING_ENV_VARS = (
     "DEPLOYMENT_MODE",
     "REFLEXIO_STORAGE",
@@ -36,8 +41,7 @@ _OSS_TEST_POLLUTING_ENV_VARS = (
     "REFLEXIO_QUERY_EMBEDDING_SERVICE_URL",
     "REFLEXIO_EMBEDDING_DAEMON_HOST",
     "REFLEXIO_RERANK_SERVICE_TIMEOUT_MS",
-    "REFLEXIO_RERANK_ENABLED",
-    *_JUDGE_ENV,
+    *_ISOLATED_STARTUP_ENV,
     "CLAUDE_SMART_USE_LOCAL_EMBEDDING",
     "REFLEXIO_URL",
     "IS_TEST_ENV",
@@ -59,16 +63,15 @@ if "MUTANT_UNDER_TEST" in os.environ:
 from reflexio.cli import env_loader  # noqa: E402
 
 
-def _isolate_judge_settings() -> None:
-    # Never activate a developer's judge through collection or runtime
-    # reloads. Only filter the selected startup source in pytest. Other
-    # files, including test fixtures, exercise the normal strict loader.
+def _isolate_startup_settings() -> None:
+    # Filter the selected developer config in memory before pytest collection
+    # and reloads. Test fixture files still exercise the strict runtime loader.
     selected = env_loader._existing_env_path()
     if selected is None or env_loader._dotenv_disabled():
         return
     selected = selected.resolve()
     with selected.open(encoding="utf-8") as source:
-        if not any(row.key in _JUDGE_ENV for row in parse_stream(source)):
+        if not any(row.key in _ISOLATED_STARTUP_ENV for row in parse_stream(source)):
             return
     load = env_loader._load_dotenv_pruned
 
@@ -84,7 +87,7 @@ def _isolate_judge_settings() -> None:
                     "".join(
                         row.original.string
                         for row in parse_stream(source)
-                        if row.key not in _JUDGE_ENV
+                        if row.key not in _ISOLATED_STARTUP_ENV
                     )
                 )
         load(
@@ -96,7 +99,7 @@ def _isolate_judge_settings() -> None:
     env_loader._load_dotenv_pruned = load_test_source
 
 
-_isolate_judge_settings()
+_isolate_startup_settings()
 env_loader.block_implicit_dotenv_walkup()
 env_loader.load_reflexio_env()
 

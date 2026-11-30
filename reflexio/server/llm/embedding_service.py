@@ -52,6 +52,7 @@ from reflexio.server.llm.rerank.common import (
     MULTILINGUAL_RERANK_REVISION,
     RERANK_MODEL,
     CrossEncoderUnavailableError,
+    reranker_device,
     reranker_enabled,
 )
 from reflexio.server.llm.rerank.cross_encoder_model import (
@@ -469,7 +470,7 @@ def create_embedding_app(
             default_model,
             reranker_model,
             embedding_device(),
-            os.environ.get("REFLEXIO_RERANK_DEVICE", "cpu"),
+            reranker_device() or "off",
             rerank_allowed and runner.ready(),
             os.environ.get("HF_HUB_OFFLINE", "0"),
             selected_workload,
@@ -618,7 +619,7 @@ def create_embedding_app(
         if not rerank_allowed or not reranker_enabled():
             raise HTTPException(
                 status_code=503,
-                detail="Reranking is disabled by REFLEXIO_RERANK_ENABLED",
+                detail="Reranking is disabled for this inference service",
             )
         try:
             if inference_submit is not None:

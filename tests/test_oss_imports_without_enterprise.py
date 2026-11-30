@@ -39,6 +39,7 @@ Two scoping facts, both measured, because they bound what this file adds:
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -135,6 +136,7 @@ def _run_child(script: str) -> subprocess.CompletedProcess[str]:
     """Run `script` in a fresh interpreter, with the success marker appended."""
     return subprocess.run(  # noqa: S603
         [sys.executable, "-c", script + '\nprint("IMPORTS_OK")\n'],
+        env=dict(os.environ, PYTHON_DOTENV_DISABLED="1"),
         capture_output=True,
         text=True,
         cwd=str(_REPO_ROOT),

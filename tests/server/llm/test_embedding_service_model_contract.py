@@ -15,7 +15,7 @@ def isolated_daemon_model(monkeypatch):
 
 @pytest.mark.parametrize("query_only", [False, True])
 def test_factory_exposes_pinned_identity_and_actual_workload(monkeypatch, query_only):
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     identity = {
         "model": "custom/pinned",
         "revision": "immutable-revision",
@@ -41,7 +41,7 @@ def test_factory_exposes_pinned_identity_and_actual_workload(monkeypatch, query_
 
 
 def test_factory_does_not_invent_an_unconfigured_revision(monkeypatch):
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     with TestClient(create_embedding_app()) as client:
         response = client.get("/health/model")
     assert response.status_code == 503
@@ -186,7 +186,7 @@ def test_extension_encoder_runs_through_embedding_service(monkeypatch) -> None:
     ],
 )
 def test_health_advertises_workload_owned_batch_sizes(monkeypatch, workload, published):
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     app = create_embedding_app(
         workload=workload,
         preferred_embedding_batch_sizes={"interactive": 16, "bulk": 34},
@@ -198,7 +198,7 @@ def test_health_advertises_workload_owned_batch_sizes(monkeypatch, workload, pub
 
 
 def test_default_health_omits_unavailable_batch_guidance(monkeypatch):
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     with TestClient(create_embedding_app()) as client:
         response = client.get("/health")
     response.raise_for_status()
@@ -219,7 +219,7 @@ def test_successful_embedding_advertises_receiver_size_for_actual_priority(
 ):
     from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
 
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     model = "custom/fixture"
     app = create_embedding_app(
         allowed_models={model},
@@ -250,7 +250,7 @@ def test_successful_embedding_advertises_receiver_size_for_actual_priority(
 def test_colocated_daemon_advertises_its_existing_model_turn(monkeypatch):
     from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
 
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     monkeypatch.setenv("REFLEXIO_EMBED_BATCH_SIZE", "4")
     monkeypatch.setattr(
         embedding_service.LocalEmbedder,
@@ -274,7 +274,7 @@ def test_colocated_daemon_advertises_its_existing_model_turn(monkeypatch):
 
 
 def test_colocated_opaque_encoder_leaves_batch_guidance_unset(monkeypatch):
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     model = embedding_service.MINILM_MODEL
 
     class OpaqueEncoder:

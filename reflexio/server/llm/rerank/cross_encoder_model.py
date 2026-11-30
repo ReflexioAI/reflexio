@@ -17,14 +17,14 @@ from reflexio.removed_env import reject_removed_env
 from reflexio.server.llm.rerank.common import (
     MULTILINGUAL_RERANK_MODEL,
     MULTILINGUAL_RERANK_REVISION,
-    RERANK_ENABLED_ENV_VAR,
+    RERANK_DEVICE_ENV_VAR,
     CrossEncoderUnavailableError,
+    reranker_device,
     reranker_enabled,
     reranker_revision,
 )
 
 _LOGGER = logging.getLogger(__name__)
-_DEVICE_ENV_VAR = "REFLEXIO_RERANK_DEVICE"
 
 
 def _import_cross_encoder() -> Any:
@@ -73,9 +73,10 @@ class CrossEncoderRunner:
 
     def _get_model(self) -> Any:
         reject_removed_env(os.environ, canonical="HF_HUB_OFFLINE")
-        if not reranker_enabled():
+        device = reranker_device()
+        if device is None:
             raise CrossEncoderUnavailableError(
-                f"Reranker is disabled by {RERANK_ENABLED_ENV_VAR}"
+                f"Reranker is disabled by {RERANK_DEVICE_ENV_VAR}=off"
             )
         configure_tokenizer_compute()
         if self._model is not None:
@@ -85,7 +86,6 @@ class CrossEncoderRunner:
                 return self._model
             configure_native_compute(torch=True)
             cross_encoder_cls = _import_cross_encoder()
-            device = os.environ.get(_DEVICE_ENV_VAR, "cpu")
             try:
                 _LOGGER.info(
                     "Loading reranker model %s revision=%s device=%s",
@@ -139,7 +139,7 @@ class CrossEncoderRunner:
         if not reranker_enabled():
             self._set_readiness(ready=False)
             _LOGGER.info(
-                "Reranker prewarm skipped because %s=false", RERANK_ENABLED_ENV_VAR
+                "Reranker prewarm skipped because %s=off", RERANK_DEVICE_ENV_VAR
             )
             return False
         try:
