@@ -14,7 +14,7 @@ app built without enterprise capabilities.
 ## Purpose
 
 
-1. **Gate** - refuse before any model call when the tuner is switched off, an attempt is already running, embeddings are unavailable or the pipeline cannot be composed.
+1. **Gate** - refuse before any model call when the tuner is switched off, an attempt is already running, the dataset's learning authority is not open, embeddings are unavailable or the pipeline cannot be composed.
 2. **Choose** - take the head of today's queue (`offline_tuner.sweep_progress`), one playbook per tick, as the hosted sweep does.
 3. **Run** - freeze, complete and publish through `offline_tuner.attempt_driver`, recording one progress row per tick.
 

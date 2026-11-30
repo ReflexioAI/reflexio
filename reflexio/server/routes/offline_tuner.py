@@ -121,8 +121,8 @@ def run_offline_tuner(
     Raises:
         HTTPException: 409 with ``code`` ``offline_tuner_disabled``,
             ``attempt_already_running``, ``needs_embeddings``,
-            ``tuner_not_composed``, ``evidence_not_eligible`` or
-            ``admission_timed_out``.
+            ``tuner_not_composed``, ``evidence_not_eligible``,
+            ``admission_timed_out`` or ``learning_held``.
     """
     deadline = started + _ADMISSION_SHARE_OF_BACKSTOP * backstop_for(_RUN_PATH, False)
     try:

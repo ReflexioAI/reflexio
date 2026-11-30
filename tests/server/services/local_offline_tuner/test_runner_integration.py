@@ -348,3 +348,23 @@ def test_every_path_to_one_dataset_shares_one_lock_file(tmp_path: Path) -> None:
 
     assert paths == {f"{real.resolve()}.offline_tuner.lock"}
     assert runner._dataset_lock_path(SimpleNamespace(db_path=":memory:")) is None  # noqa: SLF001
+
+
+@pytest.mark.parametrize("phase", [None, "sealed", "armed"])
+def test_a_held_learning_authority_refuses_before_any_write(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch, phase: str | None
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    authority = cli_context.storage.read_learning_policy_authority()
+    assert authority is not None and authority.phase == "open"
+    held = None if phase is None else SimpleNamespace(phase=phase)
+    monkeypatch.setattr(
+        cli_context.storage, "read_learning_policy_authority", lambda: held
+    )
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(cli_context)
+
+    assert refused.value.code == "learning_held"
+    assert _progress(cli_context) == []
+    assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None

@@ -102,6 +102,7 @@ RefusalCode = Literal[
     "tuner_not_composed",
     "evidence_not_eligible",
     "admission_timed_out",
+    "learning_held",
 ]
 
 _REFUSAL_MESSAGES: dict[str, str] = {
@@ -119,6 +120,10 @@ _REFUSAL_MESSAGES: dict[str, str] = {
     ),
     "admission_timed_out": (
         "Starting the run took too long, so nothing was started. Try again."
+    ),
+    "learning_held": (
+        "Learning is held on this dataset until its upgrade or recovery "
+        "completes, so tuning cannot start."
     ),
 }
 
@@ -310,6 +315,26 @@ def _status_reads(storage: Any) -> OpenWorldTunerStatusReads:
     return cast(OpenWorldTunerStatusReads, storage)
 
 
+def _learning_open(storage: Any) -> bool:
+    """Whether the dataset's durable learning authority admits learning now.
+
+    Tuning publishes learned playbooks, so it is held whenever the dataset's
+    one learning policy authority is absent, unreadable, sealed or armed.
+    """
+    reader = getattr(storage, "read_learning_policy_authority", None)
+    if not callable(reader):
+        return False
+    try:
+        authority = reader()
+    except Exception as exc:  # noqa: BLE001 - an unreadable authority holds learning
+        logger.warning(
+            "event=local_offline_tuner_authority_unreadable error_class=%s",
+            type(exc).__name__,
+        )
+        return False
+    return authority is not None and getattr(authority, "phase", None) == "open"
+
+
 def _progress_store(storage: Any) -> Callable[[str], OpenWorldSweepProgressStore]:
     return lambda _org_id: cast(OpenWorldSweepProgressStore, storage)
 
@@ -390,8 +415,10 @@ def begin_local_playbook_attempt(
 
     Raises:
         LocalTunerRefusedError: The tuner is switched off, an attempt is already
-            running, embeddings are unavailable, the pipeline cannot be
-            composed, or this playbook's evidence is not eligible.
+            running, the dataset's learning authority holds learning,
+            embeddings are unavailable, the pipeline cannot be composed,
+            admission ran past its deadline, or this playbook's evidence is
+            not eligible.
     """
     configurator = _switch(context)
     if not configurator.get_offline_tuner_config(read_saved=True).enabled:
@@ -405,6 +432,8 @@ def begin_local_playbook_attempt(
     if not lock.try_acquire():
         raise LocalTunerRefusedError("attempt_already_running")
     try:
+        if not _learning_open(storage):
+            raise LocalTunerRefusedError("learning_held")
         clock = int(time.time()) if now is None else now
         in_flight = status_reads.load_in_flight_open_world_attempt(now=clock)
         if in_flight is not None:
