@@ -1764,7 +1764,8 @@ Use `Reflexio-Config-Format: eligibility-selector` with the settings HTTP
 endpoints for the selector representation. Existing clients continue to read
 and write the legacy switch through the same endpoints. The legacy spelling
 is accepted by the HTTP compatibility path and rejected by the canonical
-policy schema.
+policy schema. A full SDK save of the configuration returned by a pre-upgrade
+server uses that server's format.
 
 Local file generation18 replaces the old `skip_should_run_check` field. Launch
 through normal preparation or use `reflexio config upgrade-file` to convert a

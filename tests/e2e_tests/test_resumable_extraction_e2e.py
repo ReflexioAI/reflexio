@@ -254,6 +254,7 @@ def _config_restore_patch(config: dict[str, Any]) -> dict[str, Any]:
             "profile_extractor_config",
             "user_playbook_extractor_config",
             "pending_tool_call_config",
+            "skip_should_run_check",
             "llm_config",
             "window_size",
             "stride_size",

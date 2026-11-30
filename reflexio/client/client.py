@@ -12,7 +12,7 @@ from urllib.parse import urljoin
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, PrivateAttr, ValidationError
 
 from reflexio.defaults import DEFAULT_AGENT_VERSION
 from reflexio.http_tls import tls_verify_from_env
@@ -160,6 +160,7 @@ from reflexio.models.config_schema import Config, LLMConfig
 from reflexio.models.config_wire import (
     CONFIG_FORMAT_HEADER,
     ELIGIBILITY_SELECTOR_FORMAT,
+    LegacyEligibilitySnapshot,
     canonical_eligibility_response,
 )
 
@@ -171,6 +172,9 @@ class OfflineTunerConfigResponse(BaseModel):
 
 
 class ConfigResponse(Config):
+    _legacy_eligibility_snapshot: LegacyEligibilitySnapshot | None = PrivateAttr(
+        default=None
+    )
     offline_tuner_config: OfflineTunerConfigResponse | None = None
     model_config = ConfigDict(extra="allow")
 
@@ -1790,6 +1794,9 @@ class ReflexioClient:
             # The schema omits inactive settings in reads and stored documents.
             # This is a write instruction, so preserve the intended reset.
             payload["llm_config"]["evaluation_model_name"] = None
+        if isinstance(config, ConfigResponse) and config._legacy_eligibility_snapshot:
+            legacy_payload = config._legacy_eligibility_snapshot.encode_save(payload)
+            return self._make_request("POST", "/api/set_config", json=legacy_payload)
         return self._make_request(
             "POST",
             "/api/set_config",
@@ -1884,7 +1891,10 @@ class ReflexioClient:
             "/api/get_config",
             headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
         )
-        return ConfigResponse.model_validate(canonical_eligibility_response(response))
+        payload, legacy_snapshot = canonical_eligibility_response(response)
+        config = ConfigResponse.model_validate(payload)
+        config._legacy_eligibility_snapshot = legacy_snapshot
+        return config
 
     def invalidate_cache(self, org_id: str | None = None) -> dict:
         """Explicitly evict the server-side per-org Reflexio cache entry.

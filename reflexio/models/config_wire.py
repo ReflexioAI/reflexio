@@ -23,17 +23,42 @@ def legacy_eligibility_response(
     return {**payload, "skip_should_run_check": False}
 
 
-def canonical_eligibility_response(payload: dict[str, Any]) -> dict[str, Any]:
-    """Read either server format without exposing two controls in the SDK."""
+@dataclass(frozen=True)
+class LegacyEligibilitySnapshot:
+    """Eligibility values read from a server that uses the original format."""
+
+    disabled: bool
+    model: str | None
+
+    def encode_save(self, payload: dict[str, Any]) -> dict[str, Any]:
+        models = payload.get("llm_config")
+        if self.disabled and models is None:
+            return {**payload, "skip_should_run_check": True}
+        if (
+            self.disabled
+            and isinstance(models, dict)
+            and "should_run_model_name" not in models
+        ):
+            payload = {
+                **payload,
+                "llm_config": {**models, "should_run_model_name": False},
+            }
+        return legacy_eligibility_response(payload, self.model)
+
+
+def canonical_eligibility_response(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], LegacyEligibilitySnapshot | None]:
+    """Decode the public selector and keep the legacy format for a later save."""
     if "skip_should_run_check" not in payload:
-        return payload
+        return payload, None
     converted = dict(payload)
-    if converted.pop("skip_should_run_check") is True:
-        converted["llm_config"] = {
-            **(converted.get("llm_config") or {}),
-            "should_run_model_name": False,
-        }
-    return converted
+    disabled = converted.pop("skip_should_run_check") is True
+    models = converted.get("llm_config")
+    model = models.get("should_run_model_name") if isinstance(models, dict) else None
+    if disabled:
+        converted["llm_config"] = {**(models or {}), "should_run_model_name": False}
+    return converted, LegacyEligibilitySnapshot(disabled, model)
 
 
 @dataclass(frozen=True)
@@ -82,14 +107,21 @@ def decode_legacy_eligibility_write(
             else saved_models
         )
 
-    model = _LEGACY_MODEL.validate_python((models or {}).get("should_run_model_name"))
+    if models is None:
+        if not has_switch and not skip:
+            return payload, None
+        # A historical null block explicitly clears every override. Keep that
+        # instruction when representing it as a block with an eligibility value.
+        models = {"evaluation_model_name": None}
+
+    model = _LEGACY_MODEL.validate_python(models.get("should_run_model_name"))
     result = dict(payload)
     result.pop("skip_should_run_check", None)
     if skip:
-        result["llm_config"] = {**(models or {}), "should_run_model_name": False}
+        result["llm_config"] = {**models, "should_run_model_name": False}
         return result, LegacyEligibilityWrite(model or None)
 
     # A flag-only patch selects the current model. A complete model block keeps
     # the old full-replacement semantics for its other fields.
-    result["llm_config"] = {**(models or {}), "should_run_model_name": model}
+    result["llm_config"] = {**models, "should_run_model_name": model}
     return result, None

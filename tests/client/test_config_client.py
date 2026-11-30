@@ -61,6 +61,37 @@ def test_current_sdk_reads_legacy_bypass_without_exposing_the_old_switch(mock_se
     )
 
 
+@pytest.mark.parametrize("reset", [False, True])
+@patch("reflexio.client.client.httpx.Client")
+def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset):
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response(
+            {
+                "storage_config": None,
+                "llm_config": {"should_run_model_name": "openai/dormant"},
+                "skip_should_run_check": True,
+            }
+        ),
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    config = client.get_config()
+    config.profile_window_size = 25
+    assert config.llm_config is not None
+    if reset:
+        config.llm_config.should_run_model_name = None
+
+    assert client.set_config(config)["success"]
+    request = session.request.call_args.kwargs
+    assert "Reflexio-Config-Format" not in request["headers"]
+    assert request["json"]["skip_should_run_check"] is not reset
+    assert request["json"]["llm_config"]["should_run_model_name"] == (
+        None if reset else "openai/dormant"
+    )
+    assert request["json"]["profile_window_size"] == 25
+
+
 @patch("reflexio.client.client.httpx.Client")
 def test_client_get_config_types_offline_tuner_overlay(mock_session_class) -> None:
     mock_session = MagicMock()
