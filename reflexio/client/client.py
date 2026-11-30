@@ -172,6 +172,7 @@ class OfflineTunerConfigResponse(BaseModel):
 
 
 class ConfigResponse(Config):
+    _settings_origin: str | None = PrivateAttr(default=None)
     _legacy_eligibility_snapshot: LegacyEligibilitySnapshot | None = PrivateAttr(
         default=None
     )
@@ -1794,15 +1795,36 @@ class ReflexioClient:
             # The schema omits inactive settings in reads and stored documents.
             # This is a write instruction, so preserve the intended reset.
             payload["llm_config"]["evaluation_model_name"] = None
-        if isinstance(config, ConfigResponse) and config._legacy_eligibility_snapshot:
-            legacy_payload = config._legacy_eligibility_snapshot.encode_save(payload)
-            return self._make_request("POST", "/api/set_config", json=legacy_payload)
-        return self._make_request(
-            "POST",
-            "/api/set_config",
+        if (
+            isinstance(config, ConfigResponse)
+            and config._settings_origin == self.base_url
+        ):
+            legacy_snapshot = config._legacy_eligibility_snapshot
+        else:
+            legacy_snapshot = self._probe_settings_format()
+        return self._write_settings("/api/set_config", payload, legacy_snapshot)
+
+    def _probe_settings_format(self) -> LegacyEligibilitySnapshot | None:
+        # An earlier server ignores the header and returns its original shape.
+        response = self._make_request(
+            "GET",
+            "/api/get_config",
             headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
-            json=payload,
         )
+        _, snapshot = canonical_eligibility_response(response)
+        return snapshot
+
+    def _write_settings(
+        self,
+        endpoint: str,
+        payload: dict,
+        legacy_snapshot: LegacyEligibilitySnapshot | None,
+    ) -> dict:
+        headers = {CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT}
+        if legacy_snapshot is not None:
+            payload = legacy_snapshot.encode_save(payload)
+            headers = {}
+        return self._make_request("POST", endpoint, headers=headers, json=payload)
 
     def update_config(self, partial: dict) -> dict:
         """Apply a partial (PATCH-style) update to the org config.
@@ -1811,8 +1833,10 @@ class ReflexioClient:
         through ``Config(**...)`` client-side, so partial updates like
         ``{"enable_document_expansion": true}`` succeed without needing
         the caller to also re-send required fields like ``storage_config``.
-        The server fetches the existing config and shallow-merges
-        atomically — there is no client-side read-modify-write race.
+        The current server fetches the existing config and shallow-merges
+        atomically. An older server needs the dormant model sent back with a
+        bypass update. Preserving it is best-effort on that server because
+        the format read and the write may see different revisions.
 
         Nested objects (e.g. ``storage_config``, ``llm_config``) are
         replaced wholesale; deep merging is intentionally not supported.
@@ -1831,12 +1855,15 @@ class ReflexioClient:
             raise TypeError(
                 f"update_config requires a dict, got {type(partial).__name__}"
             )
-        return self._make_request(
-            "POST",
-            "/api/update_config",
-            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
-            json=partial,
+        if "skip_should_run_check" in partial:
+            return self._make_request("POST", "/api/update_config", json=partial)
+        models = partial.get("llm_config")
+        snapshot = (
+            self._probe_settings_format()
+            if isinstance(models, dict) and "should_run_model_name" in models
+            else None
         )
+        return self._write_settings("/api/update_config", partial, snapshot)
 
     def list_retrieval_experiments(self) -> RetrievalExperimentListResponse:
         """List the active and historical user-level retrieval experiments."""
@@ -1893,6 +1920,7 @@ class ReflexioClient:
         )
         payload, legacy_snapshot = canonical_eligibility_response(response)
         config = ConfigResponse.model_validate(payload)
+        config._settings_origin = self.base_url
         config._legacy_eligibility_snapshot = legacy_snapshot
         return config
 

@@ -128,11 +128,14 @@ def test_blocking_call_sends_bearer_auth_and_decodes_json(stub):
 
 
 def test_blocking_call_treats_empty_success_body_as_empty_object(stub):
+    stub.replies.append(json_reply({"storage_config": None}))
     stub.replies.append(Reply(status=204, body=b"", content_type=None))
     # set_config returns the decoded body as-is, so the empty 204 is visible.
     assert stub.client().set_config({"storage_config": None}) == {}
-    method, path, _ = stub.seen[-1]
-    assert (method, path) == ("POST", "/api/set_config")
+    assert [(method, path) for method, path, _ in stub.seen] == [
+        ("GET", "/api/get_config"),
+        ("POST", "/api/set_config"),
+    ]
 
 
 def test_blocking_call_rejects_non_json_content_type(stub):
@@ -161,11 +164,13 @@ def test_blocking_call_never_follows_redirects(stub, status):
 
 
 def test_blocking_post_is_not_replayed_as_get_on_redirect(stub):
+    stub.replies.append(json_reply({"storage_config": None}))
     stub.replies.append(Reply(status=302, body=b"", headers={"location": "/"}))
     with pytest.raises(ReflexioAPIError, match="Unexpected redirect"):
         stub.client().set_config({"storage_config": None})
     assert [(method, path) for method, path, _ in stub.seen] == [
-        ("POST", "/api/set_config")
+        ("GET", "/api/get_config"),
+        ("POST", "/api/set_config"),
     ]
 
 

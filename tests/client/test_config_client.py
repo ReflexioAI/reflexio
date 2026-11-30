@@ -92,6 +92,86 @@ def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset):
     assert request["json"]["profile_window_size"] == 25
 
 
+@pytest.mark.parametrize("kind", ["set_config", "update_config"])
+@pytest.mark.parametrize("selector", [None, False, "openai/explicit"])
+@patch("reflexio.client.client.httpx.Client")
+def test_explicit_eligibility_writes_use_the_pre_upgrade_protocol(
+    mock_session, kind, selector
+):
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response(
+            {
+                "storage_config": None,
+                "llm_config": {"should_run_model_name": "openai/dormant"},
+                "skip_should_run_check": True,
+            }
+        ),
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    payload = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": selector},
+    }
+
+    assert getattr(client, kind)(payload)["success"]
+    probe, write = session.request.call_args_list
+    assert probe.args[0] == "GET"
+    assert write.args[0] == "POST"
+    assert write.args[1].endswith(f"/api/{kind}")
+    assert "Reflexio-Config-Format" not in write.kwargs["headers"]
+    assert write.kwargs["json"]["skip_should_run_check"] is (selector is False)
+    assert write.kwargs["json"]["llm_config"]["should_run_model_name"] == (
+        "openai/dormant" if selector is False else selector
+    )
+
+
+@patch("reflexio.client.client.httpx.Client")
+def test_explicit_legacy_update_transmits_both_values_without_a_probe(mock_session):
+    session = mock_session.return_value
+    session.request.return_value = _json_response({"success": True})
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    payload = {
+        "skip_should_run_check": True,
+        "llm_config": {"should_run_model_name": "openai/dormant"},
+    }
+
+    assert client.update_config(payload)["success"]
+
+    session.request.assert_called_once()
+    request = session.request.call_args
+    assert request.args == ("POST", "http://localhost/api/update_config")
+    assert request.kwargs["json"] == payload
+    assert "Reflexio-Config-Format" not in request.kwargs["headers"]
+
+
+@patch("reflexio.client.client.httpx.Client")
+def test_raw_full_save_keeps_a_pre_upgrade_bypass_when_the_selector_is_omitted(
+    mock_session,
+):
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response(
+            {
+                "storage_config": None,
+                "llm_config": {"should_run_model_name": "openai/dormant"},
+                "skip_should_run_check": True,
+            }
+        ),
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+
+    assert client.set_config({"storage_config": None, "profile_window_size": 26})[
+        "success"
+    ]
+    payload = session.request.call_args.kwargs["json"]
+    assert payload["skip_should_run_check"] is True
+    assert payload["llm_config"] is None
+    assert payload["profile_window_size"] == 26
+
+
 @patch("reflexio.client.client.httpx.Client")
 def test_client_get_config_types_offline_tuner_overlay(mock_session_class) -> None:
     mock_session = MagicMock()

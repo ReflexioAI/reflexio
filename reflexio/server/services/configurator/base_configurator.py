@@ -38,9 +38,15 @@ def preserve_omitted_model_settings(
         if isinstance(saved_models, LLMConfig)
         else saved_models
     )
+    incoming = request.get("llm_config")
+    if isinstance(incoming, LLMConfig):
+        selected = incoming.model_dump(mode="python", exclude_unset=True)
+        if "evaluation_model_name" in incoming.model_fields_set:
+            selected["evaluation_model_name"] = incoming.evaluation_model_name
+        request = {**request, "llm_config": selected}
+        incoming = selected
     if not isinstance(current, dict):
         return dict(request)
-    incoming = request.get("llm_config")
     overrides: dict[str, Any] = {}
     if isinstance(incoming, dict) and current.get("evaluation_model_name") is not None:
         overrides["evaluation_model_name"] = current["evaluation_model_name"]
