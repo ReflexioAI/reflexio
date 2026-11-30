@@ -25,6 +25,7 @@ from reflexio.server.services.offline_tuner.profile.method import (
     SourcePosition,
 )
 from reflexio.server.services.offline_tuner.profile.records import ProfileTuningInput
+from reflexio.server.services.profile.lifecycle_deadlines import PAYLOAD_FIELDS
 
 
 class ProfileTuningEvidenceRow(TypedDict):
@@ -69,7 +70,7 @@ def build_profile_tuning_input(
         org_id: Organization that owns the profile.
         project_id: Project that owns the profile.
         user_id: Profile owner.
-        native: The stored profile's payload fields as JSON values.
+        native: The stored profile as JSON values; only ``PAYLOAD_FIELDS`` are kept.
         predecessor_version: ``profile_version`` of the stored profile row.
         anchors: The profile's ``source_interaction_ids``.
         evidence_rows: Anchor rows (``fresh`` false) and fresh rows (``fresh``
@@ -85,7 +86,12 @@ def build_profile_tuning_input(
     """
     if any(set(row) != EVIDENCE_ROW_KEYS for row in evidence_rows):
         raise ValueError("Profile tuning evidence rows must have the hashed row keys")
-    evidence_rows = [row for row in evidence_rows if row["content"].strip()]
+    # Roles are hashed lowercase, the native projection (``lower(role)``).
+    evidence_rows = [
+        {**row, "role": row["role"].lower()}
+        for row in evidence_rows
+        if row["content"].strip()
+    ]
     # A correction must be judged against the profile's original evidence.
     if not anchors or not evidence_rows:
         return None
@@ -142,8 +148,8 @@ def build_profile_tuning_input(
                 "source_session_id": row["session_id"],
             }
         )
-    # Same projection as ``StoredProfile``: a derived embedding is not profile content.
-    stored = {key: value for key, value in native.items() if key != "embedding"}
+    # Only the canonical payload fields; derived fields are not profile content.
+    stored = {key: native[key] for key in PAYLOAD_FIELDS if key in native}
     stored["source"] = stored.get("source") or ""
     packet = ProfileTuningPacket.model_validate(
         {
