@@ -2511,7 +2511,7 @@ class TestStructuredOutputRepair:
 
     def test_repair_echo_names_a_reasoning_exhausted_blank_body(self, caplog):
         """Length + blank: distinct failure_kind, an echo that says so, and
-        content-free diagnostics on the WARNING events."""
+        content-free diagnostics on the repair events."""
         calls: list[dict[str, Any]] = []
         responses = ["\n\n", '{"answer": "ok", "score": 42}']
 
@@ -2530,7 +2530,7 @@ class TestStructuredOutputRepair:
 
         with (
             patch("litellm.completion", side_effect=fake_completion),
-            caplog.at_level(logging.WARNING),
+            caplog.at_level(logging.INFO),
         ):
             result = client.generate_chat_response(
                 messages=[{"role": "user", "content": "test"}],

@@ -2815,7 +2815,9 @@ class TextGenerationMixin:
                 raise
             # The diagnostics suffix is present only when attempt 1 failed to
             # parse: a semantic failure has a parsed body and nothing to add.
-            self.logger.warning(
+            # INFO, like ``_succeeded``: most repairs recover, so the attempt
+            # is routine. ``llm_structured_repair_exhausted`` is the WARNING.
+            self.logger.info(
                 "event=llm_structured_repair_attempted model=%s repair_target_model=%s schema=%s failure_kind=%s%s",
                 params.get("model"),
                 repair_params.get("model"),

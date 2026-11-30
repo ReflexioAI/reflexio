@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import runpy
 import threading
 from typing import Any
@@ -154,7 +155,39 @@ def test_a_pass_refused_by_an_open_breaker_waits_for_the_provider(
     assert [(k, c) for k, c, _ in recorder.calls] == [(key, callback)]
     assert recorder.calls[0][2] > 0
     assert [r for r in caplog.records if r.levelname == "ERROR"] == []
-    assert any("event=tagging_provider_wait" in r.getMessage() for r in caplog.records)
+    # INFO: the breaker already reported the outage at WARNING once
+    # (``provider_circuit_opened``); every waiting pass repeating it is noise.
+    assert [
+        r.levelno
+        for r in caplog.records
+        if "event=tagging_provider_wait" in r.getMessage()
+    ] == [logging.INFO]
+
+
+def test_a_pass_refused_by_a_saturated_local_cap_waits_at_info(
+    monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The other OutageWait cause: the cap's own raise site already warns."""
+    from reflexio.server.llm._provider_concurrency import ProviderCapSaturatedError
+
+    recorder = _RecordingScheduler()
+    monkeypatch.setattr(
+        TaggingScheduler, "get_instance", classmethod(lambda _cls: recorder)
+    )
+    key = ("org", None, "saturated-user", "v1")
+
+    def callback() -> None:
+        raise ProviderCapSaturatedError("provider test concurrency cap 1 saturated")
+
+    with caplog.at_level("INFO"):
+        TaggingScheduler._run_callback(key, callback)
+
+    assert [(k, c) for k, c, _ in recorder.calls] == [(key, callback)]
+    assert [
+        r.levelno
+        for r in caplog.records
+        if "event=tagging_provider_wait" in r.getMessage()
+    ] == [logging.INFO]
 
 
 def test_an_ordinary_tagging_failure_is_still_reported_and_dropped(
