@@ -122,7 +122,6 @@ def _selected():
         user_id="user-1",
         native=NATIVE,
         predecessor_version=PREDECESSOR_VERSION,
-        anchors={11, 12},
         evidence_rows=ROWS,
         now=NOW,
     )

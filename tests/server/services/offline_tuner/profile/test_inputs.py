@@ -19,7 +19,6 @@ def _build(**overrides):
         "user_id": "user-1",
         "native": NATIVE,
         "predecessor_version": PREDECESSOR_VERSION,
-        "anchors": {11, 12},
         "evidence_rows": ROWS,
         "now": NOW,
     }
@@ -40,7 +39,19 @@ def test_missing_anchor_yields_no_input() -> None:
 
 
 def test_extra_anchor_yields_no_input() -> None:
-    assert _build(anchors={11, 12, 13}) is None
+    native = {**NATIVE, "source_interaction_ids": [11, 12, 13]}
+
+    assert _build(native=native) is None
+
+
+def test_anchors_come_from_the_stored_profile() -> None:
+    # Interaction 12 is an anchor; dropping its row cannot shrink the set.
+    assert _build(evidence_rows=[ROWS[0], *ROWS[2:]]) is None
+
+
+def test_repeated_interaction_is_rejected() -> None:
+    with pytest.raises(ValueError, match="repeats an interaction"):
+        _build(evidence_rows=[*ROWS, ROWS[-1]])
 
 
 def test_no_fresh_user_message_yields_no_input() -> None:
@@ -108,7 +119,9 @@ def test_requests_without_a_session_open_separate_windows() -> None:
 
 
 def test_profile_without_anchors_yields_no_input() -> None:
-    assert _build(anchors=set(), evidence_rows=ROWS[2:]) is None
+    native = {**NATIVE, "source_interaction_ids": []}
+
+    assert _build(native=native, evidence_rows=ROWS[2:]) is None
 
 
 def test_omitted_source_matches_empty_source() -> None:

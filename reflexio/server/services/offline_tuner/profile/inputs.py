@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
 
 from reflexio.models.api_schema.domain.entities import UserProfile
@@ -61,7 +61,6 @@ def build_profile_tuning_input(
     user_id: str,
     native: Mapping[str, Any],
     predecessor_version: str,
-    anchors: Set[int],
     evidence_rows: Sequence[ProfileTuningEvidenceRow],
     now: int,
 ) -> ProfileTuningInput | None:
@@ -71,9 +70,9 @@ def build_profile_tuning_input(
         org_id: Organization that owns the profile.
         project_id: Project that owns the profile.
         user_id: Profile owner.
-        native: The stored profile as JSON values; only ``PAYLOAD_FIELDS`` are kept.
+        native: The stored profile as JSON values; only ``PAYLOAD_FIELDS`` are
+            kept. Its ``source_interaction_ids`` are the anchors.
         predecessor_version: ``profile_version`` of the stored profile row.
-        anchors: The profile's ``source_interaction_ids``.
         evidence_rows: Anchor rows (``fresh`` false) and fresh rows (``fresh``
             true) in native order, already bounded by the backend.
         now: Observation cutoff in whole epoch seconds.
@@ -83,10 +82,20 @@ def build_profile_tuning_input(
         user message exists.
 
     Raises:
-        ValueError: If a row does not have exactly the hashed row keys.
+        ValueError: If a row does not have exactly the hashed row keys, or an
+            interaction appears twice.
     """
     if any(set(row) != EVIDENCE_ROW_KEYS for row in evidence_rows):
         raise ValueError("Profile tuning evidence rows must have the hashed row keys")
+    if len({row["interaction_id"] for row in evidence_rows}) != len(evidence_rows):
+        raise ValueError("Profile tuning evidence repeats an interaction")
+    # A detached canonical payload: equivalent rows hash alike, and derived
+    # fields (embedding, expanded terms) are not profile content.
+    stored = UserProfile.model_validate(
+        {key: native[key] for key in PAYLOAD_FIELDS if key in native}
+    ).model_dump(mode="json", include=set(PAYLOAD_FIELDS))
+    stored["source"] = stored["source"] or ""
+    anchors = set(stored["source_interaction_ids"] or ())
     # Roles are hashed lowercase, the native projection (``lower(role)``).
     evidence_rows = [
         {**row, "role": row["role"].lower()}
@@ -149,12 +158,6 @@ def build_profile_tuning_input(
                 "source_session_id": row["session_id"],
             }
         )
-    # A detached canonical payload: equivalent rows hash alike, and derived
-    # fields (embedding, expanded terms) are not profile content.
-    stored = UserProfile.model_validate(
-        {key: native[key] for key in PAYLOAD_FIELDS if key in native}
-    ).model_dump(mode="json", include=set(PAYLOAD_FIELDS))
-    stored["source"] = stored["source"] or ""
     packet = ProfileTuningPacket.model_validate(
         {
             "packet_id": identity,
