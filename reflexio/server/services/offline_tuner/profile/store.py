@@ -28,6 +28,9 @@ Decision lifecycle, keyed by ``packet_id`` (unique per project)::
 
 Because ``packet_id`` holds no wall-clock value (see ``inputs``), a reserved
 packet is never dispatched again, on any later day.
+
+Once erasure of a subject has begun, no member may dispatch, write or return
+that subject's tuning content: writes return False and reads return nothing.
 """
 
 from __future__ import annotations
@@ -122,7 +125,9 @@ class ProfileTuningStore(Protocol):
         """Hold the reservation and evidence stable while the request is sent.
 
         Raises ``ProfileTuningDispatchUnavailableError`` on entry unless the
-        packet is still ``reserved`` and its profile and evidence are unchanged.
+        packet is still ``reserved``, its profile and evidence are unchanged,
+        and the subject's erasure has not begun. Holds that state, including
+        the erasure fence, until the scope exits.
         """
         ...
 

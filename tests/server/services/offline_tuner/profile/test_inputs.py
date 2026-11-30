@@ -165,3 +165,16 @@ def test_packet_is_detached_from_the_caller_payload() -> None:
 
     assert selected is not None
     assert selected.packet == _selected().packet
+
+
+def test_null_anchor_list_yields_no_input() -> None:
+    native = {**NATIVE, "source_interaction_ids": None}
+
+    assert _build(native=native, evidence_rows=[]) is None
+
+
+@pytest.mark.parametrize("role", ["system", "tool"])
+def test_non_conversation_anchor_makes_the_profile_ineligible(role: str) -> None:
+    rows = [{**ROWS[0], "role": role}, *ROWS[1:]]
+
+    assert _build(evidence_rows=rows) is None

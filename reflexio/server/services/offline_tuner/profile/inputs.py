@@ -91,16 +91,20 @@ def build_profile_tuning_input(
         raise ValueError("Profile tuning evidence repeats an interaction")
     # A detached canonical payload: equivalent rows hash alike, and derived
     # fields (embedding, expanded terms) are not profile content.
-    stored = UserProfile.model_validate(
-        {key: native[key] for key in PAYLOAD_FIELDS if key in native}
-    ).model_dump(mode="json", include=set(PAYLOAD_FIELDS))
+    payload = {key: native[key] for key in PAYLOAD_FIELDS if key in native}
+    payload["source_interaction_ids"] = payload.get("source_interaction_ids") or []
+    stored = UserProfile.model_validate(payload).model_dump(
+        mode="json", include=set(PAYLOAD_FIELDS)
+    )
     stored["source"] = stored["source"] or ""
-    anchors = set(stored["source_interaction_ids"] or ())
-    # Roles are hashed lowercase, the native projection (``lower(role)``).
+    anchors = set(stored["source_interaction_ids"])
+    # Native evidence is conversation text only. Roles are hashed lowercase,
+    # the native projection (``lower(role)``). A dropped anchor makes the
+    # profile ineligible below.
     evidence_rows = [
         {**row, "role": row["role"].lower()}
         for row in evidence_rows
-        if row["content"].strip()
+        if row["content"].strip() and row["role"].lower() in {"user", "assistant"}
     ]
     # A correction must be judged against the profile's original evidence.
     if not anchors or not evidence_rows:
