@@ -33,6 +33,7 @@ from reflexio.server.llm._native_cli_process import (
     ensure_scratch_generation,
     prepare_embedded_scratch,
     private_scratch_root,
+    reject_invalid_launch_strings,
     remove_embedded_scratch,
 )
 from reflexio.server.llm._provider_concurrency import retain_current_provider_slot
@@ -188,6 +189,8 @@ def run_native_cli(argv: list[str], **kwargs: Any) -> subprocess.CompletedProces
     timeout = float(kwargs["timeout"])
     if not math.isfinite(timeout) or timeout <= 0:
         raise subprocess.TimeoutExpired(argv, timeout)
+    # Fail here, as Popen would, before a launch owner or its capacity is taken.
+    reject_invalid_launch_strings(argv, kwargs.get("cwd"), kwargs.get("env"))
     deadline = min(worker.deadline, time.monotonic() + timeout)
     if not worker.lock.acquire(timeout=remaining_native_time(deadline)):
         raise LLMHardTimeoutError("Native CLI request expired waiting for its launcher")
