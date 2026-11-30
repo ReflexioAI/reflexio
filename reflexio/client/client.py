@@ -1808,7 +1808,10 @@ class ReflexioClient:
             current_models = current.get("llm_config") or {}
             legacy_models = legacy.get("llm_config") or {}
             if snapshot is not None and (
-                snapshot.encode_save(payload)["skip_should_run_check"]
+                (
+                    snapshot.disabled
+                    and snapshot.encode_save(payload)["skip_should_run_check"]
+                )
                 or current_models.get("should_run_model_name")
                 != legacy_models.get("should_run_model_name")
             ):

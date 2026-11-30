@@ -167,8 +167,9 @@ def test_mixed_save_refuses_unverifiable_eligibility(mock_session, legacy_bypass
     ] * 3
 
 
+@pytest.mark.parametrize("bypass", [False, True])
 @patch("reflexio.client.client.httpx.Client")
-def test_mixed_save_accepts_agreeing_active_eligibility(mock_session):
+def test_mixed_save_accepts_agreeing_active_eligibility(mock_session, bypass):
     current = {
         "storage_config": None,
         "llm_config": {"should_run_model_name": "openai/active"},
@@ -184,12 +185,18 @@ def test_mixed_save_accepts_agreeing_active_eligibility(mock_session):
     client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
     config = client.get_config()
     config.profile_window_size = 25
+    if bypass:
+        assert config.llm_config is not None
+        config.llm_config.should_run_model_name = False
 
     assert client.set_config(config)["success"]
     write = session.request.call_args
     assert write.args[0] == "POST"
     assert "Reflexio-Config-Format" not in write.kwargs["headers"]
-    assert write.kwargs["json"]["skip_should_run_check"] is False
+    assert write.kwargs["json"]["skip_should_run_check"] is bypass
+    assert (
+        write.kwargs["json"]["llm_config"]["should_run_model_name"] == "openai/active"
+    )
     assert write.kwargs["json"]["profile_window_size"] == 25
 
 

@@ -1787,8 +1787,8 @@ use the connected server's format. Before each full save the SDK checks the
 server format again, including after an upgrade or rollback at the same URL.
 If the earlier read saw a legacy replica and the probe sees a current
 replica, the SDK fetches a fresh legacy view so either replica can receive
-the save when both views agree on eligibility and the legacy write carries no
-dormant model. If the views disagree or the dormant model cannot be verified,
+the save when both views agree on eligibility and the legacy write does not
+copy a model that the selector view hides. If the views disagree or the dormant model cannot be verified,
 the client stops before writing. Reload settings after the upgrade and retry
 the save. Selector-format saves retain omitted eligibility using the server's
 saved state at write time. In the legacy format, clearing other
