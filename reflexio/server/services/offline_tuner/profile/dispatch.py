@@ -53,12 +53,16 @@ from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm._litellm_types import ModelProvenance
 from reflexio.server.llm.completion_io import completion_io_scope
+from reflexio.server.llm.failure import classify_llm_failure
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMClientError
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
 )
 from reflexio.server.services.embedding_text import embedding_text
-from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
+from reflexio.server.services.offline_tuner.config import (
+    TUNER_OUTCOME_LOG_LEVEL,
+    OfflineTunerConfig,
+)
 from reflexio.server.services.offline_tuner.profile.method import (
     PreparedDecision,
     Preserve,
@@ -229,9 +233,17 @@ def _embedding(vector: Sequence[float] | None) -> list[float] | None:
 def _embeddings_serve(embed: EmbedDocument) -> bool:
     try:
         return _embedding(embed(EMBEDDING_PROBE_TEXT)) is not None
-    except (EmbeddingUnavailableError, LiteLLMClientError):
-        # A local provider that is not serving, or a hosted one that timed out
-        # or refused its credentials: either way no vector can be stored.
+    except EmbeddingUnavailableError:
+        return False
+    except LiteLLMClientError as exc:
+        # A hosted provider that timed out, is out, or refused its key. Every
+        # verdict refuses the same way -- nothing is reserved or charged, so an
+        # outage simply waits for a later run -- and the log names which.
+        logger.log(
+            TUNER_OUTCOME_LOG_LEVEL,
+            "event=profile_tuner_refused reason=needs_embeddings verdict=%s",
+            type(classify_llm_failure(exc)).__name__,
+        )
         return False
 
 
