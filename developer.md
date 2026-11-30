@@ -1767,6 +1767,9 @@ is accepted by the HTTP compatibility path and rejected by the canonical
 policy schema. SDK full saves and updates that explicitly edit the selector
 use the connected server's format. The SDK fetches that format for raw full
 saves and can reuse it from a configuration returned by the same server.
+A bypass PATCH on a legacy server preserves the dormant model from the
+format read. Apply eligibility edits on that server without concurrent model
+changes if the latest dormant model must be retained.
 
 Local file generation18 replaces the old `skip_should_run_check` field. Launch
 through normal preparation or use `reflexio config upgrade-file` to convert a

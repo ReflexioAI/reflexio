@@ -1833,8 +1833,10 @@ class ReflexioClient:
         through ``Config(**...)`` client-side, so partial updates like
         ``{"enable_document_expansion": true}`` succeed without needing
         the caller to also re-send required fields like ``storage_config``.
-        The server fetches the existing config and shallow-merges
-        atomically — there is no client-side read-modify-write race.
+        The current server fetches the existing config and shallow-merges
+        atomically. An older server needs the dormant model sent back with a
+        bypass update. Preserving it is best-effort on that server because
+        the format read and the write may see different revisions.
 
         Nested objects (e.g. ``storage_config``, ``llm_config``) are
         replaced wholesale; deep merging is intentionally not supported.
