@@ -3,7 +3,7 @@
 import json
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import httpx
@@ -12,6 +12,7 @@ import pytest
 
 from reflexio.server.llm._litellm_types import (
     CompletionResult,
+    LiteLLMClientError,
     LiteLLMConfig,
     ModelProvenance,
     ToolCallingChatResponse,
@@ -752,3 +753,87 @@ def test_existing_frozen_fallback_ladder_is_not_replaced_mid_operation() -> None
         ]
         == []
     )
+
+
+def test_a_gateway_serving_the_model_name_gets_no_thinking_off_form() -> None:
+    native = MagicMock(spec=LiteLLMClient)
+    native.config = LiteLLMConfig(model=MINIMAX, timeout=120, fallback_models=[])
+    native.get_completion_model_ladder.side_effect = lambda **kwargs: (kwargs["model"],)
+    native.get_completion_request_contract.side_effect = lambda **kwargs: {
+        "model": kwargs["model"],
+        "custom_llm_provider": None,
+        "api_base": "https://gateway.example/v1",
+    }
+    client = StageClient(native, MINIMAX)
+    assert set(client.thinking_off_ladders.values()) == {None}
+
+
+def test_a_spent_allowance_is_a_capacity_hold_not_a_method_outcome(
+    minimax_client,
+) -> None:
+    from reflexio.server.services.storage.storage_base._extraction_stream import (
+        OverflowAttemptBudgetExceededError,
+    )
+
+    client, requests, _ = minimax_client
+    client.calls = client.physical_calls = MAX_CALLS
+    with pytest.raises(OverflowAttemptBudgetExceededError) as raised:
+        _review(client, thinking_disabled=True)
+    assert not isinstance(raised.value, ContractError)
+    assert classify_window_failure(raised.value) == HoldInput(
+        "input_budget_exceeded", park=False
+    )
+    assert requests == []
+
+
+def test_the_inline_checkpoint_keeps_the_thinking_off_marker(
+    minimax_client,
+) -> None:
+    """A turn interrupted before the resend resumes thinking-off, inline too."""
+    from types import SimpleNamespace
+
+    from reflexio.server.services.playbook.procedural.continuation import (
+        ContinuingClient,
+    )
+
+    _, requests, replies = minimax_client
+    saved: list[dict[str, Any]] = []
+
+    def checkpoint(_run: Any, *, expected: Any, save: dict[str, Any]) -> Any:
+        saved.append(deepcopy(save))
+        return deepcopy(save)
+
+    storage = MagicMock()
+    storage.checkpoint_procedural_execution.side_effect = checkpoint
+
+    def continuing() -> ContinuingClient:
+        client = ContinuingClient(
+            LiteLLMClient(
+                LiteLLMConfig(model=MINIMAX, max_tokens=16_384, fallback_models=[])
+            ),
+            MINIMAX,
+        )
+        snapshot = {"procedural_execution": saved[-1]} if saved else {}
+        client.bind(
+            storage,
+            cast(Any, SimpleNamespace(generation_request_snapshot=snapshot)),
+            {"input": "fixed"},
+        )
+        return client
+
+    first = continuing()
+    replies.append(_minimax_reply("length"))
+    # The thinking-off resend is interrupted before it dispatches.
+    first._dispatch_guard = MagicMock(  # type: ignore[method-assign]
+        side_effect=[None, RuntimeError("turn ended")]
+    )
+    with pytest.raises(LiteLLMClientError, match="turn ended"):
+        _review(first)
+    assert len(saved[-1]["reasoning_exhausted"]) == 1
+    assert saved[-1]["failed"] == {}
+
+    second = continuing()
+    replies.append(_minimax_reply("tool_calls"))
+    assert _review(second) == []
+    assert "thinking" not in requests[0][1]
+    assert requests[-1][1]["thinking"] == {"type": "disabled"}

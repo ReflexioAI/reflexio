@@ -99,6 +99,13 @@ class ContinuingClient(StageClient):
         )
         self.persisted = deepcopy(self.checkpoint)
 
+    def _record_exhausted(self, key: str) -> None:
+        """Save the thinking-off marker before its resend can dispatch."""
+        exhausted = self.checkpoint.setdefault("reasoning_exhausted", [])
+        if key not in exhausted:
+            exhausted.append(key)
+            self._save()
+
     def _dispatch_guard(self, *args: Any) -> None:
         super()._dispatch_guard(*args)
         # The reservation commits before the native transport may dispatch.
@@ -150,6 +157,8 @@ class ContinuingClient(StageClient):
                 assemble,
                 validate,
                 evidence_choices=evidence_choices,
+                thinking_disabled=key in self.checkpoint.get("reasoning_exhausted", []),
+                on_reasoning_exhausted=lambda: self._record_exhausted(key),
             )
         except (ContractError, ValidationError) as error:
             self.checkpoint["failed"][key] = {

@@ -34,6 +34,9 @@ from reflexio.server.llm.tools import (
     ToolLoopTrace,
     ToolLoopTurn,
 )
+from reflexio.server.services.storage.storage_base._extraction_stream import (
+    OverflowAttemptBudgetExceededError,
+)
 
 from . import review
 from .models import ContractError, Finish, Model, Text
@@ -363,7 +366,8 @@ class StageClient:
         self.single_call: dict[str, bool] = {}
         self.tool_choices: dict[str, str] = {}
         # Rungs that document a thinking-off request, for a stage whose primary
-        # route does. MiniMax-M3 reasons up to whatever output cap it is given
+        # route is the provider's own endpoint and does; a gateway serving the
+        # same model name is not that provider's documented contract. MiniMax-M3 reasons up to whatever output cap it is given
         # (``REASONING_EXHAUSTED_RETRY_MODELS``); its thinking-off form is the
         # one request change that frees that budget on the same model.
         self.thinking_off_ladders: dict[str, list[str] | None] = {}
@@ -389,7 +393,10 @@ class StageClient:
             ]
             self.thinking_off_ladders[stage] = (
                 thinking_off
-                if primary.get("custom_llm_provider") is None
+                if all(
+                    primary.get(field) is None
+                    for field in ("custom_llm_provider", "api_base", "base_url")
+                )
                 and reasoning_exhausted_retry_extra_body(options) is not None
                 and thinking_off[:1] == self.model_ladders[stage][:1]
                 else None
@@ -465,7 +472,11 @@ class StageClient:
         if stage not in self.profiles:
             raise ContractError("Unknown procedural stage")
         if self.calls >= MAX_CALLS:
-            raise ContractError("Procedural allowance exhausted before review")
+            # Spent dispatches, not a model answer: held as a capacity overrun
+            # rather than retained and replayed as a method outcome.
+            raise OverflowAttemptBudgetExceededError(
+                "Procedural allowance exhausted before review"
+            )
         tools = [
             {
                 "type": "function",
