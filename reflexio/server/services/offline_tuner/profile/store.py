@@ -126,8 +126,9 @@ class ProfileTuningStore(Protocol):
 
         Raises ``ProfileTuningDispatchUnavailableError`` on entry unless the
         packet is still ``reserved``, its profile and evidence are unchanged,
-        and the subject's erasure has not begun. Holds that state, including
-        the erasure fence, until the scope exits.
+        the root request's admitted learning work is still current (the durable
+        learning fence), and the subject's erasure has not begun. Holds that
+        state, including both fences, until the scope exits.
         """
         ...
 
@@ -165,7 +166,8 @@ class ProfileTuningStore(Protocol):
         reserved with the packet, cited or not, must still match its recorded
         content hash and provenance, and the subject must not be erased. With
         ``lock``, also require the predecessor to be unchanged, and hold the
-        profile and evidence rows until the publication commits.
+        profile, the evidence rows and the proposal's ``pending`` state until
+        the publication commits.
         """
         ...
 
@@ -182,7 +184,7 @@ class ProfileTuningStore(Protocol):
         """Move a ``pending`` proposal to ``confirmed`` after it was published.
 
         Returns False unless the proposal was ``pending``. Call it in the same
-        commit as the successor profile write.
+        commit as the successor profile write; on False that commit must abort.
         """
         ...
 
