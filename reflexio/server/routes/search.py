@@ -43,7 +43,6 @@ from reflexio.server.auth import (
     default_get_org_id,
 )
 from reflexio.server.cache import reflexio_cache
-from reflexio.server.extensions import get_service
 from reflexio.server.llm.rerank.common import CrossEncoderUnavailableError
 from reflexio.server.offloop_body import off_loop_body
 from reflexio.server.rate_limit import limiter
@@ -57,11 +56,12 @@ from reflexio.server.services.retrieval_experiment import (
     active_retrieval_experiment_assignment,
 )
 from reflexio.server.services.search_exposure import (
-    SEARCH_EXPOSURE_RECEIPT_ISSUER,
     SearchExposureBatch,
     issue_search_exposure_receipts,
     record_search_exposures,
-    validate_search_exposure_batch,
+    search_exposure_batch_admitted,
+    search_exposure_caller,
+    search_exposure_receipt_issuer,
 )
 from reflexio.server.services.search_metering_worker import enqueue_search_metering
 from reflexio.server.services.search_observer import (
@@ -285,7 +285,8 @@ def search_user_playbooks_endpoint(
             msg=response.msg,
             experiment=assignment,
         )
-        if caller_type == "production_agent":
+        receipt_issuer = search_exposure_receipt_issuer(request.app.state)
+        if search_exposure_caller(caller_type, receipt_issuer):
             batch = SearchExposureBatch(
                 org_id=org_id,
                 request_id=payload.request_id,
@@ -294,8 +295,9 @@ def search_user_playbooks_endpoint(
                 user_id=payload.user_id,
                 user_playbooks=tuple(response.user_playbooks),
             )
-            validate_search_exposure_batch(batch)
-            if get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER) is None:
+            if not search_exposure_batch_admitted(batch, caller_type):
+                pass
+            elif receipt_issuer is None:
                 # Enterprise retains synchronous recording until it installs
                 # receipt issuance and publication ingestion together.
                 if response.success and response.user_playbooks and storage is not None:
@@ -308,7 +310,7 @@ def search_user_playbooks_endpoint(
                         "exposure", record_exposures, order=0
                     )
             else:
-                receipts = issue_search_exposure_receipts(batch)
+                receipts = issue_search_exposure_receipts(batch, receipt_issuer)
                 for playbook in resp.user_playbooks:
                     playbook.exposure_receipt = receipts.get(playbook.user_playbook_id)
     search_runtime.set_outcome(resp.success)
@@ -536,7 +538,8 @@ def unified_search_endpoint(
             )
         search_runtime.checkpoint()
         search_runtime.set_outcome(resp.success)
-        if caller_type == "production_agent":
+        receipt_issuer = search_exposure_receipt_issuer(request.app.state)
+        if search_exposure_caller(caller_type, receipt_issuer):
             exposure_batch = SearchExposureBatch(
                 org_id=org_id,
                 request_id=payload.request_id,
@@ -545,8 +548,9 @@ def unified_search_endpoint(
                 user_id=payload.user_id,
                 user_playbooks=tuple(response.user_playbooks),
             )
-            validate_search_exposure_batch(exposure_batch)
-            if get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER) is None:
+            if not search_exposure_batch_admitted(exposure_batch, caller_type):
+                pass
+            elif receipt_issuer is None:
                 # Served-state writes keep the existing acceptance boundary;
                 # recorder-less OSS remains a supported no-op configuration.
                 if response.success:
@@ -559,7 +563,9 @@ def unified_search_endpoint(
                         "exposure", record_exposures, order=0
                     )
             else:
-                receipts = issue_search_exposure_receipts(exposure_batch)
+                receipts = issue_search_exposure_receipts(
+                    exposure_batch, receipt_issuer
+                )
                 for playbook in resp.user_playbooks:
                     playbook.exposure_receipt = receipts.get(playbook.user_playbook_id)
         search_runtime.checkpoint()

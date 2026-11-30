@@ -27,7 +27,14 @@ MAX_EXPOSURE_EVENTS_PER_BATCH = 100
 
 
 class SearchExposureReceiptIssuer(Protocol):
-    """Issue stateless served-version receipts without persisting exposures."""
+    """Issue stateless served-version receipts without persisting exposures.
+
+    An issuer may carry ``issues_for_every_caller = True`` to widen issuance
+    past ``production_agent`` callers (read with ``getattr``, so issuers that
+    predate it keep their meaning). A local app sets it: there every caller is
+    classified ``internal``, including the coding agent whose searches serve
+    playbooks, and a receipt nobody echoes back on publish records nothing.
+    """
 
     def issue(self, batch: SearchExposureBatch) -> dict[int, str]: ...
 
@@ -37,12 +44,93 @@ SEARCH_EXPOSURE_RECEIPT_ISSUER = ServiceKey[SearchExposureReceiptIssuer](
 )
 
 
-def issue_search_exposure_receipts(batch: SearchExposureBatch) -> dict[int, str]:
-    """Validate returned ownership and ask the optional issuer for receipts."""
+def search_exposure_receipt_issuer(
+    app_state: object,
+) -> SearchExposureReceiptIssuer | None:
+    """The receipt issuer a search on this app uses, if any.
+
+    A registered issuer wins. A registered exposure recorder keeps the legacy
+    recording path, so the app's own fallback is not used. Otherwise an app may
+    carry a fallback on ``app.state.local_exposure_receipt_issuer`` (the local
+    app does), scoped to that app rather than to the process.
+
+    Args:
+        app_state (object): The FastAPI ``app.state``.
+
+    Returns:
+        SearchExposureReceiptIssuer | None: The issuer, or ``None``.
+    """
+    registered = get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER)
+    if registered is not None:
+        return registered
+    if get_service(SEARCH_EXPOSURE_RECORDER) is not None:
+        return None
+    return getattr(app_state, "local_exposure_receipt_issuer", None)
+
+
+def search_exposure_caller(
+    caller_type: str, issuer: SearchExposureReceiptIssuer | None
+) -> bool:
+    """Whether a search by this caller records or receipts what it served.
+
+    Args:
+        caller_type (str): The billing caller classification.
+        issuer (SearchExposureReceiptIssuer | None): The issuer this search
+            uses.
+
+    Returns:
+        bool: True for ``production_agent``, and for every caller when the
+        issuer says so.
+    """
+    if caller_type == "production_agent":
+        return True
+    return getattr(issuer, "issues_for_every_caller", False) is True
+
+
+def search_exposure_batch_admitted(
+    batch: SearchExposureBatch, caller_type: str
+) -> bool:
+    """Validate a served batch before it is recorded or receipted.
+
+    A ``production_agent`` batch that fails validation raises, as before. A
+    caller admitted only because the issuer receipts every caller (a local
+    app) gets no receipt instead: an unreceiptable search must not fail.
+
+    Args:
+        batch (SearchExposureBatch): The served results.
+        caller_type (str): The billing caller classification.
+
+    Returns:
+        bool: Whether the batch may be recorded or receipted.
+    """
+    if caller_type == "production_agent":
+        validate_search_exposure_batch(batch)
+        return True
+    try:
+        validate_search_exposure_batch(batch)
+    except ValueError:
+        logger.warning(
+            "event=search_exposure_receipt_skipped org_id=%s caller_type=%s",
+            batch.org_id,
+            caller_type,
+        )
+        return False
+    return True
+
+
+def issue_search_exposure_receipts(
+    batch: SearchExposureBatch,
+    issuer: SearchExposureReceiptIssuer | None = None,
+) -> dict[int, str]:
+    """Validate returned ownership and ask the issuer for receipts.
+
+    ``issuer`` defaults to the registered one.
+    """
     validate_search_exposure_batch(batch)
     if not batch.user_playbooks:
         return {}
-    issuer = get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER)
+    if issuer is None:
+        issuer = get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER)
     if issuer is None:
         return {}
     try:
@@ -548,6 +636,9 @@ __all__ = [
     "MAX_EXPOSURE_EVENTS_PER_BATCH",
     "SEARCH_EXPOSURE_RECORDER",
     "SEARCH_EXPOSURE_RECEIPT_ISSUER",
+    "search_exposure_batch_admitted",
+    "search_exposure_caller",
+    "search_exposure_receipt_issuer",
     "SearchExposureReceiptIssuer",
     "issue_search_exposure_receipts",
     "ExposureEventWriteResult",

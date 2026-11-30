@@ -99,14 +99,23 @@ def receipt_project_id() -> str:
 class ExposureReceiptIssuer:
     """Sign the already retrieved playbooks without database work."""
 
-    def __init__(self, *, project_id: Callable[[], str] = receipt_project_id) -> None:
+    def __init__(
+        self,
+        *,
+        project_id: Callable[[], str] = receipt_project_id,
+        issues_for_every_caller: bool = False,
+    ) -> None:
         """Build an issuer.
 
         Args:
             project_id (Callable[[], str]): Resolves the project a receipt
                 binds, called once per search. Raises to refuse issuing.
+            issues_for_every_caller (bool): Receipt searches by every caller,
+                not only ``production_agent`` ones. A local app, where every
+                caller is ``internal``, sets it.
         """
         self._project_id = project_id
+        self.issues_for_every_caller = issues_for_every_caller
 
     def issue(self, batch: SearchExposureBatch) -> dict[int, str]:
         project_id = self._project_id()

@@ -730,6 +730,26 @@ def create_app(  # noqa: C901
         # Include pending tool call routes
         app.include_router(pending_tool_call_api.router)
 
+        # Local offline-tuner routes. An enterprise composition owns these
+        # paths behind its own gate, so they mount only without capabilities,
+        # and are imported here so such an app never loads the tuner for them.
+        if capabilities is None:
+            from reflexio.server.routes import offline_tuner
+
+            app.include_router(offline_tuner.router)
+            # Receipt every local search so a publish can record what it
+            # served; that exposure is the tuner's evidence. Every local
+            # caller is "internal", so the issuer receipts every caller, and
+            # it binds the single local project. Scoped to this app, and
+            # ignored where a registered issuer or recorder owns exposure.
+            from reflexio.server.services.offline_tuner.exposure_receipts import (
+                ExposureReceiptIssuer,
+            )
+
+            app.state.local_exposure_receipt_issuer = ExposureReceiptIssuer(
+                issues_for_every_caller=True
+            )
+
     # Include additional routers
     for router in additional_routers or []:
         app.include_router(router)

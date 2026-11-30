@@ -69,6 +69,7 @@ billing events. This does not change extraction configuration or billing consent
 | `shadow_comparison/` | `ShadowComparisonJudge` (`judge.py`) plus pure outcome helpers (`outcome.py`) - per-turn regular-vs-shadow verdicts written to a separate table. Compact by design; see [README](shadow_comparison/README.md). |
 | `evaluation_overview/` | Dashboard/read-side rollups: `service.py` entry point, `components/` aggregation helpers, and root `eval_sampler.py` shared with regenerate jobs. See [README](evaluation_overview/README.md). |
 | `offline_tuner/` | Offline user-playbook tuner engine: deterministic evidence selection, judge+tuner contracts, citation verification, qualification fixtures and sweep progress records. No storage implementation or scheduler of its own. See [README](offline_tuner/README.md). |
+| `local_offline_tuner/` | Local single-org runner for the offline tuners: the shared on/off switch, the no-overlap guard, run-now (`/api/offline_tuner/run`, `/status`) and the run-once hook a daily scheduler calls. See [README](local_offline_tuner/README.md). |
 | `braintrust/` | Braintrust export/sync: `service.py`, `client.py`, `_encryption.py`. |
 | `lineage/` | Current-record resolution and tombstone GC: `resolve.py`, `gc_scheduler.py`. |
 | `governance/` | Subject-reference and retention/barrier policy contracts: `config.py`, `service.py`, `subject_refs.py`. Storage and lineage code use these helpers to preserve governance constraints during writes, supersedes, and cleanup. |
