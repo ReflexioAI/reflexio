@@ -96,6 +96,10 @@ export function ConfigEditor() {
 		const current = ++operation.current;
 		setStatus({ kind: "saving" });
 		try {
+			const eligibilityModel = config.llm_config?.should_run_model_name;
+			if (typeof eligibilityModel === "string" && !eligibilityModel.trim()) {
+				throw new Error("Enter a custom eligibility model or choose another eligibility mode.");
+			}
 			const payload = serializeConfig(config);
 			if (
 				payload.api_key_config?.custom_endpoint &&

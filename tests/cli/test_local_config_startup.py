@@ -18,6 +18,7 @@ from reflexio.config_file import (
     LocalConfigFile,
     encode_local_config_document,
 )
+from reflexio.models.config_schema import StorageConfigSQLite
 
 
 @pytest.fixture
@@ -420,6 +421,7 @@ def test_preparation_preserves_an_existing_sqlite_binding(
     assert len(launches) == 1
     assert db_path.stat().st_ino == inode
     config = LocalConfigFile(config_path).read_config()
+    assert isinstance(config.storage_config, StorageConfigSQLite)
     assert config.storage_config.db_path == str(db_path)
     assert config.extraction_eligibility_disabled
     assert config._legacy_eligibility_model == "openai/retained"

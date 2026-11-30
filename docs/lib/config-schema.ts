@@ -293,13 +293,16 @@ export function serializeConfig(config: ReflexioConfig) {
 		const out: LLMConfig = {
 			...otherModels,
 			...(evaluationModel != null ? { evaluation_model_name: evaluationModel } : {}),
-			should_run_model_name: clean(llm.should_run_model_name),
+			// A null selector explicitly re-enables the default check.
+			should_run_model_name: llm.should_run_model_name,
 			generation_model_name: clean(llm.generation_model_name),
 			embedding_model_name: clean(llm.embedding_model_name),
 			pre_retrieval_model_name: clean(llm.pre_retrieval_model_name),
 			generation_timeout_seconds: clean(llm.generation_timeout_seconds),
 		};
-		return Object.values(out).some((v) => v !== null) ? out : null;
+		return Object.values(out).some((v) => v != null) || llm.should_run_model_name === null
+			? out
+			: null;
 	};
 
 	const cleanExtractor = <

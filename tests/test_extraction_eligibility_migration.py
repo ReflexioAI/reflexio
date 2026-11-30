@@ -93,6 +93,7 @@ def test_current_policy_has_one_selector(selector, disabled):
             {"storage_config": None, "llm_config": {"should_run_model_name": selector}}
         )
     )
+    assert config.llm_config is not None
     assert type(config.llm_config.should_run_model_name) is type(selector)
     assert config.llm_config.should_run_model_name == selector
     assert config.extraction_eligibility_disabled is disabled
@@ -104,7 +105,9 @@ def test_runtime_rejects_noncanonical_selectors(selector):
     from reflexio.models.config_schema import Config
 
     with pytest.raises(ValidationError, match="Expected a model name"):
-        Config(storage_config=None, llm_config={"should_run_model_name": selector})
+        Config.model_validate(
+            {"storage_config": None, "llm_config": {"should_run_model_name": selector}}
+        )
 
 
 def test_legacy_key_requires_preparation(tmp_path):
@@ -134,6 +137,7 @@ def test_legacy_key_requires_preparation(tmp_path):
     assert config_file.prepare()
     config = config_file.read_config()
     assert config.extraction_eligibility_disabled
+    assert config.llm_config is not None
     assert config.llm_config.generation_model_name == "openai/gpt-4o"
     assert config._legacy_eligibility_model == "openai/gpt-4.1-mini"
     assert "_legacy_eligibility_model" not in config.model_dump()

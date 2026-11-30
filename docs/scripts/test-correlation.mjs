@@ -367,6 +367,16 @@ for (const eligibility of [false, "off", null]) {
 	assert.equal(saved.llm_config.should_run_model_name, eligibility);
 	assert.equal(saved.llm_config.generation_model_name, "openai/chosen");
 }
+const bypassOnly = configSchema.hydrateConfig({ llm_config: { should_run_model_name: false } });
+assert.equal(configSchema.serializeConfig(bypassOnly).llm_config.should_run_model_name, false);
+bypassOnly.llm_config.should_run_model_name = null;
+const reset = JSON.parse(JSON.stringify(configSchema.serializeConfig(bypassOnly)));
+assert.equal(reset.llm_config.should_run_model_name, null);
+const legacyPartial = configSchema.hydrateConfig({
+	llm_config: { generation_model_name: "model" },
+});
+const savedPartial = JSON.parse(JSON.stringify(configSchema.serializeConfig(legacyPartial)));
+assert.equal("should_run_model_name" in savedPartial.llm_config, false);
 assert.deepEqual(gatewaySaved.opaque, { keep: true });
 assert.throws(
 	() => configSchema.hydrateConfig({ ...gatewayConfig, skip_should_run_check: true }),
