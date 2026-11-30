@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from reflexio.client import ConfigResponse, OfflineTunerConfigResponse, ReflexioClient
@@ -95,6 +96,63 @@ def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset, ro
         None if reset else "openai/dormant"
     )
     assert request["json"]["profile_window_size"] == 25
+
+
+@pytest.mark.parametrize("selector_error", [False, True], ids=["unrelated", "selector"])
+@patch("reflexio.client.client.httpx.Client")
+def test_full_save_handles_mixed_server_formats_without_retrying_other_errors(
+    mock_session, selector_error
+):
+    legacy = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": "openai/dormant"},
+        "skip_should_run_check": True,
+    }
+    current = {"storage_config": None, "llm_config": {"should_run_model_name": False}}
+    bad_response = httpx.Response(
+        422,
+        request=httpx.Request("POST", "http://localhost/api/set_config"),
+        json={
+            "detail": [
+                {
+                    "type": "string_type",
+                    "loc": [
+                        "should_run_model_name" if selector_error else "other_field"
+                    ],
+                    "input": False,
+                }
+            ]
+        },
+    )
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response(legacy),
+        _json_response(current),
+        bad_response,
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    config = client.get_config()
+    config.profile_window_size = 25
+
+    if not selector_error:
+        with pytest.raises(httpx.HTTPStatusError):
+            client.set_config(config)
+        assert session.request.call_count == 3
+        return
+    assert client.set_config(config)["success"]
+    read, probe, rejected, successful = session.request.call_args_list
+    assert [call.args[0] for call in (read, probe, rejected, successful)] == [
+        "GET",
+        "GET",
+        "POST",
+        "POST",
+    ]
+    assert rejected.kwargs["json"]["llm_config"]["should_run_model_name"] is False
+    payload = successful.kwargs["json"]
+    assert payload["skip_should_run_check"] is True
+    assert payload["profile_window_size"] == 25
+    assert payload["llm_config"]["should_run_model_name"] == "openai/dormant"
 
 
 @pytest.mark.parametrize("kind", ["set_config", "update_config"])

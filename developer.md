@@ -1774,10 +1774,12 @@ endpoints for the selector representation. Existing clients continue to read
 and write the legacy switch through the same endpoints. The legacy spelling
 is accepted by the HTTP compatibility path and rejected by the canonical
 policy schema. SDK full saves and updates that explicitly edit the selector
-use the connected server's format. The SDK fetches that format for raw full
-saves and can reuse it from a configuration returned by the same server.
-A bypass PATCH on a legacy server preserves the dormant model from the
-format read. Apply eligibility edits on that server without concurrent model
+use the connected server's format. Before each full save the SDK checks the
+current server format. During a mixed-version rollout it retries a bypass
+save only when the older server rejects the Boolean selector during request
+validation. A headerless legacy full replacement with no LLM settings uses
+the enabled default. A bypass PATCH on a legacy server preserves the dormant
+model from the format read. Apply eligibility edits on that server without concurrent model
 changes if the latest dormant model must be retained.
 
 Local file generation18 replaces the old `skip_should_run_check` field. Launch
