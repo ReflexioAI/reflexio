@@ -1,0 +1,769 @@
+"""The SQLite ``ProfileTuningStore`` on a real database, with no provider."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from collections.abc import Iterator
+from datetime import date, timedelta
+from typing import Any
+
+import pytest
+
+from reflexio.models.api_schema.domain.entities import UserProfile
+from reflexio.models.api_schema.service_schemas import DeleteUserProfileRequest
+from reflexio.server.services.durable_learning.learning_admission import (
+    LearningWork,
+    learning_work_scope,
+)
+from reflexio.server.services.durable_learning.user_lease import (
+    user_extraction_lease,
+)
+from reflexio.server.services.offline_tuner.profile.method import Repair
+from reflexio.server.services.offline_tuner.profile.receipt import (
+    profile_repair_receipt_prefix,
+)
+from reflexio.server.services.offline_tuner.profile.records import (
+    DailyProfileTuningProgress,
+    ProfileTuningDispatchUnavailableError,
+    ProfileTuningInput,
+)
+from reflexio.server.services.offline_tuner.profile.store import ProfileTuningStore
+from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+from reflexio.server.services.storage.sqlite_storage._profile_tuning import (
+    migrate_profile_tuning,
+)
+from reflexio.test_support.learning_transition import qualify_empty_learning_scope
+
+USER = "user-a"
+PROFILE = "profile-a"
+
+
+def _schema(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    return conn.execute(
+        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+    ).fetchall()
+
+
+@pytest.fixture
+def storage(tmp_path, monkeypatch) -> Iterator[SQLiteStorage]:
+    monkeypatch.setattr(
+        SQLiteStorage,
+        "_get_embedding",
+        lambda self, *_args, **_kwargs: [0.1] * self.embedding_dimensions,
+    )
+    store = SQLiteStorage(
+        org_id=f"org-{uuid.uuid4().hex[:8]}", db_path=str(tmp_path / "tuner.db")
+    )
+    qualify_empty_learning_scope(store)
+    yield store
+    store.conn.close()
+
+
+class World:
+    """One profile anchored on a legacy request, plus one admitted fresh request."""
+
+    def __init__(self, storage: SQLiteStorage) -> None:
+        self.storage = storage
+        self.now = int(time.time()) + 10
+        self.modified = self.now - 1000
+        self.seq = 0
+        self.anchor = self.interaction("r-anchor", "user", "I drink tea daily.")
+        self.request("r-anchor", session="s-old", admission=None)
+        self.add_profile(PROFILE, "Drinks tea.", [self.anchor])
+        self.fresh_user = self.admitted(
+            "r-fresh", [("user", "I switched to coffee."), ("assistant", "Noted.")]
+        )[0]
+
+    def request(
+        self, request_id: str, *, session: str, admission: dict[str, Any] | None
+    ) -> None:
+        self.storage.conn.execute(
+            "INSERT INTO requests (request_id, user_id, created_at, source, "
+            "session_id, learning_admission) VALUES (?, ?, ?, '', ?, ?)",
+            (
+                request_id,
+                USER,
+                "2026-01-01T00:00:00+00:00",
+                session,
+                json.dumps(admission) if admission else None,
+            ),
+        )
+        self.storage.conn.commit()
+
+    def interaction(
+        self, request_id: str, role: str, content: str, seq: int | None = None
+    ) -> int:
+        cursor = self.storage.conn.execute(
+            "INSERT INTO interactions (user_id, content, request_id, created_at, "
+            "role, ingestion_seq) VALUES (?, ?, ?, ?, ?, ?)",
+            (USER, content, request_id, "2026-01-01T00:00:00+00:00", role, seq),
+        )
+        self.storage.conn.commit()
+        return int(cursor.lastrowid or 0)
+
+    def admitted(self, request_id: str, messages: list[tuple[str, str]]) -> list[int]:
+        start = self.seq + 1
+        ids = []
+        for role, content in messages:
+            self.seq += 1
+            ids.append(self.interaction(request_id, role, content, self.seq))
+        self.request(
+            request_id,
+            session="s-new",
+            admission={
+                "profile": {"eligible": True},
+                "min_seq": start,
+                "max_seq": self.seq,
+                "admitted_at": float(self.now - 500 + self.seq),
+            },
+        )
+        return ids
+
+    def add_profile(
+        self, profile_id: str, content: str, anchors: list[int], user: str = USER
+    ) -> None:
+        self.storage.add_user_profile(
+            user,
+            [
+                UserProfile(
+                    profile_id=profile_id,
+                    user_id=user,
+                    content=content,
+                    last_modified_timestamp=self.modified,
+                    generated_from_request_id="r-anchor",
+                    source_interaction_ids=anchors,
+                )
+            ],
+        )
+
+    def load(self, now: int | None = None) -> ProfileTuningInput:
+        selected = self.storage.load_profile_tuning_input(
+            user_id=USER, profile_id=PROFILE, now=now or self.now
+        )
+        assert selected is not None
+        return selected
+
+    def correction(self, selected: ProfileTuningInput, content: str = "Drinks coffee."):
+        root = next(
+            item.evidence_id
+            for item in selected.packet.evidence
+            if item.interaction_id == self.fresh_user
+        )
+        return selected.bind_correction(
+            Repair(
+                action="repair", content=content, evidence_ids=[root], reason="switch"
+            )
+        )
+
+    def embedding(self) -> list[float]:
+        return [0.25] * self.storage.embedding_dimensions
+
+    def pending(self, selected: ProfileTuningInput, content: str = "Drinks coffee."):
+        assert self.storage.reserve_profile_tuning(selected)
+        correction = self.correction(selected, content)
+        assert self.storage.finish_profile_tuning(
+            selected, correction, embedding=self.embedding(), served_model="m-1"
+        )
+        return correction
+
+    def rows(self, table: str) -> list[sqlite3.Row]:
+        return self.storage.conn.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
+
+    def erase(self, user: str = USER) -> None:
+        self.storage.conn.execute(
+            "INSERT INTO subject_write_barriers VALUES (?, ?, 'purge', 'erasing', "
+            "NULL, NULL, 0, 0)",
+            (self.storage.org_id, self.storage.governance_subject_ref_for_user(user)),
+        )
+        self.storage.conn.commit()
+
+
+@pytest.fixture
+def world(storage: SQLiteStorage) -> World:
+    return World(storage)
+
+
+def _fts(storage: SQLiteStorage) -> tuple[list[Any], list[Any]]:
+    return (
+        [
+            tuple(row)
+            for row in storage.conn.execute(
+                "SELECT rowid, content FROM profile_tuning_pending_fts"
+            )
+        ],
+        [
+            row[0]
+            for row in storage.conn.execute(
+                "SELECT rowid FROM profile_tuning_pending_unicode_fts"
+            )
+        ],
+    )
+
+
+def test_sqlite_storage_implements_the_port(storage: SQLiteStorage) -> None:
+    store: ProfileTuningStore = storage
+    assert store is storage
+
+
+def test_migration_is_idempotent_and_survives_a_reopen(
+    storage: SQLiteStorage, tmp_path
+) -> None:
+    before = _schema(storage.conn)
+    migrate_profile_tuning(storage.conn)
+    storage._apply_profile_tuning_migration()
+    assert _schema(storage.conn) == before
+    names = {name for _, name, _ in before}
+    assert {
+        "profile_tuning_daily_progress",
+        "profile_tuning_attempts",
+        "profile_tuning_evidence",
+        "profile_tuning_pending_fts",
+        "profile_tuning_pending_unicode_fts",
+        "idx_profile_tuning_one_pending",
+        "idx_profile_tuning_pending_user",
+    } <= names
+    storage.conn.execute("PRAGMA user_version = 0")
+    storage.conn.commit()
+    reopened = SQLiteStorage(org_id=storage.org_id, db_path=storage.db_path)
+    try:
+        assert _schema(reopened.conn) == before
+    finally:
+        reopened.conn.close()
+
+
+def test_input_names_the_local_project_and_the_admitted_root(world: World) -> None:
+    selected = world.load()
+    assert selected.packet.project_id == "local"
+    assert selected.root_request_id == "r-fresh"
+    assert [item.interaction_id for item in selected.packet.evidence] == [
+        world.anchor,
+        world.fresh_user,
+        world.fresh_user + 1,
+    ]
+    # The packet identity holds no wall-clock value.
+    assert world.load(world.now + 86_400).packet.packet_id == selected.packet.packet_id
+
+
+def test_input_requires_profile_admission(world: World, storage: SQLiteStorage) -> None:
+    storage.conn.execute(
+        "UPDATE requests SET learning_admission = json_set(learning_admission, "
+        "'$.profile.eligible', json('false')) WHERE request_id = 'r-fresh'"
+    )
+    storage.conn.commit()
+    assert (
+        storage.load_profile_tuning_input(
+            user_id=USER, profile_id=PROFILE, now=world.now
+        )
+        is None
+    )
+
+
+def test_targets_page_in_creation_order(world: World, storage: SQLiteStorage) -> None:
+    for index in range(3):
+        world.add_profile(f"profile-{index}", f"fact {index}", [world.anchor])
+    world.add_profile("ownerless", "x", [world.anchor], user="")
+    storage.conn.execute(
+        "UPDATE profiles SET status = 'archived' WHERE profile_id = 'profile-1'"
+    )
+    storage.conn.commit()
+    first = storage.page_profile_tuning_targets(now=world.now)
+    assert [target.profile_id for target in first] == [
+        PROFILE,
+        "profile-0",
+        "profile-2",
+    ]
+    rest = storage.page_profile_tuning_targets(now=world.now, after=first[0])
+    assert [target.profile_id for target in rest] == ["profile-0", "profile-2"]
+    assert storage.page_profile_tuning_targets(now=world.now, after=first[-1]) == []
+    assert storage.page_profile_tuning_targets(now=world.now - 10_000) == []
+
+
+def test_reserve_twice_and_a_lost_result_is_never_dispatched_again(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected) is True
+    assert storage.reserve_profile_tuning(selected) is False
+    # The provider result is lost; the next day yields the same packet.
+    tomorrow = world.load(world.now + 86_400)
+    assert tomorrow.packet.packet_id == selected.packet.packet_id
+    assert storage.reserve_profile_tuning(tomorrow) is False
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert attempt["status"] == "reserved"
+    assert len(world.rows("profile_tuning_evidence")) == 3
+
+
+def test_reservation_survives_a_profile_upsert(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    # INSERT OR REPLACE must not cascade into the reservation.
+    world.add_profile(PROFILE, "Drinks tea.", [world.anchor])
+    assert len(world.rows("profile_tuning_attempts")) == 1
+    assert len(world.rows("profile_tuning_evidence")) == 3
+    assert storage.reserve_profile_tuning(world.load()) is False
+
+
+def test_reserve_refuses_changed_evidence(world: World, storage: SQLiteStorage) -> None:
+    selected = world.load()
+    storage.conn.execute(
+        "UPDATE interactions SET content = 'edited' WHERE interaction_id = ?",
+        (world.fresh_user,),
+    )
+    storage.conn.commit()
+    assert storage.reserve_profile_tuning(selected) is False
+    assert world.rows("profile_tuning_attempts") == []
+
+
+def test_daily_progress_compare_and_set(world: World, storage: SQLiteStorage) -> None:
+    day = date(2026, 11, 30)
+    (target,) = storage.page_profile_tuning_targets(now=world.now)
+    empty = storage.read_daily_profile_tuning_progress(day=day)
+    assert empty == DailyProfileTuningProgress()
+    assert storage.advance_daily_profile_tuning_progress(
+        day=day, expected=empty, after=target, complete=False
+    )
+    first = storage.read_daily_profile_tuning_progress(day=day)
+    assert first == DailyProfileTuningProgress(target, False, 1)
+    # A stale writer that still holds the empty cursor is refused.
+    assert not storage.advance_daily_profile_tuning_progress(
+        day=day, expected=empty, after=None, complete=True
+    )
+    # An expectation that differs from the stored cursor only in ``complete``
+    # is stale too.
+    assert not storage.advance_daily_profile_tuning_progress(
+        day=day,
+        expected=DailyProfileTuningProgress(target, True, 1),
+        after=None,
+        complete=False,
+    )
+    assert storage.advance_daily_profile_tuning_progress(
+        day=day, expected=first, after=target, complete=True
+    )
+    done = storage.read_daily_profile_tuning_progress(day=day)
+    assert done.complete and done.revision == 2
+    # A completed day never advances, from the stored or a forged expectation.
+    assert not storage.advance_daily_profile_tuning_progress(
+        day=day, expected=done, after=None, complete=False
+    )
+    assert not storage.advance_daily_profile_tuning_progress(
+        day=day,
+        expected=DailyProfileTuningProgress(target, False, 2),
+        after=None,
+        complete=False,
+    )
+    # A later day replaces the cursor only from an empty expectation.
+    later = day + timedelta(days=1)
+    assert storage.read_daily_profile_tuning_progress(day=later) == empty
+    assert not storage.advance_daily_profile_tuning_progress(
+        day=later, expected=first, after=None, complete=False
+    )
+    assert storage.advance_daily_profile_tuning_progress(
+        day=later, expected=empty, after=None, complete=False
+    )
+    assert storage.read_daily_profile_tuning_progress(day=day) == empty
+    # An earlier day cannot overwrite a later cursor.
+    assert not storage.advance_daily_profile_tuning_progress(
+        day=day, expected=empty, after=None, complete=False
+    )
+
+
+def test_deleted_cursor_profile_restarts_the_scan(
+    world: World, storage: SQLiteStorage
+) -> None:
+    day = date(2026, 11, 30)
+    (target,) = storage.page_profile_tuning_targets(now=world.now)
+    assert storage.advance_daily_profile_tuning_progress(
+        day=day, expected=DailyProfileTuningProgress(), after=target, complete=False
+    )
+    storage.delete_user_profile(
+        DeleteUserProfileRequest(user_id=USER, profile_id=PROFILE)
+    )
+    assert storage.read_daily_profile_tuning_progress(
+        day=day
+    ) == DailyProfileTuningProgress(None, False, 1)
+
+
+def _dispatch(storage: SQLiteStorage, selected: ProfileTuningInput):
+    with (
+        user_extraction_lease(storage, USER, max_wait_seconds=0),
+        learning_work_scope(
+            storage,
+            LearningWork(storage.org_id, "", USER, "request", selected.root_request_id),
+        ),
+        storage.profile_tuning_dispatch_scope(selected),
+    ):
+        assert storage.in_commit_scope
+        return True
+
+
+def test_dispatch_scope_requires_the_live_reservation(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    with pytest.raises(ProfileTuningDispatchUnavailableError):
+        _dispatch(storage, selected)
+    assert storage.reserve_profile_tuning(selected)
+    with (
+        pytest.raises(ProfileTuningDispatchUnavailableError),
+        storage.profile_tuning_dispatch_scope(selected),
+    ):
+        pass  # outside the learning work scope
+    assert _dispatch(storage, selected)
+    assert not storage.in_commit_scope
+    storage.conn.execute(
+        "UPDATE profiles SET notes = 'changed' WHERE profile_id = ?", (PROFILE,)
+    )
+    storage.conn.commit()
+    with pytest.raises(ProfileTuningDispatchUnavailableError):
+        _dispatch(storage, selected)
+
+
+def test_dispatch_scope_refuses_an_erasing_subject(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    world.erase()
+    with pytest.raises(ProfileTuningDispatchUnavailableError):
+        _dispatch(storage, selected)
+
+
+def test_terminal_outcomes_settle_once(world: World, storage: SQLiteStorage) -> None:
+    selected = world.load()
+    assert not storage.finish_profile_tuning(selected, "preserve")
+    assert storage.reserve_profile_tuning(selected)
+    assert storage.finish_profile_tuning(selected, "preserve", served_model="m-1")
+    assert not storage.finish_profile_tuning(selected, "failed")
+    (outcome,) = storage.recent_profile_tuning_outcomes(limit=5)
+    assert (outcome.status, outcome.served_model, outcome.packet_id) == (
+        "preserve",
+        "m-1",
+        selected.packet.packet_id,
+    )
+    assert outcome.profile_id == PROFILE and outcome.user_id == USER
+    assert storage.recent_profile_tuning_outcomes(limit=0) == []
+
+
+def test_pending_correction_round_trip_and_fts(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    correction = world.pending(selected)
+    pending = storage.get_pending_profile_tuning(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+    assert pending is not None
+    assert pending.correction == correction
+    assert pending.embedding == world.embedding()
+    assert storage.list_pending_profile_tunings(user_id=USER) == [pending]
+    assert storage.list_pending_profile_tunings(user_id="someone-else") == []
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert (attempt["status"], attempt["served_model"]) == ("pending", "m-1")
+    fts, unicode_fts = _fts(storage)
+    assert fts == [(attempt["attempt_id"], "Drinks coffee.")]
+    assert unicode_fts == [attempt["attempt_id"]]
+    assert storage.reject_pending_profile_tuning(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+    assert not storage.reject_pending_profile_tuning(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert (attempt["status"], attempt["content"], attempt["embedding"]) == (
+        "rejected",
+        None,
+        None,
+    )
+    assert _fts(storage) == ([], [])
+
+
+def test_correction_requires_the_storage_dimensions(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    with pytest.raises(ValueError, match="dimensional"):
+        storage.finish_profile_tuning(
+            selected, world.correction(selected), embedding=[0.1, 0.2]
+        )
+    with pytest.raises(ValueError, match="does not bind"):
+        storage.finish_profile_tuning(
+            selected,
+            world.correction(selected).__class__(
+                **{**world.correction(selected).__dict__, "request_id": "other"}
+            ),
+            embedding=world.embedding(),
+        )
+
+
+def test_changed_evidence_settles_a_correction_as_invalidated(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    storage.conn.execute(
+        "UPDATE requests SET session_id = 's-other' WHERE request_id = 'r-fresh'"
+    )
+    storage.conn.commit()
+    assert not storage.finish_profile_tuning(
+        selected, world.correction(selected), embedding=world.embedding()
+    )
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert (attempt["status"], attempt["content"]) == ("invalidated", None)
+
+
+def test_confirmation_in_the_publication_commit(
+    world: World, storage: SQLiteStorage
+) -> None:
+    correction = world.pending(world.load())
+    with pytest.raises(ValueError, match="writer scope"):
+        storage.get_pending_profile_tuning(
+            user_id=USER, proposal_id=correction.operation_id, lock=True
+        )
+    with storage.commit_scope():
+        locked = storage.get_pending_profile_tuning(
+            user_id=USER, proposal_id=correction.operation_id, lock=True
+        )
+        assert locked is not None
+        assert storage.mark_profile_tuning_confirmed(
+            user_id=USER, proposal_id=correction.operation_id
+        )
+    assert not storage.mark_profile_tuning_confirmed(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+    assert world.rows("profile_tuning_attempts")[0]["status"] == "confirmed"
+    assert storage.list_pending_profile_tunings(user_id=USER) == []
+    assert _fts(storage) == ([], [])
+
+
+def test_locked_read_requires_the_unchanged_predecessor(
+    world: World, storage: SQLiteStorage
+) -> None:
+    correction = world.pending(world.load())
+    storage.conn.execute(
+        "UPDATE profiles SET content = 'Drinks water.' WHERE profile_id = ?",
+        (PROFILE,),
+    )
+    storage.conn.commit()
+    assert storage.get_pending_profile_tuning(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+    with storage.commit_scope():
+        assert (
+            storage.get_pending_profile_tuning(
+                user_id=USER, proposal_id=correction.operation_id, lock=True
+            )
+            is None
+        )
+    assert not storage.reject_pending_profile_tuning(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "UPDATE interactions SET content = 'edited' WHERE interaction_id = {fresh}",
+        "UPDATE interactions SET content = 'edited' WHERE interaction_id = {anchor}",
+        "UPDATE requests SET session_id = 's-x' WHERE request_id = 'r-fresh'",
+        "UPDATE requests SET session_id = 's-x' WHERE request_id = 'r-anchor'",
+        "UPDATE interactions SET ingestion_seq = 99 WHERE interaction_id = {fresh}",
+        "UPDATE requests SET learning_admission = json_set(learning_admission,"
+        " '$.admitted_at', 1.5) WHERE request_id = 'r-fresh'",
+        "UPDATE requests SET learning_admission = json_set(learning_admission,"
+        " '$.max_seq', 9) WHERE request_id = 'r-fresh'",
+        "UPDATE requests SET created_at = '2026-02-01T00:00:00+00:00'"
+        " WHERE request_id = 'r-anchor'",
+        "UPDATE requests SET evaluation_only = 1 WHERE request_id = 'r-fresh'",
+    ],
+)
+def test_pending_read_requires_every_evidence_row_to_hold(
+    world: World, storage: SQLiteStorage, mutation: str
+) -> None:
+    correction = world.pending(world.load())
+    storage.conn.execute(mutation.format(fresh=world.fresh_user, anchor=world.anchor))
+    storage.conn.commit()
+    assert (
+        storage.get_pending_profile_tuning(
+            user_id=USER, proposal_id=correction.operation_id
+        )
+        is None
+    )
+
+
+def test_deleting_an_evidence_interaction_invalidates_and_drops_content(
+    world: World, storage: SQLiteStorage
+) -> None:
+    world.pending(world.load())
+    storage.conn.execute(
+        "DELETE FROM interactions WHERE interaction_id = ?", (world.fresh_user + 1,)
+    )
+    storage.conn.commit()
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert (attempt["status"], attempt["content"], attempt["embedding"]) == (
+        "invalidated",
+        None,
+        None,
+    )
+    assert len(world.rows("profile_tuning_evidence")) == 2
+    assert _fts(storage) == ([], [])
+
+
+def test_one_pending_correction_per_profile(
+    world: World, storage: SQLiteStorage
+) -> None:
+    older = world.load()
+    assert storage.reserve_profile_tuning(older)
+    world.admitted("r-later", [("user", "Coffee, black.")])
+    newer = world.load()
+    assert newer.packet.packet_id != older.packet.packet_id
+    assert storage.reserve_profile_tuning(newer)
+    assert storage.finish_profile_tuning(
+        newer, world.correction(newer, "Black coffee."), embedding=world.embedding()
+    )
+    # The older result finished out of order and cannot replace the newer one.
+    assert not storage.finish_profile_tuning(
+        older, world.correction(older), embedding=world.embedding()
+    )
+    statuses = {
+        row["packet_id"]: (row["status"], row["content"])
+        for row in world.rows("profile_tuning_attempts")
+    }
+    assert statuses == {
+        older.packet.packet_id: ("invalidated", None),
+        newer.packet.packet_id: ("pending", "Black coffee."),
+    }
+    with pytest.raises(sqlite3.IntegrityError):
+        storage.conn.execute(
+            "UPDATE profile_tuning_attempts SET status = 'pending', content = 'x', "
+            "embedding = '[]' WHERE packet_id = ?",
+            (older.packet.packet_id,),
+        )
+    storage.conn.rollback()
+
+
+def test_a_newer_correction_supersedes_the_pending_one(
+    world: World, storage: SQLiteStorage
+) -> None:
+    older = world.load()
+    world.pending(older)
+    world.admitted("r-later", [("user", "Coffee, black.")])
+    newer = world.load()
+    world.pending(newer, "Black coffee.")
+    statuses = sorted(
+        (row["status"], row["content"]) for row in world.rows("profile_tuning_attempts")
+    )
+    assert statuses == [("invalidated", None), ("pending", "Black coffee.")]
+    assert [content for _, content in _fts(storage)[0]] == ["Black coffee."]
+
+
+def _receipts(storage: SQLiteStorage, operation_id: uuid.UUID) -> None:
+    prefix = profile_repair_receipt_prefix(
+        storage.governance_subject_ref_for_user(USER)
+    )
+    storage.conn.executemany(
+        "INSERT INTO _operation_state (service_name, operation_state) VALUES (?, '{}')",
+        [(f"{prefix}{operation_id}",), ("unrelated-service",)],
+    )
+    storage.conn.commit()
+
+
+def _tuning_rows(storage: SQLiteStorage) -> tuple[int, int, list[str]]:
+    return (
+        storage.conn.execute("SELECT count(*) FROM profile_tuning_attempts").fetchone()[
+            0
+        ],
+        storage.conn.execute("SELECT count(*) FROM profile_tuning_evidence").fetchone()[
+            0
+        ],
+        [
+            row[0]
+            for row in storage.conn.execute("SELECT service_name FROM _operation_state")
+        ],
+    )
+
+
+@pytest.mark.parametrize("purged", [False, True])
+def test_clear_user_data_leaves_no_tuning_rows(
+    world: World, storage: SQLiteStorage, purged: bool
+) -> None:
+    correction = world.pending(world.load())
+    _receipts(storage, correction.operation_id)
+    if purged:
+        # An inbound lineage reference makes the clear purge, not delete, the row.
+        world.add_profile("other", "x", [world.anchor], user="user-b")
+        storage.conn.execute(
+            "UPDATE profiles SET merged_into = ? WHERE profile_id = 'other'",
+            (PROFILE,),
+        )
+        storage.conn.commit()
+    assert any(
+        name.startswith("profile-correction") for name in _tuning_rows(storage)[2]
+    )
+    storage.clear_user_data(USER)
+    remaining = storage.conn.execute(
+        "SELECT content FROM profiles WHERE profile_id = ?", (PROFILE,)
+    ).fetchall()
+    assert [tuple(row) for row in remaining] == ([("",)] if purged else [])
+    attempts, evidence, services = _tuning_rows(storage)
+    assert (attempts, evidence) == (0, 0)
+    assert "unrelated-service" in services
+    assert not [name for name in services if name.startswith("profile-correction")]
+    assert _fts(storage) == ([], [])
+
+
+def test_purging_a_profile_drops_its_proposals(
+    world: World, storage: SQLiteStorage
+) -> None:
+    world.pending(world.load())
+    assert storage.purge_content(entity_type="profile", entity_id=PROFILE)
+    assert _tuning_rows(storage)[:2] == (0, 0)
+
+
+def test_deleting_a_profile_leaves_no_tuning_rows(
+    world: World, storage: SQLiteStorage
+) -> None:
+    world.pending(world.load())
+    storage.delete_user_profile(
+        DeleteUserProfileRequest(user_id=USER, profile_id=PROFILE)
+    )
+    assert _tuning_rows(storage)[:2] == (0, 0)
+    assert _fts(storage) == ([], [])
+
+
+def test_erasure_barrier_hides_and_refuses(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    correction = world.pending(selected)
+    world.admitted("r-later", [("user", "Coffee, black.")])
+    newer = world.load()
+    world.erase()
+    assert (
+        storage.load_profile_tuning_input(
+            user_id=USER, profile_id=PROFILE, now=world.now
+        )
+        is None
+    )
+    assert not storage.reserve_profile_tuning(newer)
+    assert not storage.finish_profile_tuning(selected, "failed")
+    assert (
+        storage.get_pending_profile_tuning(
+            user_id=USER, proposal_id=correction.operation_id
+        )
+        is None
+    )
+    assert storage.list_pending_profile_tunings(user_id=USER) == []
+    assert storage.recent_profile_tuning_outcomes(limit=10) == []
+    assert not storage.reject_pending_profile_tuning(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+    assert not storage.mark_profile_tuning_confirmed(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+    assert world.rows("profile_tuning_attempts")[0]["status"] == "pending"

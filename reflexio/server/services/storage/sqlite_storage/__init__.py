@@ -18,6 +18,7 @@ from ._open_world_evidence import SQLiteOpenWorldEvidenceMixin
 from ._open_world_publication import SQLiteOpenWorldPublicationMixin
 from ._operations import OperationMixin
 from ._profile_lifecycle import SQLiteProfileLifecycleMixin
+from ._profile_tuning import SQLiteProfileTuningMixin
 from ._requests import RequestMixin
 from ._session_outcomes import SessionOutcomeStoreMixin
 from ._shadow_verdicts import ShadowVerdictsMixin as SQLiteShadowVerdictsMixin
@@ -52,6 +53,7 @@ from .profiles._attention import ProfileAttentionStoreMixin
 
 class SQLiteStorage(
     SQLiteProfileLifecycleMixin,
+    SQLiteProfileTuningMixin,
     ProfileAttentionStoreMixin,
     SQLiteExtractionStreamMixin,
     SQLiteAgentRunStoreMixin,

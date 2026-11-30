@@ -60,6 +60,25 @@ def _catalog(conn: sqlite3.Connection, limit: int) -> list[dict[str, Any]]:
     ]
 
 
+def _profile_tuning_catalog() -> list[dict[str, Any]]:
+    """Catalog rows the profile tuner migration adds over its base tables."""
+    from ._profile_tuning import migrate_profile_tuning
+
+    reference = sqlite3.connect(":memory:")
+    reference.row_factory = sqlite3.Row
+    try:
+        reference.executescript(
+            "CREATE TABLE profiles(profile_id TEXT PRIMARY KEY);"
+            "CREATE TABLE interactions(interaction_id INTEGER PRIMARY KEY AUTOINCREMENT);"
+            "CREATE TABLE requests(request_id TEXT PRIMARY KEY);"
+        )
+        base = _catalog(reference, 1_000)
+        migrate_profile_tuning(reference)
+        return [row for row in _catalog(reference, 1_000) if row not in base]
+    finally:
+        reference.close()
+
+
 def _owned_identifier(name: str) -> str:
     # Only names from the packaged, independently qualified schema contract.
     return '"' + name.replace('"', '""') + '"'
@@ -76,9 +95,11 @@ def _check_upgrade_schema(
     from ._extraction_stream import CURSOR_WINDOW_INDEX_DDL, CURSOR_WINDOW_INDEX_NAME
 
     expected = contract["catalog"]
-    # The authority, the optional index, the vector-pending table and the
-    # publication job-id indexes may coexist. Read one more row so no addition
-    # can hide an unsupported trailing catalog object.
+    tuning_objects = _profile_tuning_catalog()
+    # The authority, the optional index, the vector-pending table, the
+    # publication job-id indexes and the profile tuner schema may coexist.
+    # Read one more row so no addition can hide an unsupported trailing
+    # catalog object.
     job_id_indexes = [
         {
             "type": "index",
@@ -90,7 +111,9 @@ def _check_upgrade_schema(
         }
         for name, table in PUBLICATION_JOB_ID_INDEXES
     ]
-    observed = _catalog(conn, len(expected) + 4 + len(job_id_indexes))
+    observed = _catalog(
+        conn, len(expected) + 4 + len(job_id_indexes) + len(tuning_objects)
+    )
     window_index = {
         "type": "index",
         "name": CURSOR_WINDOW_INDEX_NAME,
@@ -124,6 +147,7 @@ def _check_upgrade_schema(
         for row in observed
         if row not in authority_objects
         and row not in (window_index, vec_pending, *job_id_indexes)
+        and row not in tuning_objects
     ]
     if historical_objects != expected:
         raise _upgrade_refused("unsupported historical schema")

@@ -1,0 +1,1157 @@
+"""SQLite ``ProfileTuningStore``: durable state for the local daily profile tuner.
+
+The contract is :mod:`reflexio.server.services.offline_tuner.profile.store`.
+Semantics follow the native Postgres store; this module records where SQLite
+has to differ.
+
+* **Project scope.** A SQLite database is one tenant and one project, so rows
+  carry no ``project_id`` and the daily cursor is a single row. Packets still
+  name a non-empty project: :func:`receipt_project_id`, the resolver the local
+  search receipt issuer and the open-world SQLite store already share
+  (``"local"`` when no work-scope provider is registered). The learning fence
+  keeps its own unprojected scope (``current_project_id() or ""``).
+* **No foreign keys to core rows.** ``profiles`` and ``interactions`` are
+  upserted with ``INSERT OR REPLACE``, and SQLite runs ``ON DELETE CASCADE``
+  for the row such a REPLACE removes. A cascade would erase a reservation on
+  every profile re-save and let the same packet be dispatched again. ``AFTER
+  DELETE`` triggers fire only for real deletes (``recursive_triggers`` is
+  off), so they carry the cascades instead: a deleted profile removes its
+  attempts, and a deleted interaction or request removes the evidence rows
+  that name it, which invalidates the attempt and drops its content.
+* **Guards.** ``predecessor_guard`` and ``evidence_guard`` are computed in
+  Python over stored SQLite values. They are stable within one SQLite
+  database and are never compared with another backend's values.
+* **Locking.** SQLite has one writer. Every check-then-write runs inside the
+  storage ``commit_scope`` (``BEGIN IMMEDIATE`` under the instance lock), so a
+  check holds until its write commits. The dispatch scope holds that writer
+  for as long as the caller stays inside it: the caller enters it only around
+  the request upload, as the native store's row locks are held, never across
+  the wait for the model's answer. Enter and exit it on one thread.
+* **Pending content search.** ``pending`` proposal content is mirrored into
+  ``profile_tuning_pending_fts`` and its Unicode n-gram twin by triggers, the
+  same pattern ``profiles`` uses, for the provisional search overlay.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from datetime import UTC, date, datetime
+from hashlib import sha256
+from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import UUID
+
+from reflexio.server.services.durable_learning.learning_admission import (
+    LearningWork,
+    current_learning_work,
+    fence_learning_work,
+)
+from reflexio.server.services.offline_tuner.exposure_receipts import (
+    receipt_project_id,
+)
+from reflexio.server.services.offline_tuner.profile.inputs import (
+    ProfileTuningEvidenceRow,
+    build_profile_tuning_input,
+)
+from reflexio.server.services.offline_tuner.profile.method import VERSION
+from reflexio.server.services.offline_tuner.profile.receipt import (
+    profile_repair_receipt_prefix,
+)
+from reflexio.server.services.offline_tuner.profile.records import (
+    DailyProfileTuningProgress,
+    MultiSourceProfileCorrection,
+    PendingProfileTuning,
+    ProfileCorrectionEvidence,
+    ProfileTuningDispatchUnavailableError,
+    ProfileTuningInput,
+    ProfileTuningTarget,
+    profile_tuning_operation_id,
+)
+from reflexio.server.services.offline_tuner.profile.store import (
+    ProfileTuningOutcome,
+    ProfileTuningStatus,
+)
+from reflexio.server.services.profile.lifecycle_deadlines import profile_version
+from reflexio.server.work_scope import current_project_id
+
+if TYPE_CHECKING:
+    from reflexio.server.services.storage.storage_base import BaseStorage
+
+type Binding = tuple[int, str, str, str]
+
+#: Targets per page, and the anchor/fresh message bounds of one packet.
+_PAGE = 64
+_MAX_MESSAGES = 64
+_MAX_EVIDENCE_BYTES = 128_000
+_BLANK = "' '||char(9,10,11,12,13)"
+
+#: The stored profile columns a pending proposal is bound to.
+_GUARD_COLUMNS = (
+    "profile_id",
+    "user_id",
+    "content",
+    "last_modified_timestamp",
+    "generated_from_request_id",
+    "profile_time_to_live",
+    "expiration_timestamp",
+    "custom_features",
+    "source",
+    "status",
+    "extractor_names",
+    "tags",
+    "source_interaction_ids",
+    "source_span",
+    "notes",
+    "reader_angle",
+    "merged_into",
+    "superseded_by",
+    "embedding",
+)
+_JSON_FIELDS = ("custom_features", "extractor_names", "tags", "source_interaction_ids")
+
+PROFILE_TUNING_DDL = """
+CREATE TABLE IF NOT EXISTS profile_tuning_daily_progress (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    progress_day TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    cursor_created_at TEXT,
+    cursor_profile_id TEXT,
+    complete INTEGER NOT NULL CHECK (complete IN (0, 1))
+);
+
+-- Cross-day idempotency lives here. A lost provider result leaves a reservation.
+CREATE TABLE IF NOT EXISTS profile_tuning_attempts (
+    attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    packet_id TEXT NOT NULL UNIQUE,
+    operation_id TEXT NOT NULL UNIQUE,
+    user_id TEXT NOT NULL,
+    governance_subject_ref TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    predecessor_version TEXT NOT NULL,
+    predecessor_guard TEXT NOT NULL,
+    root_request_id TEXT NOT NULL,
+    candidate_version TEXT NOT NULL,
+    evidence_count INTEGER NOT NULL CHECK (evidence_count BETWEEN 1 AND 128),
+    reserved_at REAL NOT NULL,
+    status TEXT NOT NULL CHECK (status IN (
+        'reserved', 'preserve', 'failed', 'pending', 'invalidated', 'confirmed', 'rejected'
+    )),
+    served_model TEXT,
+    content TEXT,
+    embedding TEXT,
+    CHECK (
+        (status = 'pending' AND content IS NOT NULL AND embedding IS NOT NULL)
+        OR (status <> 'pending' AND content IS NULL AND embedding IS NULL)
+    )
+);
+
+-- Every packet source, cited or not, binds the proposal to the evidence the
+-- model saw. No source text is duplicated here.
+CREATE TABLE IF NOT EXISTS profile_tuning_evidence (
+    packet_id TEXT NOT NULL
+        REFERENCES profile_tuning_attempts(packet_id) ON DELETE CASCADE,
+    interaction_id INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    source_sha256 TEXT NOT NULL,
+    provenance_sha256 TEXT NOT NULL,
+    citation_order INTEGER,
+    PRIMARY KEY (packet_id, interaction_id),
+    UNIQUE (packet_id, citation_order)
+);
+
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_attempt_profile
+    ON profile_tuning_attempts(profile_id);
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_attempt_user
+    ON profile_tuning_attempts(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_tuning_one_pending
+    ON profile_tuning_attempts(profile_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_pending_user
+    ON profile_tuning_attempts(user_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_evidence_interaction
+    ON profile_tuning_evidence(interaction_id);
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_evidence_request
+    ON profile_tuning_evidence(request_id);
+
+CREATE TRIGGER IF NOT EXISTS profile_tuning_evidence_deleted
+AFTER DELETE ON profile_tuning_evidence BEGIN
+    UPDATE profile_tuning_attempts
+       SET status = 'invalidated', content = NULL, embedding = NULL
+     WHERE packet_id = OLD.packet_id AND status IN ('reserved', 'pending');
+END;
+CREATE TRIGGER IF NOT EXISTS profile_tuning_interaction_deleted
+AFTER DELETE ON interactions BEGIN
+    DELETE FROM profile_tuning_evidence WHERE interaction_id = OLD.interaction_id;
+END;
+CREATE TRIGGER IF NOT EXISTS profile_tuning_request_deleted
+AFTER DELETE ON requests BEGIN
+    DELETE FROM profile_tuning_evidence WHERE request_id = OLD.request_id;
+END;
+CREATE TRIGGER IF NOT EXISTS profile_tuning_profile_deleted
+AFTER DELETE ON profiles BEGIN
+    DELETE FROM profile_tuning_attempts WHERE profile_id = OLD.profile_id;
+END;
+
+-- Pending proposal content, for the provisional search overlay.
+CREATE VIRTUAL TABLE IF NOT EXISTS profile_tuning_pending_fts USING fts5(
+    content,
+    tokenize="porter unicode61"
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS profile_tuning_pending_unicode_fts USING fts5(
+    search_ngrams,
+    tokenize="unicode61 remove_diacritics 0"
+);
+CREATE TRIGGER IF NOT EXISTS profile_tuning_pending_fts_ai
+AFTER INSERT ON profile_tuning_attempts WHEN NEW.status = 'pending' BEGIN
+    INSERT INTO profile_tuning_pending_fts(rowid, content)
+    VALUES (NEW.attempt_id, NEW.content);
+    INSERT INTO profile_tuning_pending_unicode_fts(rowid, search_ngrams)
+    VALUES (NEW.attempt_id, reflexio_unicode_lexical_index(NEW.content));
+END;
+CREATE TRIGGER IF NOT EXISTS profile_tuning_pending_fts_au
+AFTER UPDATE OF status, content ON profile_tuning_attempts BEGIN
+    DELETE FROM profile_tuning_pending_fts WHERE rowid = OLD.attempt_id;
+    DELETE FROM profile_tuning_pending_unicode_fts WHERE rowid = OLD.attempt_id;
+    INSERT INTO profile_tuning_pending_fts(rowid, content)
+    SELECT NEW.attempt_id, NEW.content WHERE NEW.status = 'pending';
+    INSERT INTO profile_tuning_pending_unicode_fts(rowid, search_ngrams)
+    SELECT NEW.attempt_id, reflexio_unicode_lexical_index(NEW.content)
+     WHERE NEW.status = 'pending';
+END;
+CREATE TRIGGER IF NOT EXISTS profile_tuning_pending_fts_ad
+AFTER DELETE ON profile_tuning_attempts BEGIN
+    DELETE FROM profile_tuning_pending_fts WHERE rowid = OLD.attempt_id;
+    DELETE FROM profile_tuning_pending_unicode_fts WHERE rowid = OLD.attempt_id;
+END;
+"""
+
+
+def migrate_profile_tuning(conn: sqlite3.Connection) -> None:
+    """Create the profile tuner tables, indexes and triggers. Idempotent."""
+    conn.executescript(PROFILE_TUNING_DDL)
+    conn.commit()
+
+
+def profile_tuning_predecessor_guard(row: Mapping[str, Any]) -> str:
+    """Digest of the stored profile columns a proposal is bound to."""
+    return _sha256_json([row[column] for column in _GUARD_COLUMNS])
+
+
+def profile_tuning_evidence_guard(
+    *,
+    session_id: str | None,
+    ingestion_seq: int | None,
+    admission: Mapping[str, Any],
+    received: float,
+    is_anchor: bool,
+) -> str:
+    """Digest of an evidence row's provenance.
+
+    Anchors depend only on their receipt; fresh evidence also on the profile
+    admission and its sequence range.
+    """
+    profile = admission.get("profile")
+    return _sha256_json(
+        [
+            session_id,
+            ingestion_seq,
+            received,
+            None
+            if is_anchor
+            else [
+                profile.get("eligible") if isinstance(profile, dict) else None,
+                admission.get("min_seq"),
+                admission.get("max_seq"),
+            ],
+        ]
+    )
+
+
+def _sha256_json(value: Any) -> str:
+    encoded = json.dumps(
+        value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+    return sha256(encoded.encode()).hexdigest()
+
+
+def _admission(text: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(text) if text else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _parse_iso(text: str) -> datetime:
+    parsed = datetime.fromisoformat(text)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _received(admission: Mapping[str, Any], created_at: str) -> float | None:
+    """Admission time, or the native receipt time of a legacy request."""
+    admitted = admission.get("admitted_at")
+    if isinstance(admitted, int | float) and not isinstance(admitted, bool):
+        return float(admitted)
+    try:
+        return _parse_iso(created_at).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _decoded(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A stored profile row with its JSON columns decoded."""
+    value = dict(row)
+    for key in _JSON_FIELDS:
+        if isinstance(value.get(key), str):
+            value[key] = json.loads(value[key])
+    return value
+
+
+def _source_sha256(text: str) -> str:
+    return sha256(text.encode()).hexdigest()
+
+
+def _packet_project_id() -> str:
+    """The one non-empty project a local packet names; see the module docstring."""
+    return receipt_project_id()
+
+
+class SQLiteProfileTuningMixin:
+    """``ProfileTuningStore`` on the SQLite storage connection."""
+
+    conn: sqlite3.Connection
+    _lock: threading.RLock
+    org_id: str
+    embedding_dimensions: int
+    in_commit_scope: bool
+    commit_scope: Any
+    profile_lifecycle_rows: Any
+    governance_subject_ref_for_user: Any
+    _active_subject_barrier_locked: Any
+
+    # ------------------------------------------------------------------
+    # Targets and inputs
+    # ------------------------------------------------------------------
+
+    def page_profile_tuning_targets(
+        self, *, now: int, after: ProfileTuningTarget | None = None
+    ) -> list[ProfileTuningTarget]:
+        """Page the visible owned profiles in creation order.
+
+        Stored ``created_at`` text mixes ISO spellings, so order and compare on
+        its normalized millisecond form; ``profile_id`` breaks ties.
+        """
+        key = "strftime('%Y-%m-%dT%H:%M:%f', created_at)"
+        query = (
+            f"SELECT user_id, profile_id, created_at FROM profiles "  # noqa: S608
+            "WHERE status IS NULL AND expiration_timestamp >= ? AND user_id <> '' "
+            f"AND {key} <= strftime('%Y-%m-%dT%H:%M:%f', ?, 'unixepoch')"
+        )
+        params: tuple[Any, ...] = (now, now)
+        if after is not None:
+            query += (
+                f" AND ({key} > strftime('%Y-%m-%dT%H:%M:%f', ?)"
+                f" OR ({key} = strftime('%Y-%m-%dT%H:%M:%f', ?) AND profile_id > ?))"
+            )
+            stamp = after.created_at.isoformat()
+            params += (stamp, stamp, after.profile_id)
+        with self._lock:
+            rows = self.conn.execute(
+                f"{query} ORDER BY {key}, profile_id LIMIT ?", (*params, _PAGE)
+            ).fetchall()
+        return [
+            ProfileTuningTarget(
+                row["user_id"], row["profile_id"], _parse_iso(row["created_at"])
+            )
+            for row in rows
+        ]
+
+    def load_profile_tuning_input(
+        self, *, user_id: str, profile_id: str, now: int
+    ) -> ProfileTuningInput | None:
+        """Read intact anchors and fresh admitted messages, then build the packet."""
+        with self._lock:
+            if self._subject_erasing(user_id):
+                return None
+            rows = self.profile_lifecycle_rows(user_id, "", profile_id=profile_id)
+            if not rows:
+                return None
+            native = _decoded(rows[0])
+            anchors: list[int] = sorted(set(native.get("source_interaction_ids") or ()))
+            if (
+                native["status"] is not None
+                or native["expiration_timestamp"] < now
+                or not 0 < len(anchors) <= _MAX_MESSAGES
+            ):
+                return None
+            source = native.get("source") or ""
+            evidence = self._evidence_candidates(
+                user_id=user_id,
+                source=source,
+                anchors=anchors,
+                fresh_after=native["last_modified_timestamp"] + 1,
+                now=now,
+            )
+            predecessor_version = profile_version(rows[0])
+        if evidence is None:
+            return None
+        return build_profile_tuning_input(
+            org_id=self.org_id,
+            project_id=_packet_project_id(),
+            user_id=user_id,
+            native=native,
+            predecessor_version=predecessor_version,
+            evidence_rows=evidence,
+            now=now,
+        )
+
+    def _evidence_candidates(
+        self,
+        *,
+        user_id: str,
+        source: str,
+        anchors: list[int],
+        fresh_after: int,
+        now: int,
+    ) -> list[ProfileTuningEvidenceRow] | None:
+        """Every anchor plus the newest fresh admitted messages, in native order."""
+        select = (
+            "SELECT i.interaction_id, i.request_id, r.session_id, lower(i.role) AS role, "
+            "i.ingestion_seq, i.content, r.learning_admission, r.created_at "
+            "FROM interactions i JOIN requests r "
+            "ON r.request_id = i.request_id AND r.user_id = i.user_id "
+            "WHERE i.user_id = ? AND COALESCE(r.source, '') = ? "
+            "AND r.evaluation_only = 0 AND lower(i.role) IN ('user', 'assistant') "
+            f"AND trim(i.content, {_BLANK}) <> '' "
+        )
+        marks = ",".join("?" for _ in anchors)
+        anchor_rows = self.conn.execute(
+            f"{select} AND i.interaction_id IN ({marks})",  # noqa: S608
+            (user_id, source, *anchors),
+        ).fetchall()
+        fresh_rows = self.conn.execute(
+            f"{select} AND i.interaction_id NOT IN ({marks}) "  # noqa: S608
+            "AND json_extract(r.learning_admission, '$.profile.eligible') = 1 "
+            "AND i.ingestion_seq BETWEEN json_extract(r.learning_admission, '$.min_seq') "
+            "AND json_extract(r.learning_admission, '$.max_seq') "
+            "AND json_type(r.learning_admission, '$.admitted_at') IN ('integer', 'real') "
+            "AND json_extract(r.learning_admission, '$.admitted_at') BETWEEN ? AND ? "
+            "ORDER BY i.ingestion_seq DESC, i.interaction_id DESC LIMIT ?",
+            (user_id, source, *anchors, fresh_after, now, _MAX_MESSAGES),
+        ).fetchall()
+        candidates = []
+        for rows, fresh in ((anchor_rows, False), (fresh_rows, True)):
+            for row in rows:
+                admission = _admission(row["learning_admission"])
+                received = _received(admission, row["created_at"])
+                if received is None:
+                    return None
+                candidates.append((received, row, admission, fresh))
+        if (
+            sum(1 for received, *_ in candidates[: len(anchor_rows)] if received <= now)
+            != len(anchors)
+            or not any(
+                fresh and row["role"] == "user" for _, row, _, fresh in candidates
+            )
+            or sum(len(row["content"].encode()) for _, row, _, _ in candidates)
+            > _MAX_EVIDENCE_BYTES
+        ):
+            return None
+        candidates.sort(
+            key=lambda item: (
+                item[0],
+                item[1]["ingestion_seq"] is not None,
+                item[1]["ingestion_seq"] or 0,
+                item[1]["interaction_id"],
+            )
+        )
+        return [
+            {
+                "interaction_id": row["interaction_id"],
+                "request_id": row["request_id"],
+                "session_id": row["session_id"],
+                "role": row["role"],
+                "observed_at": math.floor(received),
+                "content": row["content"],
+                "provenance_sha256": profile_tuning_evidence_guard(
+                    session_id=row["session_id"],
+                    ingestion_seq=row["ingestion_seq"],
+                    admission=admission,
+                    received=received,
+                    is_anchor=not fresh,
+                ),
+                "fresh": fresh,
+            }
+            for received, row, admission, fresh in candidates
+        ]
+
+    # ------------------------------------------------------------------
+    # Daily progress
+    # ------------------------------------------------------------------
+
+    def read_daily_profile_tuning_progress(
+        self, *, day: date
+    ) -> DailyProfileTuningProgress:
+        """Return the cursor stored for ``day``; a deleted cursor profile restarts the scan."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT d.revision, d.complete, d.cursor_created_at, "
+                "d.cursor_profile_id, p.user_id AS cursor_user_id "
+                "FROM profile_tuning_daily_progress d "
+                "LEFT JOIN profiles p ON p.profile_id = d.cursor_profile_id "
+                "WHERE d.progress_day = ?",
+                (day.isoformat(),),
+            ).fetchone()
+        if row is None:
+            return DailyProfileTuningProgress()
+        after = (
+            ProfileTuningTarget(
+                row["cursor_user_id"],
+                row["cursor_profile_id"],
+                _parse_iso(row["cursor_created_at"]),
+            )
+            if row["cursor_user_id"] is not None
+            else None
+        )
+        return DailyProfileTuningProgress(after, bool(row["complete"]), row["revision"])
+
+    def advance_daily_profile_tuning_progress(
+        self,
+        *,
+        day: date,
+        expected: DailyProfileTuningProgress,
+        after: ProfileTuningTarget | None,
+        complete: bool,
+    ) -> bool:
+        """Compare-and-set the single cursor; see the store contract."""
+        if expected.complete:
+            return False
+        with self.commit_scope():
+            stored = self.conn.execute(
+                "SELECT progress_day, revision, complete "
+                "FROM profile_tuning_daily_progress WHERE singleton = 1"
+            ).fetchone()
+            if stored is None or stored["progress_day"] < day.isoformat():
+                current = expected.revision == 0
+            else:
+                current = (
+                    stored["progress_day"] == day.isoformat()
+                    and stored["revision"] == expected.revision
+                    and not stored["complete"]
+                )
+            if not current:
+                return False
+            cursor = None
+            if after is not None:
+                cursor = self.conn.execute(
+                    "SELECT profile_id, created_at FROM profiles "
+                    "WHERE profile_id = ? AND user_id = ? "
+                    "AND strftime('%Y-%m-%dT%H:%M:%f', created_at) "
+                    "= strftime('%Y-%m-%dT%H:%M:%f', ?)",
+                    (after.profile_id, after.user_id, after.created_at.isoformat()),
+                ).fetchone()
+            self.conn.execute(
+                "INSERT INTO profile_tuning_daily_progress "
+                "(singleton, progress_day, revision, cursor_created_at, "
+                "cursor_profile_id, complete) VALUES (1, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (singleton) DO UPDATE SET "
+                "progress_day = excluded.progress_day, revision = excluded.revision, "
+                "cursor_created_at = excluded.cursor_created_at, "
+                "cursor_profile_id = excluded.cursor_profile_id, "
+                "complete = excluded.complete",
+                (
+                    day.isoformat(),
+                    expected.revision + 1,
+                    cursor["created_at"] if cursor else None,
+                    cursor["profile_id"] if cursor else None,
+                    int(complete),
+                ),
+            )
+            return True
+
+    # ------------------------------------------------------------------
+    # Reservation and dispatch
+    # ------------------------------------------------------------------
+
+    def reserve_profile_tuning(self, selected: ProfileTuningInput) -> bool:
+        """Insert the ``reserved`` row and its evidence before provider I/O."""
+        user = self._user_in_scope(selected)
+        bindings = _packet_bindings(selected)
+        profile_id = selected.packet.profiles[0].native["profile_id"]
+        with self.commit_scope():
+            if self._subject_erasing(user) or not self._packet_is_current(
+                selected, user, bindings
+            ):
+                return False
+            inserted = self.conn.execute(
+                "INSERT INTO profile_tuning_attempts (packet_id, operation_id, "
+                "user_id, governance_subject_ref, profile_id, predecessor_version, "
+                "predecessor_guard, root_request_id, candidate_version, "
+                "evidence_count, reserved_at, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved') "
+                "ON CONFLICT (packet_id) DO NOTHING",
+                (
+                    selected.packet.packet_id,
+                    str(profile_tuning_operation_id(selected.packet.packet_id)),
+                    user,
+                    self.governance_subject_ref_for_user(user),
+                    profile_id,
+                    selected.predecessor_version,
+                    self._predecessor_guard(profile_id, user),
+                    selected.root_request_id,
+                    VERSION,
+                    len(bindings),
+                    time.time(),
+                ),
+            ).rowcount
+            if inserted != 1:
+                return False
+            self.conn.executemany(
+                "INSERT INTO profile_tuning_evidence (packet_id, interaction_id, "
+                "request_id, role, source_sha256, provenance_sha256) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        selected.packet.packet_id,
+                        *binding,
+                        selected.evidence_guards[binding[0]],
+                    )
+                    for binding in bindings
+                ],
+            )
+            return True
+
+    @contextmanager
+    def _dispatch_scope(self, selected: ProfileTuningInput) -> Iterator[None]:
+        user = self._user_in_scope(selected)
+        work = LearningWork(
+            self.org_id,
+            current_project_id() or "",
+            user,
+            "request",
+            selected.root_request_id,
+        )
+        if self.in_commit_scope or current_learning_work() != work:
+            raise ProfileTuningDispatchUnavailableError(
+                "Profile tuner dispatch scope is unavailable"
+            )
+        bindings = _packet_bindings(selected)
+        profile_id = selected.packet.profiles[0].native["profile_id"]
+        with self.commit_scope():
+            fence_learning_work(cast("BaseStorage", self))
+            if self._subject_erasing(user):
+                raise ProfileTuningDispatchUnavailableError(
+                    "Profile tuner subject is unavailable"
+                )
+            if not self._packet_is_current(selected, user, bindings):
+                raise ProfileTuningDispatchUnavailableError(
+                    "Profile tuner evidence changed"
+                )
+            reserved = self.conn.execute(
+                "SELECT predecessor_guard FROM profile_tuning_attempts "
+                "WHERE packet_id = ? AND user_id = ? AND root_request_id = ? "
+                "AND candidate_version = ? AND status = 'reserved'",
+                (selected.packet.packet_id, user, selected.root_request_id, VERSION),
+            ).fetchone()
+            if reserved is None or reserved[
+                "predecessor_guard"
+            ] != self._predecessor_guard(profile_id, user):
+                raise ProfileTuningDispatchUnavailableError(
+                    "Profile tuner reservation is unavailable"
+                )
+            yield
+
+    def profile_tuning_dispatch_scope(
+        self, selected: ProfileTuningInput
+    ) -> AbstractContextManager[None]:
+        """Hold the reservation, evidence and both fences while the request is sent."""
+        return self._dispatch_scope(selected)
+
+    def finish_profile_tuning(
+        self,
+        selected: ProfileTuningInput,
+        outcome: Literal["preserve", "failed"] | MultiSourceProfileCorrection,
+        *,
+        embedding: Sequence[float] | None = None,
+        served_model: str | None = None,
+    ) -> bool:
+        """Settle a ``reserved`` packet once."""
+        user = self._user_in_scope(selected)
+        packet_id = selected.packet.packet_id
+        if isinstance(outcome, str):
+            if outcome not in {"preserve", "failed"}:
+                raise ValueError("Unknown profile tuner terminal outcome")
+            with self.commit_scope():
+                return not self._subject_erasing(user) and self._settle(
+                    packet_id, user, outcome, served_model
+                )
+        bindings = _packet_bindings(selected)
+        _check_pending_correction(selected, outcome, bindings)
+        vector = self._embedding_text(embedding)
+        with self.commit_scope():
+            if self._subject_erasing(user):
+                return False
+            if not self._packet_is_current(selected, user, bindings):
+                self._settle(packet_id, user, "invalidated", served_model)
+                return False
+            return self._persist_pending(packet_id, user, outcome, vector, served_model)
+
+    def _settle(
+        self,
+        packet_id: str,
+        user: str,
+        status: ProfileTuningStatus,
+        served_model: str | None,
+    ) -> bool:
+        return (
+            self.conn.execute(
+                "UPDATE profile_tuning_attempts SET status = ?, served_model = ? "
+                "WHERE packet_id = ? AND user_id = ? AND status = 'reserved'",
+                (status, served_model, packet_id, user),
+            ).rowcount
+            == 1
+        )
+
+    def _embedding_text(self, embedding: Sequence[float] | None) -> str:
+        if (
+            embedding is None
+            or len(embedding) != self.embedding_dimensions
+            or not all(math.isfinite(float(value)) for value in embedding)
+        ):
+            raise ValueError(
+                "Profile tuner correction requires a finite "
+                f"{self.embedding_dimensions}-dimensional embedding"
+            )
+        return json.dumps([float(value) for value in embedding], allow_nan=False)
+
+    def _persist_pending(
+        self,
+        packet_id: str,
+        user: str,
+        outcome: MultiSourceProfileCorrection,
+        vector: str,
+        served_model: str | None,
+    ) -> bool:
+        reserved = self.conn.execute(
+            "SELECT attempt_id FROM profile_tuning_attempts "
+            "WHERE packet_id = ? AND user_id = ? AND status = 'reserved'",
+            (packet_id, user),
+        ).fetchone()
+        if reserved is None:
+            return False
+        current = self.conn.execute(
+            "SELECT attempt_id FROM profile_tuning_attempts "
+            "WHERE profile_id = ? AND user_id = ? AND status = 'pending'",
+            (outcome.predecessor_id, user),
+        ).fetchone()
+        # Reservation order is ``attempt_id`` order. A result that finished
+        # out of order cannot replace a newer pending correction.
+        if current is not None and current["attempt_id"] > reserved["attempt_id"]:
+            self._settle(packet_id, user, "invalidated", served_model)
+            return False
+        if current is not None:
+            self.conn.execute(
+                "UPDATE profile_tuning_attempts SET status = 'invalidated', "
+                "content = NULL, embedding = NULL WHERE attempt_id = ?",
+                (current["attempt_id"],),
+            )
+        self.conn.execute(
+            "UPDATE profile_tuning_attempts SET status = 'pending', content = ?, "
+            "embedding = ?, served_model = ? WHERE attempt_id = ?",
+            (outcome.content, vector, served_model, reserved["attempt_id"]),
+        )
+        cited = self.conn.executemany(
+            "UPDATE profile_tuning_evidence SET citation_order = ? "
+            "WHERE packet_id = ? AND interaction_id = ?",
+            [
+                (order, packet_id, item.interaction_id)
+                for order, item in enumerate(outcome.evidence, start=1)
+            ],
+        ).rowcount
+        if cited != len(outcome.evidence):
+            raise RuntimeError("Profile tuner correction lost a reserved citation")
+        return True
+
+    # ------------------------------------------------------------------
+    # Pending proposals
+    # ------------------------------------------------------------------
+
+    def get_pending_profile_tuning(
+        self, *, user_id: str, proposal_id: str | UUID, lock: bool = False
+    ) -> PendingProfileTuning | None:
+        """Rebuild a pending correction while every reserved evidence row holds."""
+        if lock and not self.in_commit_scope:
+            raise ValueError("Locked profile tuner read requires the writer scope")
+        with self._lock:
+            if self._subject_erasing(user_id):
+                return None
+            return self._pending(user_id, str(proposal_id), lock=lock)
+
+    def _pending(
+        self, user_id: str, operation_id: str, *, lock: bool
+    ) -> PendingProfileTuning | None:
+        attempt = self.conn.execute(
+            "SELECT a.packet_id, a.operation_id, a.profile_id, a.predecessor_version, "
+            "a.predecessor_guard, a.root_request_id, a.content, a.embedding, "
+            "a.evidence_count, p.status AS profile_status, "
+            "p.source_interaction_ids AS anchors, COALESCE(p.source, '') AS source "
+            "FROM profile_tuning_attempts a JOIN profiles p "
+            "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
+            "WHERE a.user_id = ? AND a.operation_id = ? AND a.status = 'pending'",
+            (user_id, operation_id),
+        ).fetchone()
+        if attempt is None or (
+            lock
+            and (
+                attempt["profile_status"] is not None
+                or self._predecessor_guard(attempt["profile_id"], user_id)
+                != attempt["predecessor_guard"]
+            )
+        ):
+            return None
+        anchors = set(json.loads(attempt["anchors"] or "[]"))
+        rows = self.conn.execute(
+            "SELECT e.interaction_id, e.request_id, e.source_sha256, "
+            "e.provenance_sha256, e.citation_order, i.content, i.ingestion_seq, "
+            "r.session_id, r.learning_admission, r.created_at "
+            "FROM profile_tuning_evidence e "
+            "JOIN interactions i ON i.interaction_id = e.interaction_id "
+            "AND i.request_id = e.request_id AND i.user_id = ? AND lower(i.role) = e.role "
+            "JOIN requests r ON r.request_id = i.request_id AND r.user_id = i.user_id "
+            "AND r.evaluation_only = 0 AND COALESCE(r.source, '') = ? "
+            "WHERE e.packet_id = ? ORDER BY e.citation_order IS NULL, e.citation_order",
+            (user_id, attempt["source"], attempt["packet_id"]),
+        ).fetchall()
+        if len(rows) != attempt["evidence_count"]:
+            return None
+        for row in rows:
+            admission = _admission(row["learning_admission"])
+            received = _received(admission, row["created_at"])
+            if (
+                received is None
+                or _source_sha256(row["content"]) != row["source_sha256"]
+                or profile_tuning_evidence_guard(
+                    session_id=row["session_id"],
+                    ingestion_seq=row["ingestion_seq"],
+                    admission=admission,
+                    received=received,
+                    is_anchor=row["interaction_id"] in anchors,
+                )
+                != row["provenance_sha256"]
+            ):
+                return None
+        evidence = tuple(
+            ProfileCorrectionEvidence(
+                row["request_id"],
+                row["interaction_id"],
+                row["source_sha256"],
+                row["content"],
+            )
+            for row in rows
+            if row["citation_order"] is not None
+        )
+        if not evidence:
+            return None
+        return PendingProfileTuning(
+            correction=MultiSourceProfileCorrection(
+                UUID(attempt["operation_id"]),
+                attempt["root_request_id"],
+                attempt["profile_id"],
+                attempt["predecessor_version"],
+                evidence,
+                attempt["content"],
+            ),
+            embedding=[float(value) for value in json.loads(attempt["embedding"])],
+        )
+
+    def list_pending_profile_tunings(
+        self, *, user_id: str
+    ) -> list[PendingProfileTuning]:
+        """Every intact pending proposal of the owner, oldest reservation first."""
+        with self._lock:
+            if self._subject_erasing(user_id):
+                return []
+            ids = [
+                row["operation_id"]
+                for row in self.conn.execute(
+                    "SELECT operation_id FROM profile_tuning_attempts "
+                    "WHERE user_id = ? AND status = 'pending' ORDER BY attempt_id",
+                    (user_id,),
+                ).fetchall()
+            ]
+            pending = [self._pending(user_id, item, lock=False) for item in ids]
+        return [item for item in pending if item is not None]
+
+    def mark_profile_tuning_confirmed(
+        self, *, user_id: str, proposal_id: str | UUID
+    ) -> bool:
+        """Move a pending proposal to ``confirmed`` in the publication's commit."""
+        return self._close_pending(
+            user_id, str(proposal_id), "confirmed", require_current=False
+        )
+
+    def reject_pending_profile_tuning(
+        self, *, user_id: str, proposal_id: str | UUID
+    ) -> bool:
+        """Withdraw a pending proposal still bound to the current profile."""
+        return self._close_pending(
+            user_id, str(proposal_id), "rejected", require_current=True
+        )
+
+    def _close_pending(
+        self,
+        user_id: str,
+        operation_id: str,
+        status: Literal["confirmed", "rejected"],
+        *,
+        require_current: bool,
+    ) -> bool:
+        with self.commit_scope():
+            if self._subject_erasing(user_id):
+                return False
+            attempt = self.conn.execute(
+                "SELECT a.attempt_id, a.profile_id, a.predecessor_guard, "
+                "p.status AS profile_status, p.profile_id AS live_profile "
+                "FROM profile_tuning_attempts a LEFT JOIN profiles p "
+                "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
+                "WHERE a.user_id = ? AND a.operation_id = ? AND a.status = 'pending'",
+                (user_id, operation_id),
+            ).fetchone()
+            if attempt is None or (
+                require_current
+                and (
+                    attempt["live_profile"] is None
+                    or attempt["profile_status"] is not None
+                    or self._predecessor_guard(attempt["profile_id"], user_id)
+                    != attempt["predecessor_guard"]
+                )
+            ):
+                return False
+            self.conn.execute(
+                "UPDATE profile_tuning_attempts SET status = ?, content = NULL, "
+                "embedding = NULL WHERE attempt_id = ?",
+                (status, attempt["attempt_id"]),
+            )
+            return True
+
+    def recent_profile_tuning_outcomes(
+        self, *, limit: int
+    ) -> list[ProfileTuningOutcome]:
+        """Up to ``limit`` decisions of subjects not under erasure, newest first."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT packet_id, operation_id, user_id, profile_id, status, "
+                "served_model, reserved_at FROM profile_tuning_attempts a "
+                "WHERE NOT EXISTS (SELECT 1 FROM subject_write_barriers b "
+                "WHERE b.org_id = ? AND b.subject_ref = a.governance_subject_ref "
+                "AND b.status IN ('erasing', 'erased')) "
+                "ORDER BY attempt_id DESC LIMIT ?",
+                (self.org_id, limit),
+            ).fetchall()
+        return [
+            ProfileTuningOutcome(
+                packet_id=row["packet_id"],
+                operation_id=UUID(row["operation_id"]),
+                user_id=row["user_id"],
+                profile_id=row["profile_id"],
+                status=row["status"],
+                served_model=row["served_model"],
+                reserved_at=datetime.fromtimestamp(row["reserved_at"], tz=UTC),
+            )
+            for row in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Erasure
+    # ------------------------------------------------------------------
+
+    def _erase_profile_tuning_for_user_locked(self, user_id: str) -> int:
+        """Delete the user's attempts, evidence and publication receipts.
+
+        Called inside the user clear's transaction. A purged profile keeps its
+        row, so no trigger would remove its proposal content.
+        """
+        prefix = profile_repair_receipt_prefix(
+            self.governance_subject_ref_for_user(user_id)
+        )
+        self.conn.execute(
+            "DELETE FROM _operation_state WHERE substr(service_name, 1, ?) = ?",
+            (len(prefix), prefix),
+        )
+        return self.conn.execute(
+            "DELETE FROM profile_tuning_attempts WHERE user_id = ?", (user_id,)
+        ).rowcount
+
+    def _erase_profile_tuning_for_profile_locked(self, profile_id: str) -> None:
+        """Delete every attempt on a profile whose content is being purged."""
+        self.conn.execute(
+            "DELETE FROM profile_tuning_attempts WHERE profile_id = ?", (profile_id,)
+        )
+
+    # ------------------------------------------------------------------
+    # Internal checks
+    # ------------------------------------------------------------------
+
+    def _user_in_scope(self, selected: ProfileTuningInput) -> str:
+        packet = selected.packet
+        if packet.org_id != self.org_id or packet.project_id != _packet_project_id():
+            raise ValueError("Profile tuner packet is outside its active scope")
+        return packet.owner_id
+
+    def _subject_erasing(self, user_id: str) -> bool:
+        return (
+            self._active_subject_barrier_locked(
+                self.governance_subject_ref_for_user(user_id)
+            )
+            is not None
+        )
+
+    def _predecessor_guard(self, profile_id: str, user_id: str) -> str | None:
+        row = self.conn.execute(
+            f"SELECT {', '.join(_GUARD_COLUMNS)} FROM profiles "  # noqa: S608
+            "WHERE profile_id = ? AND user_id = ?",
+            (profile_id, user_id),
+        ).fetchone()
+        return profile_tuning_predecessor_guard(row) if row is not None else None
+
+    def _packet_is_current(
+        self, selected: ProfileTuningInput, user: str, bindings: list[Binding]
+    ) -> bool:
+        """Inside the writer: the profile version and every evidence row still match."""
+        profile_id = selected.packet.profiles[0].native["profile_id"]
+        rows = self.profile_lifecycle_rows(user, "", profile_id=profile_id, lock=True)
+        if (
+            not rows
+            or rows[0]["status"] is not None
+            or rows[0]["expiration_timestamp"] < int(time.time())
+            or profile_version(rows[0]) != selected.predecessor_version
+        ):
+            return False
+        profile = _decoded(rows[0])
+        anchors = set(profile.get("source_interaction_ids") or ())
+        ids = [binding[0] for binding in bindings]
+        current = self.conn.execute(
+            "SELECT i.interaction_id, i.request_id, lower(i.role) AS role, i.content, "
+            "i.ingestion_seq, r.session_id, r.learning_admission, r.created_at "
+            "FROM interactions i JOIN requests r "
+            "ON r.request_id = i.request_id AND r.user_id = i.user_id "
+            f"WHERE i.user_id = ? AND i.interaction_id IN ({','.join('?' for _ in ids)}) "  # noqa: S608
+            "AND r.evaluation_only = 0 AND COALESCE(r.source, '') = ? "
+            "ORDER BY i.interaction_id",
+            (user, *ids, profile.get("source") or ""),
+        ).fetchall()
+        found: list[Binding] = []
+        for row in current:
+            admission = _admission(row["learning_admission"])
+            received = _received(admission, row["created_at"])
+            anchor = row["interaction_id"] in anchors
+            if received is None or not (
+                anchor
+                or _admitted(
+                    admission,
+                    row["ingestion_seq"],
+                    profile["last_modified_timestamp"] + 1,
+                    selected.packet.cutoff,
+                )
+            ):
+                return False
+            guard = profile_tuning_evidence_guard(
+                session_id=row["session_id"],
+                ingestion_seq=row["ingestion_seq"],
+                admission=admission,
+                received=received,
+                is_anchor=anchor,
+            )
+            if selected.evidence_guards.get(row["interaction_id"]) != guard:
+                return False
+            found.append(
+                (
+                    row["interaction_id"],
+                    row["request_id"],
+                    row["role"],
+                    _source_sha256(row["content"]),
+                )
+            )
+        return found == bindings
+
+
+def _admitted(
+    admission: Mapping[str, Any], seq: int | None, after: int, cutoff: int
+) -> bool:
+    """Whether a fresh row is admitted to the profile stream in ``[after, cutoff]``."""
+    profile = admission.get("profile")
+    admitted = admission.get("admitted_at")
+    low, high = admission.get("min_seq"), admission.get("max_seq")
+    return (
+        isinstance(profile, dict)
+        and profile.get("eligible") is True
+        and isinstance(seq, int)
+        and isinstance(low, int)
+        and isinstance(high, int)
+        and low <= seq <= high
+        and isinstance(admitted, int | float)
+        and not isinstance(admitted, bool)
+        and after <= admitted <= cutoff
+    )
+
+
+def _packet_bindings(selected: ProfileTuningInput) -> list[Binding]:
+    bindings = []
+    for item in selected.packet.evidence:
+        if item.interaction_id is None or item.role not in {"user", "assistant"}:
+            raise ValueError(
+                "Profile tuner packet requires native conversation evidence"
+            )
+        bindings.append(
+            (
+                item.interaction_id,
+                selected.evidence_requests[item.evidence_id],
+                item.role,
+                _source_sha256(item.text),
+            )
+        )
+    if len({binding[0] for binding in bindings}) != len(bindings):
+        raise ValueError("Profile tuner evidence has duplicate native interactions")
+    if not any(
+        binding[1] == selected.root_request_id and binding[2] == "user"
+        for binding in bindings
+    ):
+        raise ValueError("Profile tuner packet requires a native user root")
+    return sorted(bindings)
+
+
+def _check_pending_correction(
+    selected: ProfileTuningInput,
+    outcome: MultiSourceProfileCorrection,
+    bindings: list[Binding],
+) -> None:
+    approved = set(bindings)
+    if (
+        outcome.operation_id != profile_tuning_operation_id(selected.packet.packet_id)
+        or outcome.request_id != selected.root_request_id
+        or outcome.predecessor_id != selected.packet.profiles[0].native["profile_id"]
+        or outcome.predecessor_version != selected.predecessor_version
+        or not outcome.content.strip()
+        or not outcome.evidence
+        or len({item.interaction_id for item in outcome.evidence})
+        != len(outcome.evidence)
+        or not all(
+            (
+                item.interaction_id,
+                item.request_id,
+                "user",
+                _source_sha256(item.quote),
+            )
+            in approved
+            and _source_sha256(item.quote) == item.source_sha256
+            for item in outcome.evidence
+        )
+    ):
+        raise ValueError("Profile tuner correction does not bind its reserved packet")

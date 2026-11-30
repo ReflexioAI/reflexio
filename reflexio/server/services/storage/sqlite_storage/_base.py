@@ -149,6 +149,9 @@ class SQLiteStorageBase(
     # Raw-answer erasure belongs to SQLitePendingToolCallStoreMixin.
     _erase_pending_tool_calls_for_user_unlocked: Callable[[str], int]
 
+    # Profile tuner erasure belongs to SQLiteProfileTuningMixin.
+    _erase_profile_tuning_for_user_locked: Callable[[str], int]
+
     # FTS/vec index helpers provided by SQLiteFtsVecMixin via the composed
     # SQLiteStorage MRO; declared here for _migrate_vec_tables's benefit.
     _vec_upsert: Any
@@ -583,6 +586,9 @@ class SQLiteStorageBase(
                 exposure_events_deleted = self._delete_exposure_events_for_user_locked(
                     user_id
                 )
+                # A purged profile keeps its row, so no delete trigger removes
+                # the user's tuner proposals or publication receipts.
+                self._erase_profile_tuning_for_user_locked(user_id)
                 # Every optimizer job holding this user's content goes, with its
                 # artifacts, analyst calls, attempt context and checkpoints. A
                 # SQLite database has no separate erasure path, so this clear is

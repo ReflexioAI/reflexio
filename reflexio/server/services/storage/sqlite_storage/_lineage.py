@@ -184,6 +184,8 @@ class SQLiteLineageMixin:
     org_id: str
     _own_transaction: Any
     commit_scope: Any
+    # Profile tuner erasure belongs to SQLiteProfileTuningMixin.
+    _erase_profile_tuning_for_profile_locked: Any
 
     def append_lineage_event(self, event: LineageEvent) -> int:
         """Append an event; idempotent on (org_id, entity_type, entity_id, op, request_id).
@@ -517,6 +519,9 @@ class SQLiteLineageMixin:
                     request_id=f"purge_{entity_id}",  # deterministic → idempotent
                     reason="content_purge",
                 )
+            if entity_type == "profile":
+                # The purged row stays, so no delete trigger drops its proposals.
+                self._erase_profile_tuning_for_profile_locked(entity_id)
             self._purge_search_indexes(entity_type, entity_id, rowid)
         return True
 
