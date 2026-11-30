@@ -1795,7 +1795,7 @@ class ReflexioClient:
         # Probe before saving because a server can change at the same URL.
         # Current servers need the selector payload so they retain omitted
         # eligibility and the dormant route under their own write lock.
-        snapshot = self._probe_settings_format()
+        current, snapshot = self._read_settings()
         if (
             snapshot is None
             and isinstance(config, ConfigResponse)
@@ -1804,12 +1804,21 @@ class ReflexioClient:
             # A previous read at this address saw a legacy replica. Obtain
             # the compatible view from the live server so either writer can
             # accept the request without reviving an older dormant route.
-            snapshot = self._probe_settings_format(selector=False)
+            legacy, snapshot = self._read_settings(selector=False)
+            current_models = current.get("llm_config") or {}
+            legacy_models = legacy.get("llm_config") or {}
+            if snapshot is not None and current_models.get(
+                "should_run_model_name"
+            ) != legacy_models.get("should_run_model_name"):
+                raise ReflexioAPIError(
+                    "Replicas disagree on extraction eligibility. Retry the settings save "
+                    "after the server settings converge."
+                )
         return self._write_settings("/api/set_config", payload, snapshot)
 
-    def _probe_settings_format(
+    def _read_settings(
         self, *, selector: bool = True
-    ) -> LegacyEligibilitySnapshot | None:
+    ) -> tuple[dict[str, Any], LegacyEligibilitySnapshot | None]:
         response = self._make_request(
             "GET",
             "/api/get_config",
@@ -1817,8 +1826,7 @@ class ReflexioClient:
             if selector
             else None,
         )
-        _, snapshot = canonical_eligibility_response(response)
-        return snapshot
+        return canonical_eligibility_response(response)
 
     def _write_settings(
         self,
@@ -1865,7 +1873,7 @@ class ReflexioClient:
             return self._make_request("POST", "/api/update_config", json=partial)
         models = partial.get("llm_config")
         snapshot = (
-            self._probe_settings_format()
+            self._read_settings()[1]
             if isinstance(models, dict) and "should_run_model_name" in models
             else None
         )
@@ -1919,12 +1927,7 @@ class ReflexioClient:
         Returns:
             ConfigResponse: The current configuration, including response overlays.
         """
-        response = self._make_request(
-            "GET",
-            "/api/get_config",
-            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
-        )
-        payload, legacy = canonical_eligibility_response(response)
+        payload, legacy = self._read_settings()
         config = ConfigResponse.model_validate(payload)
         if legacy is not None:
             config._legacy_settings_origin = self.base_url

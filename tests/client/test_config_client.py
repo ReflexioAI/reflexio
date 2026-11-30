@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from reflexio.client import ConfigResponse, OfflineTunerConfigResponse, ReflexioClient
+from reflexio.client.client import ReflexioAPIError
 from reflexio.models.config_schema import Config, LLMConfig, StorageConfigSQLite
 
 
@@ -147,6 +148,32 @@ def test_full_save_preserves_eligibility_across_versions(
             "should_run_model_name": "openai/current-dormant",
             "evaluation_model_name": None,
         }
+
+
+@patch("reflexio.client.client.httpx.Client")
+def test_mixed_save_refuses_a_legacy_view_with_different_eligibility(mock_session):
+    legacy = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": "openai/dormant"},
+        "skip_should_run_check": True,
+    }
+    current = {"storage_config": None, "llm_config": {"should_run_model_name": False}}
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response(legacy),
+        _json_response(current),
+        _json_response({**legacy, "skip_should_run_check": False}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    config = client.get_config()
+    config.llm_config = None
+
+    with pytest.raises(ReflexioAPIError, match="Replicas disagree"):
+        client.set_config(config)
+
+    assert [request.args[0] for request in session.request.call_args_list] == [
+        "GET"
+    ] * 3
 
 
 @patch("reflexio.client.client.httpx.Client")
