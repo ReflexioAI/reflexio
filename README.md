@@ -154,8 +154,8 @@ When the backend is selected, the launcher also starts the local inference
 service on port 8069 unless `REFLEXIO_EMBEDDING_SERVICE_URL` points to a remote
 service. It serves embeddings and the optional cross-encoder reranker; cloud
 embedding configurations still use it for reranking. The deployment-wide
-`REFLEXIO_RERANK_ENABLED` flag defaults to `true`. Set it to `false` to skip
-reranker model loading/prewarm and disable reranker requests. Automatic
+`REFLEXIO_RERANK_DEVICE` setting defaults to `cpu`. Set it to `off` to skip
+reranker loading and prewarming and disable reranker requests. Automatic
 unified-search relevance flooring (which includes reranking) remains separately
 off by default through `retrieval_floor.enabled`. If the loopback inference
 service is unavailable, automatic reranking is silently skipped and retrieval
