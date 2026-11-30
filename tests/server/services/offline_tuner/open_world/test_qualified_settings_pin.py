@@ -66,6 +66,8 @@ def _compose(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model: str) -> Any
     for name in list(os.environ):
         if name.endswith(("_API_BASE", "_BASE_URL")):
             monkeypatch.delenv(name)
+    # Observability metadata is not a qualified setting.
+    monkeypatch.delenv("BRAINTRUST_API_KEY", raising=False)
     if model.startswith("local-cli/"):
         own_launch_environment(monkeypatch)
         monkeypatch.setenv(ENV_NATIVE_MODEL, model)
@@ -85,9 +87,11 @@ def _method_authority_digest(transport: Any) -> str:
 
     The trigger components bind the bytes of their implementation files,
     ``analyst.py`` among them (``TRIGGER_CODE_DEPENDENCIES``), so ANY edit to
-    those files rotates the authority by design; the runtime reconciles a new
-    authority epoch on its own. Holding that one input fixed pins everything
-    else the authority records for a route.
+    those files -- this one included -- rotates the authority on every route
+    by design: reconciliation opens a new epoch, and an attempt already bound
+    to the previous one does not resume under it. That fence is
+    `test_trigger_code_identity.py`'s to guard. Holding the source input fixed
+    pins everything else the authority records for a route.
     """
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(
