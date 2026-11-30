@@ -149,3 +149,31 @@ def test_a_run_now_attempt_in_flight_keeps_the_scheduler_out(
     assert dispatched == [], "the scheduler started a second model-calling attempt"
 
     assert runner.finish_local_playbook_attempt(start.attempt) == "published"
+
+
+def test_a_stopping_scheduler_starts_no_further_model_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any]
+) -> None:
+    context, dispatched = _context(
+        tmp_path, monkeypatch, contexts, "local-cli/claude-code"
+    )
+    seed_served_playbook(context.storage)
+    tuner = _scheduler(context)
+    real_dispatch = type(context.storage.llm_client)._run_completion
+
+    def dispatch_then_shut_down(self: Any, params: Any, deadline: Any) -> Any:
+        response = real_dispatch(self, params, deadline)
+        tuner.stop()  # The app shuts down while the attempt is in flight.
+        return response
+
+    monkeypatch.setattr(
+        type(context.storage.llm_client), "_run_completion", dispatch_then_shut_down
+    )
+
+    tick = tuner.tick()
+
+    assert len(dispatched) == 1, "a model call started after the scheduler stopped"
+    ((_, result),) = tick.steps
+    assert result.outcome.startswith("terminal_failure_"), result
+    job = context.storage.get_playbook_optimization_job(result.job_id)
+    assert job.status == "failed"

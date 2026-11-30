@@ -325,3 +325,21 @@ def test_sweep_records_of_days_before_the_cutoff_are_deleted(storage: Any) -> No
         )
     }
     assert remaining == {on_cutoff, today}
+
+
+def test_a_kept_sweep_record_stops_naming_a_deleted_job(storage: Any) -> None:
+    job_id = _job(storage)
+    today = time.strftime("%Y-%m-%d", time.gmtime(_now()))
+    with storage.commit_scope():
+        storage.conn.execute(
+            "INSERT INTO open_world_sweep_progress (user_playbook_id, progress_day,"
+            " outcome, job_id, attempted_at) VALUES (1, ?, 'attempt_error', ?, 0)",
+            (today, job_id),
+        )
+
+    assert _gc(storage) == 1
+
+    (row,) = storage.conn.execute(
+        "SELECT outcome, job_id FROM open_world_sweep_progress"
+    ).fetchall()
+    assert (row["outcome"], row["job_id"]) == ("attempt_error", None)

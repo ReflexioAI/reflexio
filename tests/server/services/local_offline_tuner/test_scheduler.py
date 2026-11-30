@@ -64,8 +64,11 @@ class _Step:
         self.result = result
         self.calls: list[tuple[Any, int]] = []
 
-    def __call__(self, context: Any, now: int) -> runner.LocalTunerTickResult:
+    def __call__(
+        self, context: Any, now: int, stop_requested: Any
+    ) -> runner.LocalTunerTickResult:
         self.calls.append((context, now))
+        self.stop_requested = stop_requested
         if isinstance(self.result, BaseException):
             raise self.result
         return self.result
@@ -235,3 +238,14 @@ def test_storage_without_the_retention_hook_reclaims_nothing() -> None:
 
 def test_the_default_steps_start_with_the_playbook_tuner() -> None:
     assert [step.name for step in scheduler.LOCAL_TUNER_STEPS] == ["playbook"]
+
+
+def test_each_step_receives_the_schedulers_stop_signal() -> None:
+    step = _Step("playbook", EMPTY)
+    tuner = _scheduler(_context(), step)
+
+    tuner.tick()
+
+    assert step.stop_requested() is False
+    tuner.stop()
+    assert step.stop_requested() is True

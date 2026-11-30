@@ -65,17 +65,24 @@ class LocalTunerStep:
 
     Attributes:
         name (str): Stable label for logs and tick results.
-        run (Callable[[Any, int], runner.LocalTunerTickResult]): Takes one turn
-            for ``(context, now)`` through the runner's admission, and returns
-            what it did; a refusal is a result, not an exception.
+        run (Callable[[Any, int, Callable[[], bool]], runner.LocalTunerTickResult]):
+            Takes one turn for ``(context, now, stop_requested)`` through the
+            runner's admission, and returns what it did; a refusal is a
+            result, not an exception. ``stop_requested`` must reach the
+            runner's pre-dispatch check, so a stopping scheduler starts no
+            further model call.
     """
 
     name: str
-    run: Callable[[Any, int], runner.LocalTunerTickResult]
+    run: Callable[[Any, int, Callable[[], bool]], runner.LocalTunerTickResult]
 
 
-def _playbook_turn(context: Any, now: int) -> runner.LocalTunerTickResult:
-    return runner.run_local_offline_tuner_once(context, tuner="playbook", now=now)
+def _playbook_turn(
+    context: Any, now: int, stop_requested: Callable[[], bool]
+) -> runner.LocalTunerTickResult:
+    return runner.run_local_offline_tuner_once(
+        context, tuner="playbook", now=now, stop_requested=stop_requested
+    )
 
 
 #: The tuners in the order a tick offers them a turn. A new tuner (the profile
@@ -185,7 +192,7 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
             switch_on = True
             for step in self._steps:
                 unit = step.name
-                result = step.run(context, now)
+                result = step.run(context, now, self._stop_event.is_set)
                 taken.append((step.name, result))
                 if started_attempt(result):
                     break

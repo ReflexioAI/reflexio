@@ -559,18 +559,24 @@ def begin_local_playbook_attempt(
 def _dispatch_only_while_enabled(
     configurator: OfflineTunerSwitchConfigurator,
     storage: Any,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Callable[[dict[str, Any], float, Callable[[], Any]], Any]:
     """A completion hook that re-reads the switch and authority per dispatch.
 
     It never alters the request: it either refuses before the provider is
-    reached or calls the unchanged dispatch. Refused when the saved switch is
-    off or the dataset's learning authority stopped admitting learning.
+    reached or calls the unchanged dispatch. Refused when the caller is
+    shutting down, the saved switch is off or the dataset's learning
+    authority stopped admitting learning.
     """
 
     def hook(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
     ) -> Any:
         del params, hard_timeout
+        if stop_requested is not None and stop_requested():
+            raise ProviderRequestGuardError(
+                "the tuner's scheduler is stopping; the model call was not made"
+            )
         if not configurator.get_offline_tuner_config(read_saved=True).enabled:
             raise ProviderRequestGuardError(
                 "offline tuning was switched off; the model call was not made"
@@ -609,7 +615,11 @@ def outcome_label(result: driver.OpenWorldAttemptResult) -> str:
     return f"{OUTCOME_ABSTAINED_PREFIX}{result.abstain_reason}"
 
 
-def finish_local_playbook_attempt(attempt: LocalPlaybookAttempt) -> str:
+def finish_local_playbook_attempt(
+    attempt: LocalPlaybookAttempt,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
+) -> str:
     """Run the paid half of one attempt and record its outcome.
 
     The runner converts analysis failures into durable terminal records, so an
@@ -618,13 +628,18 @@ def finish_local_playbook_attempt(attempt: LocalPlaybookAttempt) -> str:
 
     Args:
         attempt (LocalPlaybookAttempt): The attempt from the fast half.
+        stop_requested (Callable[[], bool] | None): Checked before each model
+            dispatch beside the switch; True refuses the call, so an owner
+            that is shutting down starts no further paid call.
 
     Returns:
         str: The outcome label recorded for this attempt.
     """
     try:
         with completion_io_scope(
-            _dispatch_only_while_enabled(attempt.configurator, attempt.storage)
+            _dispatch_only_while_enabled(
+                attempt.configurator, attempt.storage, stop_requested
+            )
         ):
             result = driver.complete_open_world_attempt(
                 pipeline=attempt.pipeline,
@@ -667,6 +682,7 @@ def run_local_offline_tuner_once(
     *,
     tuner: Literal["playbook"] = "playbook",
     now: int | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> LocalTunerTickResult:
     """Take one playbook's turn, start to finish, on the caller's thread.
 
@@ -679,6 +695,8 @@ def run_local_offline_tuner_once(
         context (LocalTunerContext): The org's request context.
         tuner (Literal["playbook"]): Which tuner to run.
         now (int | None): Unix-seconds clock override for the fast half.
+        stop_requested (Callable[[], bool] | None): The caller's shutdown
+            signal, checked before each model dispatch.
 
     Returns:
         LocalTunerTickResult: What this tick did.
@@ -697,7 +715,7 @@ def run_local_offline_tuner_once(
     attempt = start.attempt
     if attempt is None:
         return LocalTunerTickResult(outcome=start.outcome)
-    label = finish_local_playbook_attempt(attempt)
+    label = finish_local_playbook_attempt(attempt, stop_requested=stop_requested)
     return LocalTunerTickResult(
         outcome=label, playbook_id=attempt.playbook_id, job_id=attempt.job_id
     )

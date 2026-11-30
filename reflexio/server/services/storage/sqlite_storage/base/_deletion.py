@@ -49,6 +49,9 @@ _TOMBSTONE_PLAYBOOK_STATUSES = ("superseded", "merged", "expired")
 #:   publication writes (a lifecycle's provisional result names the same
 #:   successor in the same transaction).
 #:
+#: The claim and result lookups name ``optimizer_kind`` so they use those
+#: tables' ``(optimizer_kind, job_id)`` primary keys rather than scanning.
+#:
 #: Times come from the database clock, as the capacity pass reads them, never
 #: from the caller's cutoff.
 _RECLAIMABLE_OPEN_WORLD_JOBS_SQL = f"""
@@ -62,7 +65,8 @@ WHERE jobs.optimizer_kind = :optimizer_kind
   AND (jobs.stage IS NULL OR jobs.stage <> 'publishing')
   AND NOT EXISTS (
       SELECT 1 FROM user_playbook_publication_claims AS claims
-      WHERE claims.job_id = jobs.job_id AND claims.consumed = 0
+      WHERE claims.optimizer_kind = jobs.optimizer_kind
+        AND claims.job_id = jobs.job_id AND claims.consumed = 0
   )
   AND NOT EXISTS (
       SELECT 1 FROM user_playbook_deployment_lifecycles AS lifecycles
@@ -73,7 +77,8 @@ WHERE jobs.optimizer_kind = :optimizer_kind
       SELECT 1 FROM user_playbook_publication_results AS results
       JOIN user_playbooks AS successor
         ON successor.user_playbook_id = results.successor_user_playbook_id
-      WHERE results.job_id = jobs.job_id
+      WHERE results.optimizer_kind = jobs.optimizer_kind
+        AND results.job_id = jobs.job_id
         AND (successor.status IS NULL
              OR successor.status NOT IN {_TOMBSTONE_PLAYBOOK_STATUSES!r})
   )
@@ -217,11 +222,23 @@ class SQLiteDeletionMixin:
             ]
             self._delete_optimizer_rows_for_job_ids(job_ids)
             self._delete_in_chunks("playbook_optimization_jobs", "job_id", job_ids)
+            # A kept sweep record keeps its outcome but stops naming a job
+            # that no longer exists.
+            self._clear_progress_job_ids(job_ids)
             progress = self.conn.execute(
                 _EXPIRED_SWEEP_PROGRESS_SQL,
                 {"cutoff_day": cutoff_day, "limit": limit},
             )
             return len(job_ids) + max(0, progress.rowcount)
+
+    def _clear_progress_job_ids(self, job_ids: list[int]) -> None:
+        for chunk in chunked(job_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            self.conn.execute(
+                "UPDATE open_world_sweep_progress SET job_id = NULL"  # noqa: S608
+                f" WHERE job_id IN ({placeholders})",
+                chunk,
+            )
 
     @SQLiteStorageBase.handle_exceptions
     def _retention_select_oldest_keys(
