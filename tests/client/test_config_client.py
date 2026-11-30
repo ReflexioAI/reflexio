@@ -98,7 +98,7 @@ def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset, ro
 
 
 @pytest.mark.parametrize("clear_models", [False, True])
-@pytest.mark.parametrize("rollback", [True, False], ids=["rollback", "mixed-versions"])
+@pytest.mark.parametrize("rollback", [True, False], ids=["rollback", "upgrade"])
 @patch("reflexio.client.client.httpx.Client")
 def test_full_save_preserves_eligibility_across_versions(
     mock_session, clear_models, rollback
@@ -126,16 +126,26 @@ def test_full_save_preserves_eligibility_across_versions(
     assert [call.args[0] for call in (read, probe, write)] == ["GET", "GET", "POST"]
     assert "Reflexio-Config-Format" in read.kwargs["headers"]
     assert "Reflexio-Config-Format" in probe.kwargs["headers"]
-    assert "Reflexio-Config-Format" not in write.kwargs["headers"]
     payload = write.kwargs["json"]
-    assert payload["skip_should_run_check"] is True
     assert payload["profile_window_size"] == 25
-    assert payload["llm_config"]["should_run_model_name"] == "openai/dormant"
-    if clear_models:
-        assert payload["llm_config"] == {
-            "should_run_model_name": "openai/dormant",
-            "evaluation_model_name": None,
-        }
+    if rollback:
+        assert "Reflexio-Config-Format" not in write.kwargs["headers"]
+        assert payload["skip_should_run_check"] is True
+        assert payload["llm_config"]["should_run_model_name"] == "openai/dormant"
+        if clear_models:
+            assert payload["llm_config"] == {
+                "should_run_model_name": "openai/dormant",
+                "evaluation_model_name": None,
+            }
+    else:
+        assert (
+            write.kwargs["headers"]["Reflexio-Config-Format"] == "eligibility-selector"
+        )
+        assert "skip_should_run_check" not in payload
+        if clear_models:
+            assert payload["llm_config"] is None
+        else:
+            assert payload["llm_config"]["should_run_model_name"] is False
 
 
 @patch("reflexio.client.client.httpx.Client")

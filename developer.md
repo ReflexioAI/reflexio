@@ -1784,11 +1784,10 @@ and write the legacy switch through the same endpoints. The legacy spelling
 is accepted by the HTTP compatibility path and rejected by the canonical
 policy schema. SDK full saves and updates that explicitly edit the selector
 use the connected server's format. Before each full save the SDK checks the
-server again, including after a rollback at the same URL. The SDK keeps a
-legacy projection previously read from the same URL so a write can reach that
-version during transition. Selector-format saves retain omitted eligibility
-using the server's saved state at write time. On an
-older server, clearing other model overrides during a bypass keeps the
+server format again, including after an upgrade or rollback at the same URL.
+Selector-format saves retain omitted eligibility using the server's saved
+state at write time. On an older server, clearing other model overrides
+during a bypass keeps the
 dormant route from the format read, as does a bypass PATCH. A headerless
 legacy full replacement with no LLM settings uses the enabled default when
 no switch is supplied. Apply eligibility edits on that server without concurrent model
