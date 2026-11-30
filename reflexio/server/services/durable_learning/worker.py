@@ -26,6 +26,7 @@ from reflexio.server.operational_metrics import record_health
 from reflexio.server.services.durable_learning.window_disposition import (
     DeferSetup,
     HoldInput,
+    ParkNow,
     ProviderWait,
     Recompute,
     Retry,
@@ -420,6 +421,10 @@ class DurableLearningWorker:
                 return DurableLearningWorker._wait_for_provider(
                     storage, window, token, exc, wait
                 )
+            case ParkNow():
+                return DurableLearningWorker._retry_window(
+                    storage, window, token, exc, park=True
+                )
             case Retry():
                 return DurableLearningWorker._retry_window(storage, window, token, exc)
             case unreachable:
@@ -464,9 +469,17 @@ class DurableLearningWorker:
 
     @staticmethod
     def _retry_window(
-        storage: BaseStorage, window: Window, token: str, exc: Exception
+        storage: BaseStorage,
+        window: Window,
+        token: str,
+        exc: Exception,
+        *,
+        park: bool = False,
     ) -> str:
-        """The window's own failure: a charged retry, parked at the ceiling."""
+        """The window's own failure: a charged retry, parked at the ceiling.
+
+        ``park`` parks it now: no retry can change the failure.
+        """
         where = exception_locator(exc)
         logger.warning(
             "Extraction window failed kind=%s error=%s at=%s",
@@ -478,7 +491,10 @@ class DurableLearningWorker:
         # content. An already committed window retries its durable effects.
         try:
             parked = storage.retry_extraction(
-                window, token, f"{type(exc).__name__}@{where}"
+                window,
+                token,
+                f"{type(exc).__name__}@{where}",
+                **({"park": True} if park else {}),
             )
         except LeaseLostError:
             storage.retry_extraction_effects(window)
@@ -487,15 +503,25 @@ class DurableLearningWorker:
         if parked:
             # Held until an operator re-arms it, so this logs once per park
             # rather than once per backoff retry.
-            logger.error(
-                "Extraction window parked after %d attempts kind=%s error=%s "
-                "cause=%s at=%s",
-                MAX_EXTRACTION_WINDOW_ATTEMPTS,
-                window.kind,
-                type(exc).__name__,
-                type(root_cause(exc)).__name__,
-                where,
-            )
+            if park:
+                logger.error(
+                    "Extraction window parked on a replayed saved failure "
+                    "kind=%s error=%s cause=%s at=%s",
+                    window.kind,
+                    type(exc).__name__,
+                    type(root_cause(exc)).__name__,
+                    where,
+                )
+            else:
+                logger.error(
+                    "Extraction window parked after %d attempts kind=%s error=%s "
+                    "cause=%s at=%s",
+                    MAX_EXTRACTION_WINDOW_ATTEMPTS,
+                    window.kind,
+                    type(exc).__name__,
+                    type(root_cause(exc)).__name__,
+                    where,
+                )
             return "parked"
         record_health("worker.retries", phase="window")
         return "failure"

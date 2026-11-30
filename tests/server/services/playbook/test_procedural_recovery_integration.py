@@ -106,7 +106,9 @@ def test_operator_retirement_preserves_terminal_failure_and_unblocks_future_wind
         _drain_once(worker, storage)
     cursor = _cursor(storage)
     assert cursor["window_id"] == window.window_id
-    assert cursor["attempts"] == MAX_EXTRACTION_WINDOW_ATTEMPTS
+    # The terminal failure is charged once; its first replay parks the window
+    # instead of spending the rest of the ceiling on identical replays.
+    assert cursor["attempts"] == 2 < MAX_EXTRACTION_WINDOW_ATTEMPTS
     assert cursor["retry_at"] == float("inf")
     assert cursor["last_error"].startswith("retry_exhausted:")
     failed_calls = 3 if terminal_kind == "malformed" else 2
@@ -138,7 +140,7 @@ def test_operator_retirement_preserves_terminal_failure_and_unblocks_future_wind
     # Exercise the actual existing operator preview, owned apply and stale CAS.
     receipt = plan_input_budget_recovery(storage, window.window_id, action="retire")
     assert receipt["recoverable"] and receipt["hold"] == "retry_exhausted"
-    assert receipt["cursor_attempts"] == MAX_EXTRACTION_WINDOW_ATTEMPTS
+    assert receipt["cursor_attempts"] == 2
     apply_input_budget_recovery(storage, receipt)
     with pytest.raises(OverflowCheckpointConflictError):
         apply_input_budget_recovery(storage, receipt)

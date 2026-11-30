@@ -1,8 +1,9 @@
 """Actual single-tool parsers and network adapters preserve complete V8 batches."""
 
 import json
+from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import httpx
@@ -11,11 +12,13 @@ import pytest
 
 from reflexio.server.llm._litellm_types import (
     CompletionResult,
+    LiteLLMClientError,
     LiteLLMConfig,
     ModelProvenance,
     ToolCallingChatResponse,
 )
 from reflexio.server.llm._model_compat import ANTHROPIC_MODELS
+from reflexio.server.llm.failure import Truncated, classify_llm_failure
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.llm.providers.cli_tool_protocol import (
     parse_tool_use,
@@ -25,6 +28,10 @@ from reflexio.server.llm.providers.native_cli_provider import (
     _build_model_response_with_tool_call,
 )
 from reflexio.server.llm.providers.openclaw_provider import _tool_call_response
+from reflexio.server.services.durable_learning.window_disposition import (
+    HoldInput,
+    classify_window_failure,
+)
 from reflexio.server.services.playbook.procedural import codec
 from reflexio.server.services.playbook.procedural.models import (
     ContractError,
@@ -32,11 +39,16 @@ from reflexio.server.services.playbook.procedural.models import (
     Input,
     Observation,
     Page,
+    ResultVerdict,
     Source,
 )
 from reflexio.server.services.playbook.procedural.transport import (
     BATCH_TOOL,
+    INCOMPLETE_DELIVERY,
+    MAX_CALLS,
+    UNCLASSIFIED_DELIVERY,
     IncompleteBatchError,
+    ProceduralOutputTruncatedError,
     StageClient,
 )
 from reflexio.server.services.playbook.procedural.workflow import run_pipeline
@@ -519,7 +531,7 @@ def test_encrypted_responses_reasoning_survives_real_adapter_structural_repair(
     )
 
 
-def test_cli_truncated_outer_delivery_is_terminal_without_repair() -> None:
+def test_cli_truncated_outer_delivery_is_an_output_cutoff_without_repair() -> None:
     client, native = _cli_client(
         "local-cli/codex/test-model", [[_observation(), _finish()]]
     )
@@ -531,9 +543,206 @@ def test_cli_truncated_outer_delivery_is_terminal_without_repair() -> None:
         return result
 
     native.generate_chat_response_with_provenance.side_effect = truncated
-    with pytest.raises(ContractError, match="complete terminal"):
-        _source(client)
+    exhausted = MagicMock()
+    with pytest.raises(ProceduralOutputTruncatedError) as raised:
+        client.ask(
+            "source",
+            "Read original source",
+            {},
+            {"record_observation": Observation},
+            lambda batch: [value for _, value in batch],
+            lambda _: None,
+            evidence_choices=[WITNESS],
+            on_reasoning_exhausted=exhausted,
+        )
+    # Not a method outcome: callers that retain ContractError do not keep it,
+    # and it is classified with every other output truncation.
+    assert not isinstance(raised.value, ContractError)
+    assert isinstance(classify_llm_failure(raised.value), Truncated)
+    assert classify_window_failure(raised.value) == HoldInput(
+        "input_budget_exceeded", park=False
+    )
+    # This route has no thinking-off form, so nothing is resent or recorded.
     assert native.generate_chat_response_with_provenance.call_count == 1
+    exhausted.assert_not_called()
+
+
+def test_a_finished_reply_without_a_tool_call_stays_a_method_failure() -> None:
+    client, native = _cli_client("local-cli/codex/test-model", [[_finish()]])
+    original = native.generate_chat_response_with_provenance.side_effect
+
+    def stopped(**kwargs: Any) -> CompletionResult:
+        result = original(**kwargs)
+        result.value.finish_reason = "stop"
+        return result
+
+    native.generate_chat_response_with_provenance.side_effect = stopped
+    with pytest.raises(ContractError) as raised:
+        _source(client)
+    assert str(raised.value) == INCOMPLETE_DELIVERY != UNCLASSIFIED_DELIVERY
+    assert native.generate_chat_response_with_provenance.call_count == 1
+
+
+MINIMAX = "minimax/MiniMax-M3"
+_REVIEW_BODY: dict[str, Any] = {
+    "source": {"existing": {}},
+    "proposed_records": {},
+    "result_review_units": [],
+}
+
+
+def _minimax_reply(finish_reason: str) -> dict[str, Any]:
+    complete = finish_reason == "tool_calls"
+    return {
+        "id": "chatcmpl-return",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "MiniMax-M3",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": finish_reason,
+                "message": {
+                    "role": "assistant",
+                    "content": None if complete else "",
+                    "tool_calls": [
+                        {
+                            "id": "call_done",
+                            "type": "function",
+                            "function": {
+                                "name": "finish_batch",
+                                "arguments": '{"status":"complete",'
+                                '"reason":"No useful learning."}',
+                            },
+                        }
+                    ]
+                    if complete
+                    else None,
+                },
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 7951,
+            "completion_tokens": 16384 if not complete else 40,
+            "total_tokens": 24335 if not complete else 7991,
+        },
+    }
+
+
+def _review(client: StageClient, **options: Any) -> list[Any]:
+    return client.ask(
+        "review",
+        "Review every complete result",
+        deepcopy(_REVIEW_BODY),
+        {"review_result": ResultVerdict},
+        lambda batch: batch,
+        lambda _: None,
+        **options,
+    )
+
+
+@pytest.fixture
+def minimax_client(real_adapter, monkeypatch):
+    monkeypatch.setenv("MINIMAX_API_KEY", "test-placeholder")
+    requests, replies = real_adapter
+    client = StageClient(
+        LiteLLMClient(
+            LiteLLMConfig(model=MINIMAX, max_tokens=16_384, fallback_models=[])
+        ),
+        MINIMAX,
+    )
+    return client, requests, replies
+
+
+def test_a_review_cut_off_by_its_output_limit_is_resent_with_thinking_off(
+    minimax_client,
+) -> None:
+    """Production: MiniMax-M3 review replies stopped at exactly 16,384 tokens.
+
+    Review emits a few short verdicts, so a cut-off there is hidden reasoning
+    spending the cap. The one documented change that frees it on the same
+    model is ``thinking: disabled``; it is recorded before the resend.
+    """
+    client, requests, replies = minimax_client
+    replies.extend([_minimax_reply("length"), _minimax_reply("tool_calls")])
+    exhausted = MagicMock()
+    assert _review(client, on_reasoning_exhausted=exhausted) == []
+    assert len(requests) == 2
+    first, resend = requests[0][1], requests[1][1]
+    assert "thinking" not in first
+    assert resend["thinking"] == {"type": "disabled"}
+    assert first["max_tokens"] == resend["max_tokens"] == 16_384
+    assert first["messages"] == resend["messages"]
+    exhausted.assert_called_once_with()
+    assert client.physical_calls == client.calls == 2
+    assert [turn.result for turn in client.trace.turns] == [
+        {"structural_repair": False},
+        {"structural_repair": False, "thinking": "disabled"},
+    ]
+
+
+def test_a_recorded_exhaustion_sends_the_thinking_off_review_first(
+    minimax_client,
+) -> None:
+    client, requests, replies = minimax_client
+    replies.append(_minimax_reply("tool_calls"))
+    exhausted = MagicMock()
+    assert (
+        _review(client, thinking_disabled=True, on_reasoning_exhausted=exhausted) == []
+    )
+    assert len(requests) == 1
+    assert requests[0][1]["thinking"] == {"type": "disabled"}
+    exhausted.assert_not_called()
+
+
+def test_a_thinking_off_review_cut_off_again_is_held_not_retained(
+    minimax_client,
+) -> None:
+    client, requests, replies = minimax_client
+    replies.extend([_minimax_reply("length"), _minimax_reply("length")])
+    with pytest.raises(ProceduralOutputTruncatedError):
+        _review(client)
+    assert len(requests) == 2
+    assert requests[1][1]["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.parametrize("walks", [MAX_CALLS - 1, 0])
+def test_the_thinking_off_resend_respects_the_operation_allowance(
+    minimax_client, walks: int
+) -> None:
+    # walks=0: earlier fallback rungs spent the physical dispatches.
+    client, requests, replies = minimax_client
+    client.calls, client.physical_calls = walks, MAX_CALLS - 1
+    replies.append(_minimax_reply("length"))
+    exhausted = MagicMock()
+    with pytest.raises(ProceduralOutputTruncatedError, match="no call remains"):
+        _review(client, on_reasoning_exhausted=exhausted)
+    assert len(requests) == 1
+    # Recorded anyway, so a re-armed window starts from the thinking-off form.
+    exhausted.assert_called_once_with()
+
+
+def test_only_routes_documenting_thinking_off_get_that_form() -> None:
+    native = MagicMock(spec=LiteLLMClient)
+    native.config = LiteLLMConfig(model=MINIMAX, timeout=120, fallback_models=[])
+    native.get_completion_model_ladder.side_effect = lambda **kwargs: (
+        kwargs["model"],
+        "minimax/MiniMax-M3.1-Flash",
+        MINIMAX,
+    )
+    native.get_completion_request_contract.side_effect = lambda **kwargs: {
+        "model": kwargs["model"],
+        "custom_llm_provider": None,
+    }
+    client = StageClient(native, MINIMAX)
+    # Flash rejects thinking=disabled with a 400, so it is never a resend rung.
+    assert client.thinking_off_ladders == {
+        "source": [MINIMAX, MINIMAX],
+        "maintain": None,
+        "review": [MINIMAX, MINIMAX],
+    }
+    # No profile or request contract changes: frozen windows stay valid.
+    assert all("extra_body" not in p for p in client.profiles.values())
 
 
 def test_existing_frozen_fallback_ladder_is_not_replaced_mid_operation() -> None:
@@ -546,3 +755,89 @@ def test_existing_frozen_fallback_ladder_is_not_replaced_mid_operation() -> None
         ]
         == []
     )
+
+
+def test_a_gateway_serving_the_model_name_gets_no_thinking_off_form() -> None:
+    native = MagicMock(spec=LiteLLMClient)
+    native.config = LiteLLMConfig(model=MINIMAX, timeout=120, fallback_models=[])
+    native.get_completion_model_ladder.side_effect = lambda **kwargs: (kwargs["model"],)
+    native.get_completion_request_contract.side_effect = lambda **kwargs: {
+        "model": kwargs["model"],
+        "custom_llm_provider": None,
+        "api_base": "https://gateway.example/v1",
+    }
+    client = StageClient(native, MINIMAX)
+    assert set(client.thinking_off_ladders.values()) == {None}
+
+
+@pytest.mark.parametrize("walks", [MAX_CALLS, 0])
+def test_a_spent_allowance_is_a_capacity_hold_not_a_method_outcome(
+    minimax_client, walks: int
+) -> None:
+    from reflexio.server.services.playbook.procedural.transport import (
+        ProceduralAllowanceExhaustedError,
+    )
+
+    client, requests, _ = minimax_client
+    # walks=0: the inline continuation restores physical dispatches only.
+    client.calls, client.physical_calls = walks, MAX_CALLS
+    with pytest.raises(ProceduralAllowanceExhaustedError) as raised:
+        _review(client, thinking_disabled=True)
+    assert not isinstance(raised.value, ContractError)
+    assert classify_window_failure(raised.value) == HoldInput(
+        "input_budget_exceeded", park=False
+    )
+    assert requests == []
+
+
+def test_the_inline_checkpoint_keeps_the_thinking_off_marker(
+    minimax_client,
+) -> None:
+    """A turn interrupted before the resend resumes thinking-off, inline too."""
+    from types import SimpleNamespace
+
+    from reflexio.server.services.playbook.procedural.continuation import (
+        ContinuingClient,
+    )
+
+    _, requests, replies = minimax_client
+    saved: list[dict[str, Any]] = []
+
+    def checkpoint(_run: Any, *, expected: Any, save: dict[str, Any]) -> Any:
+        saved.append(deepcopy(save))
+        return deepcopy(save)
+
+    storage = MagicMock()
+    storage.checkpoint_procedural_execution.side_effect = checkpoint
+
+    def continuing() -> ContinuingClient:
+        client = ContinuingClient(
+            LiteLLMClient(
+                LiteLLMConfig(model=MINIMAX, max_tokens=16_384, fallback_models=[])
+            ),
+            MINIMAX,
+        )
+        snapshot = {"procedural_execution": saved[-1]} if saved else {}
+        client.bind(
+            storage,
+            cast(Any, SimpleNamespace(generation_request_snapshot=snapshot)),
+            {"input": "fixed"},
+        )
+        return client
+
+    first = continuing()
+    replies.append(_minimax_reply("length"))
+    # The thinking-off resend is interrupted before it dispatches.
+    first._dispatch_guard = MagicMock(  # type: ignore[method-assign]
+        side_effect=[None, RuntimeError("turn ended")]
+    )
+    with pytest.raises(LiteLLMClientError, match="turn ended"):
+        _review(first)
+    assert len(saved[-1]["reasoning_exhausted"]) == 1
+    assert saved[-1]["failed"] == {}
+
+    second = continuing()
+    replies.append(_minimax_reply("tool_calls"))
+    assert _review(second) == []
+    assert "thinking" not in requests[0][1]
+    assert requests[-1][1]["thinking"] == {"type": "disabled"}

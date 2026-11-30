@@ -63,6 +63,15 @@ class ComputationEvidenceChangedError(ExtractionInputIntegrityError):
     """
 
 
+class RetainedMethodFailureError(Exception):
+    """A method failure saved in the window's checkpoint was replayed.
+
+    The replay calls no model: every later attempt raises the same saved
+    outcome, so the worker parks the window at once instead of spending its
+    remaining attempts. Mixed into the replayed error's own type.
+    """
+
+
 ProviderRequestGuard = Callable[[dict[str, Any], float, tuple[str, ...], bool], None]
 
 

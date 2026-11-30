@@ -16,6 +16,15 @@ plan and original source/historical witnesses before writing. No model
 reconciliation or post-review DocumentExpander runs after this selected method.
 Typed terminal model-contract failures are retained and re-raised, including
 explicit incomplete batches; restarting a worker cannot redraw them as a repair.
+A replayed retained failure parks the window at once (retry-exhausted hold,
+ordinary re-arm) instead of spending its remaining attempts on replays.
+A reply cut off by its output limit is not a method outcome and is never
+retained. Where the stage's route documents a thinking-off request
+(MiniMax-M3, `REASONING_EXHAUSTED_RETRY_MODELS`), the step is first recorded
+as reasoning-exhausted and resent once with `thinking: disabled`; later turns
+start from that form. A cut-off with no such form left raises
+`ProceduralOutputTruncatedError`, an output truncation that holds the window
+for an operator. Frozen profiles and request contracts are unchanged.
 Provider outages, turn suspension and actual embedding exceptions keep their
 native retry behavior. The current journal retains physical usage/provenance and
 completed parsed stage outputs, not a claimed archive of every raw provider body.

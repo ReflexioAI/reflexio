@@ -1241,6 +1241,7 @@ class ExtractionStreamStore:
         error: str,
         *,
         wait_seconds: float | None = None,
+        park: bool = False,
     ) -> bool:
         """Record one failed attempt and schedule the next, or park the cursor.
 
@@ -1261,10 +1262,16 @@ class ExtractionStreamStore:
             token (str): The caller's user lease.
             error (str): ``<ExceptionClass>@<locator>``; never a message.
             wait_seconds (float | None): Uncharged wait before the next attempt.
+            park (bool): Park the cursor now, below the ceiling, because no
+                retry can change the failure (a replayed saved outcome). The
+                attempt is still counted and the hold is the same
+                retry-exhausted one, re-armed the same way.
 
         Returns:
             bool: True when this failure parked the cursor.
         """
+        if park and wait_seconds is not None:
+            raise ValueError("A provider wait cannot also park the window")
         with self._stream_sql() as db:
             self._fence(db, window.user_id, token)
             row = db.query(
@@ -1276,7 +1283,7 @@ class ExtractionStreamStore:
                 due = db.now() + max(0.0, wait_seconds)
             else:
                 attempts = self._failed_window_attempts(window, row)
-                parked = attempts >= MAX_EXTRACTION_WINDOW_ATTEMPTS
+                parked = park or attempts >= MAX_EXTRACTION_WINDOW_ATTEMPTS
                 if parked:
                     due = float("inf")
                     error = RETRY_EXHAUSTED_PREFIX + error
