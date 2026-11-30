@@ -291,7 +291,7 @@ def test_wrapped_gate_hold_cannot_fall_back_to_run(monkeypatch):
     service.service_config = SimpleNamespace(
         auto_run=True, force_extraction=False, window_interactions=None
     )
-    service._window_skip_should_run = False
+    service._skip_eligibility_check.return_value = False
     service._collect_scoped_interactions_for_precheck.return_value = (
         [object()],
         object(),
