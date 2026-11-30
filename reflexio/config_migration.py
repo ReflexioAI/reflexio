@@ -324,6 +324,15 @@ def normalize_legacy_config_shape(data: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def retained_eligibility_route(
+    previous: object, selected: object, existing: str | None
+) -> str | None:
+    """Keep the last explicit route when the new policy bypasses the gate."""
+    if selected is not False:
+        return None
+    return previous if isinstance(previous, str) and previous else existing
+
+
 def retire_extraction_eligibility_switch(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], str | None]:
@@ -590,6 +599,7 @@ def canonicalize_config_document(payload: dict[str, Any]) -> dict[str, Any]:
     This explicit migration interface does not connect to storage or select a
     new backend. Persist the validated backend tag before dropping historical
     HTTP selectors, whose presence otherwise influences untagged storage.
+    Historical custom routes need a versioned storage owner to retain them.
     """
     from reflexio.extraction_window_migration import (
         EXTRACTION_WINDOW_FIELDS,
@@ -598,7 +608,13 @@ def canonicalize_config_document(payload: dict[str, Any]) -> dict[str, Any]:
     from reflexio.models.config_schema import validate_stored_config
 
     try:
-        converted = canonicalize_stored_config_fields(payload)
+        projected, historical_model = retire_extraction_eligibility_switch(payload)
+        if historical_model is not None:
+            raise ConfigurationMigrationError(
+                "Prepare the versioned configuration to preserve the historical "
+                "extraction eligibility model."
+            )
+        converted = canonicalize_stored_config_fields(projected)
         if EXTRACTION_WINDOW_FIELDS.intersection(converted):
             # Storage owners must reject ignored new names in an older physical
             # generation before reaching this logical canonicalizer. Explicit

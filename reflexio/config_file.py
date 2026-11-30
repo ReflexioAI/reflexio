@@ -351,6 +351,30 @@ def _prepare_document(
     return canonical, historical_model
 
 
+def _retain_eligibility_route(
+    previous: dict[str, Any] | None,
+    candidate: dict[str, Any],
+    metadata: dict[str, Any],
+) -> None:
+    from reflexio.config_migration import retained_eligibility_route
+
+    previous_llm = previous.get("llm_config") if previous is not None else None
+    selected_llm = candidate.get("llm_config")
+    route = retained_eligibility_route(
+        previous_llm.get("should_run_model_name")
+        if isinstance(previous_llm, dict)
+        else None,
+        selected_llm.get("should_run_model_name")
+        if isinstance(selected_llm, dict)
+        else None,
+        metadata.get("legacy_eligibility_model"),
+    )
+    if route is None:
+        metadata.pop("legacy_eligibility_model", None)
+    else:
+        metadata["legacy_eligibility_model"] = route
+
+
 def _admit_storage_transition(
     admit: Callable[[dict[str, Any]], None] | None,
     source: dict[str, Any] | None,
@@ -535,6 +559,7 @@ class LocalConfigFile:
                 )
                 if historical_model is not None:
                     metadata["legacy_eligibility_model"] = historical_model
+                previous = prepared
                 _admit_storage_transition(
                     admit,
                     prepared,
@@ -548,6 +573,7 @@ class LocalConfigFile:
                 raise StoredConfigurationError(
                     "Saved configuration changed during publication; retry the write"
                 )
+            _retain_eligibility_route(previous, data, metadata)
             encoded = encode_local_config_document(data, metadata)
             return _publish_bytes(target, encoded.encode(), create_only=create_only)
 
@@ -567,6 +593,7 @@ class LocalConfigFile:
             _reject_ambiguous_policy(data, metadata.get("version", 0))
             _require_prepared_extraction_windows(data, metadata.get("version", 0))
             _require_prepared_profile_execution(metadata.get("version", 0))
+            _require_canonical_eligibility(data, metadata.get("version", 0))
             self._validate(data)
             edit(data)
             self._validate(data)
@@ -577,6 +604,7 @@ class LocalConfigFile:
                 raise StoredConfigurationError(
                     "Saved configuration changed during editing; retry the write"
                 )
+            _retain_eligibility_route(previous, data, metadata)
             encoded = encode_local_config_document(data, metadata)
             return _publish_bytes(target, encoded.encode())
 
@@ -631,6 +659,7 @@ class LocalConfigFile:
             if edit is not None:
                 edit(canonical, version)
             self._validate(canonical)
+            _retain_eligibility_route(source, canonical, metadata)
             _admit_storage_transition(
                 admit,
                 source if original is not None else None,

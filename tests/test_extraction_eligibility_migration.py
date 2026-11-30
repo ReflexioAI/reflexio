@@ -171,3 +171,35 @@ def test_explicit_offline_conversion_keeps_older_model_evidence(tmp_path):
         config = LocalConfigFile(file_path).read_config()
         assert config.extraction_eligibility_disabled
         assert config._legacy_eligibility_model == "openai/example"
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_document_conversion_handles_legacy_bypass_without_a_custom_route(skip):
+    from reflexio.config_migration import canonicalize_config_document
+    from reflexio.models.config_schema import validate_stored_config
+
+    data = {"storage_config": None, "skip_should_run_check": skip}
+    current = canonicalize_config_document(data)
+    assert "skip_should_run_check" not in current
+    assert validate_stored_config(current).extraction_eligibility_disabled is skip
+
+
+def test_raw_edit_cannot_promote_a_disabled_value_from_an_old_file(tmp_path):
+    from reflexio.config_file import LocalConfigFile
+
+    path = tmp_path / "config.json"
+    raw = json.dumps(
+        {
+            "_reflexio_config_file": {"version": 17},
+            "storage_config": {"type": "sqlite"},
+            "llm_config": {"should_run_model_name": False},
+        }
+    )
+    path.write_text(raw)
+
+    def edit(_data):
+        pytest.fail("Unprepared file reached the storage edit callback")
+
+    with pytest.raises(StoredConfigurationError, match="requires generation18"):
+        LocalConfigFile(path).edit_document(edit)
+    assert path.read_text() == raw

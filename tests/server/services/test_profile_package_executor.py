@@ -256,6 +256,36 @@ def test_queued_package_uses_historical_model_after_policy_upgrade(
     assert storage.extraction_status("u", "package-parent")["status"] == "done"
 
 
+def test_queued_package_retains_custom_model_when_a_current_setting_is_disabled(
+    pipeline, monkeypatch
+):
+    engine, _, _ = pipeline
+    configurator = engine.request_context.configurator
+    model = "gpt-4.1-mini"
+    previous = configurator.get_org_config().model_copy(
+        update={"llm_config": LLMConfig(should_run_model_name=model)}
+    )
+    configurator.set_config(previous)
+    resolve = ProfileGenerationService._resolve_should_run_model
+    _, storage, window, token, client, calls = setup(pipeline, monkeypatch)
+    monkeypatch.setattr(ProfileGenerationService, "_resolve_should_run_model", resolve)
+    monkeypatch.setenv(
+        "REFLEXIO_LLM_CONTEXT_LIMITS_JSON",
+        '{"gpt-4o-mini":128000,"gpt-4.1-mini":128000}',
+    )
+    configurator.set_config(
+        previous.model_copy(
+            update={"llm_config": LLMConfig(should_run_model_name=False)}
+        )
+    )
+    assert window.policy["skip_should_run_check"] is False
+    assert configurator.get_org_config().extraction_eligibility_disabled
+    assert configurator.config_storage.load_config()._legacy_eligibility_model == model
+    ProfilePackageWindowExecutor(engine.request_context, client).execute(window, token)
+    assert calls[0]["model"].split("/")[-1] == model
+    assert storage.extraction_status("u", "package-parent")["status"] == "done"
+
+
 def test_forced_package_skips_gate_model_resolution_even_on_retry(
     pipeline, monkeypatch
 ):
