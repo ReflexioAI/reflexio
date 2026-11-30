@@ -6,6 +6,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from reflexio.client import ReflexioClient
+from reflexio.client.client import ReflexioAPIError
 from reflexio.models.config_schema import Config, LLMConfig, StorageConfigSQLite
 from reflexio.server.auth import default_get_org_id
 from reflexio.server.cache import reflexio_cache as cache
@@ -132,5 +134,79 @@ def test_legacy_http_settings_roundtrip_keeps_and_can_restore_a_dormant_model(
             )
             assert noop.json() == {"success": True, "msg": "Configuration unchanged"}
             assert (path.stat().st_mtime_ns, path.read_bytes()) == before
+    finally:
+        cache.clear_reflexio_cache()
+
+
+def test_sdk_save_after_upgrade_preserves_the_current_dormant_model(
+    tmp_path, monkeypatch
+):
+    org = "eligibility-format-upgrade"
+    storage = LocalFileConfigStorage(org, base_dir=str(tmp_path))
+    storage.save_config(
+        Config(
+            storage_config=StorageConfigSQLite(db_path=str(tmp_path / "data.sqlite"))
+        )
+    )
+    monkeypatch.setattr(
+        DefaultConfigurator, "_select_config_storage", lambda *_: storage
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[default_get_org_id] = lambda: org
+    cache.clear_reflexio_cache()
+    try:
+        with TestClient(app) as server:
+            sdk = ReflexioClient(api_key="test", url_endpoint=str(server.base_url))
+            legacy_read = True
+
+            def request(method, url, **kwargs):
+                headers = kwargs.get("headers", {})
+                if legacy_read and method == "GET":
+                    # Emulate a predecessor that ignores format negotiation.
+                    kwargs["headers"] = {
+                        key: value
+                        for key, value in headers.items()
+                        if key.lower() != "reflexio-config-format"
+                    }
+                kwargs.pop("timeout", None)
+                return server.request(method, url, **kwargs)
+
+            monkeypatch.setattr(sdk.session, "request", request)
+            assert server.post(
+                "/api/update_config",
+                json={
+                    "skip_should_run_check": True,
+                    "llm_config": {"should_run_model_name": "openai/before-upgrade"},
+                },
+            ).json()["success"]
+            config = sdk.get_config()
+            assert config.extraction_eligibility_disabled
+
+            legacy_read = False
+            assert server.post(
+                "/api/update_config",
+                json={
+                    "skip_should_run_check": True,
+                    "llm_config": {"should_run_model_name": "openai/after-upgrade"},
+                },
+            ).json()["success"]
+            config.profile_window_size = 25
+            with pytest.raises(
+                ReflexioAPIError, match="Reload settings after the upgrade"
+            ):
+                sdk.set_config(config)
+            assert server.get("/api/get_config").json()["profile_window_size"] != 25
+
+            refreshed = sdk.get_config()
+            refreshed.profile_window_size = 25
+            assert sdk.set_config(refreshed)["success"]
+
+            saved = server.get("/api/get_config").json()
+            assert saved["profile_window_size"] == 25
+            assert saved["skip_should_run_check"] is True
+            assert (
+                saved["llm_config"]["should_run_model_name"] == "openai/after-upgrade"
+            )
     finally:
         cache.clear_reflexio_cache()

@@ -172,10 +172,7 @@ class OfflineTunerConfigResponse(BaseModel):
 
 
 class ConfigResponse(Config):
-    _settings_origin: str | None = PrivateAttr(default=None)
-    _legacy_eligibility_snapshot: LegacyEligibilitySnapshot | None = PrivateAttr(
-        default=None
-    )
+    _legacy_settings_origin: str | None = PrivateAttr(default=None)
     offline_tuner_config: OfflineTunerConfigResponse | None = None
     model_config = ConfigDict(extra="allow")
 
@@ -1798,25 +1795,43 @@ class ReflexioClient:
         # Probe before saving because a server can change at the same URL.
         # Current servers need the selector payload so they retain omitted
         # eligibility and the dormant route under their own write lock.
-        snapshot = self._probe_settings_format()
+        current, snapshot = self._read_settings()
         if (
             snapshot is None
             and isinstance(config, ConfigResponse)
-            and config._settings_origin == self.base_url
+            and config._legacy_settings_origin == self.base_url
         ):
-            # A legacy read is evidence that the write may still reach that
-            # generation. Its payload carries the policy both versions accept.
-            snapshot = config._legacy_eligibility_snapshot
+            # The legacy bypass payload carries a dormant model. A selector
+            # response hides it, so even identical selectors cannot establish
+            # that a subsequent legacy response contains the same model.
+            legacy, snapshot = self._read_settings(selector=False)
+            current_models = current.get("llm_config") or {}
+            legacy_models = legacy.get("llm_config") or {}
+            if snapshot is not None and (
+                (
+                    snapshot.disabled
+                    and snapshot.encode_save(payload)["skip_should_run_check"]
+                )
+                or current_models.get("should_run_model_name")
+                != legacy_models.get("should_run_model_name")
+            ):
+                raise ReflexioAPIError(
+                    "Cannot verify the extraction eligibility settings across server "
+                    "formats. Reload settings after the upgrade and retry the save."
+                )
         return self._write_settings("/api/set_config", payload, snapshot)
 
-    def _probe_settings_format(self) -> LegacyEligibilitySnapshot | None:
+    def _read_settings(
+        self, *, selector: bool = True
+    ) -> tuple[dict[str, Any], LegacyEligibilitySnapshot | None]:
         response = self._make_request(
             "GET",
             "/api/get_config",
-            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT}
+            if selector
+            else None,
         )
-        _, snapshot = canonical_eligibility_response(response)
-        return snapshot
+        return canonical_eligibility_response(response)
 
     def _write_settings(
         self,
@@ -1863,7 +1878,7 @@ class ReflexioClient:
             return self._make_request("POST", "/api/update_config", json=partial)
         models = partial.get("llm_config")
         snapshot = (
-            self._probe_settings_format()
+            self._read_settings()[1]
             if isinstance(models, dict) and "should_run_model_name" in models
             else None
         )
@@ -1917,15 +1932,10 @@ class ReflexioClient:
         Returns:
             ConfigResponse: The current configuration, including response overlays.
         """
-        response = self._make_request(
-            "GET",
-            "/api/get_config",
-            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
-        )
-        payload, legacy_snapshot = canonical_eligibility_response(response)
+        payload, legacy = self._read_settings()
         config = ConfigResponse.model_validate(payload)
-        config._settings_origin = self.base_url
-        config._legacy_eligibility_snapshot = legacy_snapshot
+        if legacy is not None:
+            config._legacy_settings_origin = self.base_url
         return config
 
     def invalidate_cache(self, org_id: str | None = None) -> dict:
