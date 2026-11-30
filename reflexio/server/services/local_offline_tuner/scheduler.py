@@ -191,6 +191,10 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
         try:
             context = self._context_provider()
             enabled = runner.offline_tuner_enabled(context)
+            # Read again after loading: the queue and progress records take
+            # their UTC day from the storage clock at admission, so the
+            # freeze's instant must not be one taken before a slow load.
+            now = int(self._clock())
             for step in self._steps if enabled else ():
                 unit = step.name
                 result = step.run(context, now, self._stop_event.is_set)
