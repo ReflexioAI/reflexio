@@ -855,10 +855,10 @@ class OpenWorldPublicationContract:
     )
     def test_the_commit_refuses_a_proof_the_attempt_does_not_imply(
         self,
-        port_harness: PublicationHarness,
+        accepted_attempt: tuple[PublicationHarness, Attempt],
         change: Callable[[dict[str, Any]], None],
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         request = request_until(attempt, "stage")
         forged = _forged_proof(request, change)
 
