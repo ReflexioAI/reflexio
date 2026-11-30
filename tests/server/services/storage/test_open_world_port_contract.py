@@ -430,8 +430,9 @@ class TestSQLiteOpenWorldPort(OpenWorldPortContract):
     pass
 
 
-def test_sqlite_refuses_receipt_backed_edit_to_protected_bundle_script(
-    port_harness, monkeypatch
+@pytest.mark.parametrize("introduce_bundle", [False, True])
+def test_sqlite_refuses_receipt_backed_invalid_bundle_revision(
+    port_harness, monkeypatch, introduce_bundle
 ):
     from reflexio.server.services.offline_tuner.open_world import rule_evidence_v2
     from reflexio.server.services.playbook.procedural.codec import encode
@@ -443,7 +444,7 @@ def test_sqlite_refuses_receipt_backed_edit_to_protected_bundle_script(
     from reflexio.test_support import open_world_attempt_contract as fixtures
 
     script = "print('preview')"
-    original = encode(
+    bundle = encode(
         Document(
             name="retry",
             pages=[
@@ -452,8 +453,17 @@ def test_sqlite_refuses_receipt_backed_edit_to_protected_bundle_script(
             ],
         )
     )
-    script_clause = next(
-        item["id"] for item in catalog(original) if item["text"] == script
+    plain = "Retry without checking state."
+    original = plain if introduce_bundle else bundle
+    target = plain if introduce_bundle else script
+    replacement = bundle if introduce_bundle else "print('changed')"
+    refusal = (
+        "cannot introduce"
+        if introduce_bundle
+        else "Protected procedural resource changed"
+    )
+    target_clause = next(
+        item["id"] for item in catalog(original) if item["text"] == target
     )
     seed = fixtures._owned_playbook
 
@@ -474,9 +484,9 @@ def test_sqlite_refuses_receipt_backed_edit_to_protected_bundle_script(
                 return reply
             payload = reply.value.model_dump(mode="json")
             payload["edits"][0].update(
-                clause_start=script_clause,
-                clause_end=script_clause,
-                replacement="print('changed')",
+                clause_start=target_clause,
+                clause_end=target_clause,
+                replacement=replacement,
             )
             return replace(reply, value=schema.model_validate_json(json.dumps(payload)))
 
@@ -487,7 +497,7 @@ def test_sqlite_refuses_receipt_backed_edit_to_protected_bundle_script(
     attempt = fixtures._attempt(
         port_harness, v2=True, transport=ScriptEdit(called_at=port_harness.now())
     )
-    with pytest.raises(StorageError, match="Protected procedural resource changed"):
+    with pytest.raises(StorageError, match=refusal):
         attempt.run()
     assert attempt.read("open_world_content_result") is None
 

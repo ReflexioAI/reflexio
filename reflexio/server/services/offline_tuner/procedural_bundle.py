@@ -20,6 +20,10 @@ def validate_procedural_bundle_revision(
     original: str, revised: str, audit: SourceLinkedAudit
 ) -> None:
     if not original.startswith(PREFIX):
+        if revised.startswith(PREFIX):
+            raise ProceduralBundleRevisionError(
+                "Offline tuning cannot introduce a procedural bundle"
+            )
         return
     try:
         before = read_existing(original)

@@ -106,3 +106,14 @@ def test_edit_cannot_reassign_reference_content_under_stale_framing():
     )
     with pytest.raises(ProceduralBundleRevisionError, match="moved a page boundary"):
         validate_procedural_bundle_revision(original, revised, audit)
+
+
+def test_plain_text_revision_cannot_introduce_a_procedural_bundle():
+    original = "Send after approval."
+    audit = SourceLinkedAudit(
+        hypothesis="synthetic",
+        abstention_reason="",
+        edits=[edit(original, original, original, BUNDLE)],
+    )
+    with pytest.raises(ProceduralBundleRevisionError, match="cannot introduce"):
+        validate_procedural_bundle_revision(original, BUNDLE, audit)

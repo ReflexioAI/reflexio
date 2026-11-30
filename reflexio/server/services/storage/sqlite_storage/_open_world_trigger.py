@@ -423,7 +423,7 @@ class SQLiteTriggerV2Mixin:
             or payload["content_diff"] != diff
         ):
             rule.integrity("Content result is not its completed source-linked audit")
-        if incumbent["content"].startswith(PREFIX):
+        if incumbent["content"].startswith(PREFIX) or final_content.startswith(PREFIX):
             try:
                 validate_procedural_bundle_revision(
                     incumbent["content"],
