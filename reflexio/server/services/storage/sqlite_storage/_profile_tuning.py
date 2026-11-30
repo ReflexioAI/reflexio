@@ -23,10 +23,11 @@ has to differ.
   database and are never compared with another backend's values.
 * **Locking.** SQLite has one writer. Every check-then-write runs inside the
   storage ``commit_scope`` (``BEGIN IMMEDIATE`` under the instance lock), so a
-  check holds until its write commits. The dispatch scope holds that writer
-  for as long as the caller stays inside it: the caller enters it only around
-  the request upload, as the native store's row locks are held, never across
-  the wait for the model's answer. Enter and exit it on one thread.
+  check holds until its write commits. The dispatch scope cannot hold row
+  locks the way the native store does: holding the writer across a model call
+  would stall every local write, and learning compute refuses to start inside
+  a writer. It re-runs its whole check in a short transaction on entry and at
+  each compute admission, immediately before the transport sends.
 * **Pending content search.** ``pending`` proposal content is mirrored into
   ``profile_tuning_pending_fts`` and its Unicode n-gram twin by triggers, the
   same pattern ``profiles`` uses, for the provisional search overlay.
@@ -46,6 +47,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID
 
+from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.services.durable_learning.learning_admission import (
     LearningWork,
     current_learning_work,
@@ -126,7 +128,9 @@ CREATE TABLE IF NOT EXISTS profile_tuning_daily_progress (
 
 -- Cross-day idempotency lives here. A lost provider result leaves a reservation.
 CREATE TABLE IF NOT EXISTS profile_tuning_attempts (
-    attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- A rowid alias: new ids exceed every live id, so id order is reservation
+    -- order, and no sqlite_sequence owner is added.
+    attempt_id INTEGER PRIMARY KEY,
     packet_id TEXT NOT NULL UNIQUE,
     operation_id TEXT NOT NULL UNIQUE,
     user_id TEXT NOT NULL,
@@ -646,8 +650,8 @@ class SQLiteProfileTuningMixin:
                 == 1
             )
 
-    @contextmanager
-    def _dispatch_scope(self, selected: ProfileTuningInput) -> Iterator[None]:
+    def _check_dispatch(self, selected: ProfileTuningInput) -> None:
+        """One short writer transaction proving the packet may still be sent."""
         user = self._user_in_scope(selected)
         work = LearningWork(
             self.org_id,
@@ -684,12 +688,34 @@ class SQLiteProfileTuningMixin:
                 raise ProfileTuningDispatchUnavailableError(
                     "Profile tuner reservation is unavailable"
                 )
+
+    @contextmanager
+    def _dispatch_scope(self, selected: ProfileTuningInput) -> Iterator[None]:
+        self._check_dispatch(selected)
+        outer = external_compute_admission.get()
+
+        def admit() -> None:
+            if outer is not None:
+                outer()
+            self._check_dispatch(selected)
+
+        token = external_compute_admission.set(admit)
+        try:
             yield
+        finally:
+            external_compute_admission.reset(token)
 
     def profile_tuning_dispatch_scope(
         self, selected: ProfileTuningInput
     ) -> AbstractContextManager[None]:
-        """Hold the reservation, evidence and both fences while the request is sent."""
+        """Admit provider sends for this packet only while it is still dispatchable.
+
+        SQLite has one writer, and learning compute refuses to run inside it,
+        so no lock is held across the model call. The full check runs on
+        entry and again at every compute admission inside the scope, the point
+        the shared transports reach immediately before sending, after any
+        capacity wait. ``finish_profile_tuning`` re-validates before writing.
+        """
         return self._dispatch_scope(selected)
 
     def finish_profile_tuning(

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+# Complete provider initialization before importing the third-party library.
+import reflexio.provider_bootstrap  # noqa: F401
+
+# isort: split
+
 import json
 import sqlite3
 import threading
@@ -12,16 +17,27 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from typing import Any
 
+import litellm
 import pytest
 
 from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.models.api_schema.service_schemas import DeleteUserProfileRequest
+from reflexio.server.llm.compute_admission import (
+    ComputeAdmissionError,
+    admit_external_compute,
+)
+from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
+from reflexio.server.services.configurator.configurator import DefaultConfigurator
 from reflexio.server.services.durable_learning.learning_admission import (
     LearningWork,
     learning_work_scope,
 )
 from reflexio.server.services.durable_learning.user_lease import (
     user_extraction_lease,
+)
+from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
+from reflexio.server.services.offline_tuner.profile.dispatch import (
+    dispatch_profile_tuning,
 )
 from reflexio.server.services.offline_tuner.profile.method import Repair
 from reflexio.server.services.offline_tuner.profile.receipt import (
@@ -38,6 +54,10 @@ from reflexio.server.services.storage.sqlite_storage._profile_tuning import (
     migrate_profile_tuning,
 )
 from reflexio.test_support.learning_transition import qualify_empty_learning_scope
+from tests.server.services.local_offline_tuner.support import (
+    PROVIDER_KEYS,
+    refuse_network,
+)
 
 USER = "user-a"
 PROFILE = "profile-a"
@@ -399,7 +419,9 @@ def _dispatch(storage: SQLiteStorage, selected: ProfileTuningInput):
         ),
         storage.profile_tuning_dispatch_scope(selected),
     ):
-        assert storage.in_commit_scope
+        # No writer is held across the model call.
+        assert not storage.in_commit_scope
+        admit_external_compute()
         return True
 
 
@@ -423,6 +445,90 @@ def test_dispatch_scope_requires_the_live_reservation(
     storage.conn.commit()
     with pytest.raises(ProfileTuningDispatchUnavailableError):
         _dispatch(storage, selected)
+
+
+def test_dispatch_scope_rechecks_at_the_send_boundary(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    with (
+        user_extraction_lease(storage, USER, max_wait_seconds=0),
+        learning_work_scope(
+            storage,
+            LearningWork(storage.org_id, "", USER, "request", selected.root_request_id),
+        ),
+        storage.profile_tuning_dispatch_scope(selected),
+    ):
+        admit_external_compute()
+        # Erasure begins while the request waits for provider capacity.
+        world.erase()
+        with pytest.raises(ComputeAdmissionError):
+            admit_external_compute()
+
+
+def test_real_dispatch_settles_a_pending_correction(
+    world: World, storage: SQLiteStorage, monkeypatch, tmp_path
+) -> None:
+    """The shared dispatcher, the real client and this store, with no network."""
+    for name in PROVIDER_KEYS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-real")
+    refuse_network(monkeypatch)
+    selected = world.load()
+    root = next(
+        item.evidence_id
+        for item in selected.packet.evidence
+        if item.interaction_id == world.fresh_user
+    )
+    reply = json.dumps(
+        {
+            "action": "repair",
+            "content": "Drinks coffee.",
+            "evidence_ids": [root],
+            "reason": "The user switched to coffee.",
+        }
+    )
+    calls: list[Any] = []
+
+    def complete(_self: Any, params: dict[str, Any], _deadline: Any) -> Any:
+        calls.append(params)
+        response = litellm.ModelResponse(
+            model="gpt-4o-mini-2024-07-18",
+            choices=[
+                {
+                    "message": {"role": "assistant", "content": reply},
+                    "finish_reason": "stop",
+                }
+            ],
+            usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        )
+        response._hidden_params = {"custom_llm_provider": "openai"}
+        return response
+
+    monkeypatch.setattr(LiteLLMClient, "_run_completion", complete)
+    configurator = DefaultConfigurator(storage.org_id, base_dir=str(tmp_path / "cfg"))
+    configurator.set_offline_tuner_config(OfflineTunerConfig(enabled=True))
+    with (
+        user_extraction_lease(storage, USER, max_wait_seconds=0),
+        learning_work_scope(
+            storage,
+            LearningWork(storage.org_id, "", USER, "request", selected.root_request_id),
+        ),
+    ):
+        result = dispatch_profile_tuning(
+            storage,
+            LiteLLMClient(LiteLLMConfig(model="openai/gpt-4o-mini")),
+            lambda _text: world.embedding(),
+            selected,
+            configurator=configurator,
+        )
+    assert (result.outcome, result.saved) == ("repair", True)
+    assert len(calls) == 1
+    (pending,) = storage.list_pending_profile_tunings(user_id=USER)
+    assert pending.correction.content == "Drinks coffee."
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert attempt["served_model"] == result.served_model
 
 
 def test_dispatch_scope_refuses_an_erasing_subject(

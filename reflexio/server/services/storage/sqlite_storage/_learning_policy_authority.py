@@ -69,7 +69,7 @@ def _profile_tuning_catalog() -> list[dict[str, Any]]:
     try:
         reference.executescript(
             "CREATE TABLE profiles(profile_id TEXT PRIMARY KEY);"
-            "CREATE TABLE interactions(interaction_id INTEGER PRIMARY KEY AUTOINCREMENT);"
+            "CREATE TABLE interactions(interaction_id INTEGER PRIMARY KEY);"
             "CREATE TABLE requests(request_id TEXT PRIMARY KEY);"
         )
         base = _catalog(reference, 1_000)
@@ -142,6 +142,10 @@ def _check_upgrade_schema(
     has_identity = any(row["table"] == "_dataset_identity" for row in observed)
     if not has_identity:
         expected = [row for row in expected if row["table"] != "_dataset_identity"]
+    # The tuner schema is one migration step: wholly absent or wholly present.
+    present = [row for row in observed if row in tuning_objects]
+    if present and len(present) != len(tuning_objects):
+        raise _upgrade_refused("incomplete profile tuner schema")
     historical_objects = [
         row
         for row in observed
