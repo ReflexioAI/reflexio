@@ -110,9 +110,14 @@ def test_full_save_preserves_eligibility_across_versions(
     }
     current = {"storage_config": None, "llm_config": {"should_run_model_name": False}}
     session = mock_session.return_value
+    current_legacy_view = {
+        **legacy,
+        "llm_config": {"should_run_model_name": "openai/current-dormant"},
+    }
     session.request.side_effect = [
         _json_response(current if rollback else legacy),
-        _json_response(legacy if rollback else current),
+        _json_response(current_legacy_view if rollback else current),
+        *([] if rollback else [_json_response(current_legacy_view)]),
         _json_response({"success": True}),
     ]
     client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
@@ -122,30 +127,26 @@ def test_full_save_preserves_eligibility_across_versions(
         config.llm_config = None
 
     assert client.set_config(config)["success"]
-    read, probe, write = session.request.call_args_list
-    assert [call.args[0] for call in (read, probe, write)] == ["GET", "GET", "POST"]
+    read, probe, *writes = session.request.call_args_list
     assert "Reflexio-Config-Format" in read.kwargs["headers"]
     assert "Reflexio-Config-Format" in probe.kwargs["headers"]
-    payload = write.kwargs["json"]
-    assert payload["profile_window_size"] == 25
     if rollback:
-        assert "Reflexio-Config-Format" not in write.kwargs["headers"]
-        assert payload["skip_should_run_check"] is True
-        assert payload["llm_config"]["should_run_model_name"] == "openai/dormant"
-        if clear_models:
-            assert payload["llm_config"] == {
-                "should_run_model_name": "openai/dormant",
-                "evaluation_model_name": None,
-            }
+        (write,) = writes
     else:
-        assert (
-            write.kwargs["headers"]["Reflexio-Config-Format"] == "eligibility-selector"
-        )
-        assert "skip_should_run_check" not in payload
-        if clear_models:
-            assert payload["llm_config"] is None
-        else:
-            assert payload["llm_config"]["should_run_model_name"] is False
+        refresh, write = writes
+        assert refresh.args[0] == "GET"
+        assert "Reflexio-Config-Format" not in refresh.kwargs["headers"]
+    assert write.args[0] == "POST"
+    assert "Reflexio-Config-Format" not in write.kwargs["headers"]
+    payload = write.kwargs["json"]
+    assert payload["skip_should_run_check"] is True
+    assert payload["profile_window_size"] == 25
+    assert payload["llm_config"]["should_run_model_name"] == "openai/current-dormant"
+    if clear_models:
+        assert payload["llm_config"] == {
+            "should_run_model_name": "openai/current-dormant",
+            "evaluation_model_name": None,
+        }
 
 
 @patch("reflexio.client.client.httpx.Client")

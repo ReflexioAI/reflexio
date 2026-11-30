@@ -137,8 +137,11 @@ def test_legacy_http_settings_roundtrip_keeps_and_can_restore_a_dormant_model(
         cache.clear_reflexio_cache()
 
 
+@pytest.mark.parametrize(
+    "legacy_writer", [False, True], ids=["upgraded-writer", "legacy-writer"]
+)
 def test_sdk_save_after_upgrade_preserves_the_current_dormant_model(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, legacy_writer
 ):
     org = "eligibility-format-upgrade"
     storage = LocalFileConfigStorage(org, base_dir=str(tmp_path))
@@ -168,6 +171,15 @@ def test_sdk_save_after_upgrade_preserves_the_current_dormant_model(
                         for key, value in headers.items()
                         if key.lower() != "reflexio-config-format"
                     }
+                if legacy_writer and method == "POST":
+                    # The predecessor can receive this save after the probe
+                    # already reached the current server. It cannot decode
+                    # a boolean selector or a missing bypass on a full save.
+                    payload = kwargs["json"]
+                    assert payload["skip_should_run_check"] is True
+                    assert isinstance(
+                        payload["llm_config"]["should_run_model_name"], str
+                    )
                 kwargs.pop("timeout", None)
                 return server.request(method, url, **kwargs)
 

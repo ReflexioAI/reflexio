@@ -12,7 +12,7 @@ from urllib.parse import urljoin
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, PrivateAttr, ValidationError
 
 from reflexio.defaults import DEFAULT_AGENT_VERSION
 from reflexio.http_tls import tls_verify_from_env
@@ -172,6 +172,7 @@ class OfflineTunerConfigResponse(BaseModel):
 
 
 class ConfigResponse(Config):
+    _legacy_settings_origin: str | None = PrivateAttr(default=None)
     offline_tuner_config: OfflineTunerConfigResponse | None = None
     model_config = ConfigDict(extra="allow")
 
@@ -1794,15 +1795,27 @@ class ReflexioClient:
         # Probe before saving because a server can change at the same URL.
         # Current servers need the selector payload so they retain omitted
         # eligibility and the dormant route under their own write lock.
-        return self._write_settings(
-            "/api/set_config", payload, self._probe_settings_format()
-        )
+        snapshot = self._probe_settings_format()
+        if (
+            snapshot is None
+            and isinstance(config, ConfigResponse)
+            and config._legacy_settings_origin == self.base_url
+        ):
+            # A previous read at this address saw a legacy replica. Obtain
+            # the compatible view from the live server so either writer can
+            # accept the request without reviving an older dormant route.
+            snapshot = self._probe_settings_format(selector=False)
+        return self._write_settings("/api/set_config", payload, snapshot)
 
-    def _probe_settings_format(self) -> LegacyEligibilitySnapshot | None:
+    def _probe_settings_format(
+        self, *, selector: bool = True
+    ) -> LegacyEligibilitySnapshot | None:
         response = self._make_request(
             "GET",
             "/api/get_config",
-            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT}
+            if selector
+            else None,
         )
         _, snapshot = canonical_eligibility_response(response)
         return snapshot
@@ -1911,8 +1924,11 @@ class ReflexioClient:
             "/api/get_config",
             headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
         )
-        payload, _ = canonical_eligibility_response(response)
-        return ConfigResponse.model_validate(payload)
+        payload, legacy = canonical_eligibility_response(response)
+        config = ConfigResponse.model_validate(payload)
+        if legacy is not None:
+            config._legacy_settings_origin = self.base_url
+        return config
 
     def invalidate_cache(self, org_id: str | None = None) -> dict:
         """Explicitly evict the server-side per-org Reflexio cache entry.
