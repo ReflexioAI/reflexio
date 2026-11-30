@@ -19,6 +19,7 @@ import json
 from collections.abc import Mapping, Sequence, Set
 from typing import Any, TypedDict
 
+from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.server.services.offline_tuner.profile.method import (
     VERSION,
     ProfileTuningPacket,
@@ -148,9 +149,12 @@ def build_profile_tuning_input(
                 "source_session_id": row["session_id"],
             }
         )
-    # Only the canonical payload fields; derived fields are not profile content.
-    stored = {key: native[key] for key in PAYLOAD_FIELDS if key in native}
-    stored["source"] = stored.get("source") or ""
+    # A detached canonical payload: equivalent rows hash alike, and derived
+    # fields (embedding, expanded terms) are not profile content.
+    stored = UserProfile.model_validate(
+        {key: native[key] for key in PAYLOAD_FIELDS if key in native}
+    ).model_dump(mode="json", include=set(PAYLOAD_FIELDS))
+    stored["source"] = stored["source"] or ""
     packet = ProfileTuningPacket.model_validate(
         {
             "packet_id": identity,

@@ -135,3 +135,20 @@ def test_roles_are_hashed_lowercase() -> None:
 
     assert selected is not None
     assert selected.packet == _selected().packet
+
+
+def test_omitted_optional_fields_match_explicit_nulls() -> None:
+    native = {key: value for key, value in NATIVE.items() if value is not None}
+    selected = _build(native=native)
+
+    assert selected is not None
+    assert selected.packet == _selected().packet
+
+
+def test_packet_is_detached_from_the_caller_payload() -> None:
+    native = copy.deepcopy(NATIVE)
+    selected = _build(native=native)
+    native["tags"].append("later")
+
+    assert selected is not None
+    assert selected.packet == _selected().packet
