@@ -5,6 +5,9 @@ from dataclasses import replace
 
 import pytest
 
+from reflexio.server.services.offline_tuner.evidence.open_world_models import (
+    PROCEDURAL_BUNDLE_QUALIFICATION,
+)
 from reflexio.server.services.offline_tuner.evidence.shared_compaction_checkpoint import (
     PROTOCOL,
     PROTOCOL_KEY,
@@ -47,7 +50,12 @@ def test_qualification_keeps_v1_storage_authority_explicit(runtime):
     assert not legacy.is_v2
     assert current.is_v2
     assert legacy.diagnostic == current.diagnostic
-    assert legacy.proposal == current.proposal
+    assert (
+        replace(
+            legacy.proposal, qualification_suite_version=PROCEDURAL_BUNDLE_QUALIFICATION
+        )
+        == current.proposal
+    )
     assert legacy.qualification_receipt == current.qualification_receipt
 
 

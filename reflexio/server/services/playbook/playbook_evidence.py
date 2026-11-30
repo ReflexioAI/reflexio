@@ -15,7 +15,6 @@ extraction prompt and the second-pass reviewer.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -24,6 +23,9 @@ from pydantic import BaseModel
 from reflexio.server.prompt.prompt_manager import PromptManager
 from reflexio.server.services.extraction.overflow_presentation import (
     current_overflow_presentation,
+)
+from reflexio.server.services.playbook.evidence_labels import (
+    contains_call_local_turn_ref as contains_call_local_turn_ref,
 )
 from reflexio.server.services.playbook.playbook_service_utils import (
     PlaybookEvidenceSource,
@@ -60,28 +62,6 @@ def _is_direct_user_preference_source(source: PlaybookEvidenceSource) -> bool:
     restating what it believes the user wants is not independent evidence.
     """
     return source.role.strip().casefold() == "user"
-
-
-def contains_call_local_turn_ref(*values: str | None) -> bool:
-    """Return whether persisted prose contains a call-local turn label.
-
-    Turn labels (``T#``), bracketed candidate labels (``[C#]``), and reviewer
-    evidence labels (``C#-E#``), including bracketed/parenthesized shorthand
-    citations such as ``(E1, E3)``, are meaningful only inside one prompt call.
-    A persisted trigger, rationale, or instruction must remain self-contained.
-    Bare ``C#`` or ``E#`` may be a real product/code identifier and is not rejected.
-    Citation syntax is recognized; the meaning of every bare identifier is not.
-    """
-    prose = " ".join(value for value in values if value)
-    return (
-        re.search(
-            r"\bT\d+\b|\bC\d+-E\d+\b|\[C\d+\]"
-            r"|(?<!\w)[\[(]\s*E\d+(?:\s*(?:,|/|and)\s*E\d+)*\s*[\])]",
-            prose,
-            flags=re.IGNORECASE,
-        )
-        is not None
-    )
 
 
 def resolve_verbatim_source_span(

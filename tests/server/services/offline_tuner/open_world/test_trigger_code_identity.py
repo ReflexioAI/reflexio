@@ -40,6 +40,26 @@ _EXPECTED_DEPENDENCIES = (
     ("revision", "reflexio.server.services.playbook", "revision.py"),
     ("canonical_publication", "reflexio.server.services.playbook", "publication.py"),
     (
+        "procedural_bundle_validation",
+        "reflexio.server.services.offline_tuner",
+        "procedural_bundle.py",
+    ),
+    (
+        "procedural_bundle_codec",
+        "reflexio.server.services.playbook.procedural",
+        "codec.py",
+    ),
+    (
+        "procedural_bundle_models",
+        "reflexio.server.services.playbook.procedural",
+        "models.py",
+    ),
+    (
+        "procedural_evidence_labels",
+        "reflexio.server.services.playbook",
+        "evidence_labels.py",
+    ),
+    (
         "canonical_manifests",
         "reflexio.server.services.offline_tuner.evidence",
         "manifests.py",
