@@ -105,7 +105,9 @@ assert selected.exists() and selected.read_text() == ''
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_inference_settings_in_developer_dotenv_do_not_leak(tmp_path: Path, legacy: bool):
+def test_inference_settings_in_developer_dotenv_do_not_leak(
+    tmp_path: Path, legacy: bool
+):
     project = Path(__file__).resolve().parents[1]
     developer_env = tmp_path / ".env"
     developer_contents = (
