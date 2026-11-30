@@ -508,6 +508,7 @@ def create_app(  # noqa: C901
         gc_scheduler = None
         durable_learning_scheduler = None
         aggregation_scheduler = None
+        local_tuner_scheduler = None
         started_caps: list = []
         if capabilities is None:
             from reflexio.server.usage_metrics import (
@@ -583,6 +584,16 @@ def create_app(  # noqa: C901
                             "bootstrap context is unavailable",
                             exc_info=True,
                         )
+                    # Mounted with the local routes: the offline tuners' daily
+                    # turn and history retention. Each tick reads the saved
+                    # switch first, so this costs nothing while it is off.
+                    from reflexio.server.services.local_offline_tuner.scheduler import (
+                        start_local_offline_tuner_scheduler,
+                    )
+
+                    local_tuner_scheduler = start_local_offline_tuner_scheduler(
+                        bootstrap_org_id
+                    )
             if capabilities is not None:
                 ctx = (
                     app_context_factory()
@@ -639,6 +650,7 @@ def create_app(  # noqa: C901
                 gc_scheduler,
                 durable_learning_scheduler,
                 aggregation_scheduler,
+                local_tuner_scheduler,
             ):
                 if sched is not None:
                     sched.stop()

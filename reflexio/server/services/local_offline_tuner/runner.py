@@ -28,7 +28,7 @@ Entry points:
 ``begin_local_playbook_attempt`` / ``finish_local_playbook_attempt`` are the two
 halves the run-now route calls (fast half in the request, paid half in the
 background). ``run_local_offline_tuner_once`` runs both in one call; it is the
-hook the daily scheduler calls.
+hook the daily scheduler (``scheduler.py``) calls.
 
 Nothing here reads the environment or names a provider, host or model. The
 generation model comes from the org config through the shared resolver, so any
@@ -302,6 +302,22 @@ def _switch(context: LocalTunerContext) -> OfflineTunerSwitchConfigurator:
     if not callable(getattr(configurator, "get_offline_tuner_config", None)):
         raise LocalTunerRefusedError("tuner_not_composed")
     return cast(OfflineTunerSwitchConfigurator, configurator)
+
+
+def offline_tuner_enabled(context: LocalTunerContext) -> bool:
+    """Whether the saved switch is on; a context with no switch reads as off.
+
+    Args:
+        context (LocalTunerContext): The org's request context.
+
+    Returns:
+        bool: The saved switch value.
+    """
+    try:
+        switch = _switch(context)
+    except LocalTunerRefusedError:
+        return False
+    return switch.get_offline_tuner_config(read_saved=True).enabled
 
 
 def _status_reads(storage: Any) -> OpenWorldTunerStatusReads:
@@ -655,8 +671,9 @@ def run_local_offline_tuner_once(
     """Take one playbook's turn, start to finish, on the caller's thread.
 
     The daily scheduler's entry point. A refusal is returned rather than
-    raised, because a scheduler has no caller to answer; a scheduler drains
-    the day by calling this until the outcome is ``queue_empty`` or refused.
+    raised, because a scheduler has no caller to answer. The scheduler calls
+    this once per tick, so today's queue drains across ticks until the outcome
+    is ``queue_empty``.
 
     Args:
         context (LocalTunerContext): The org's request context.
@@ -702,10 +719,7 @@ def local_offline_tuner_status(
     Returns:
         LocalTunerStatus: The status read model.
     """
-    try:
-        enabled = _switch(context).get_offline_tuner_config(read_saved=True).enabled
-    except LocalTunerRefusedError:
-        enabled = False
+    enabled = offline_tuner_enabled(context)
     storage = context.storage
     try:
         reads = _status_reads(storage)
@@ -753,6 +767,7 @@ __all__ = [
     "begin_local_playbook_attempt",
     "finish_local_playbook_attempt",
     "local_offline_tuner_status",
+    "offline_tuner_enabled",
     "outcome_label",
     "run_local_offline_tuner_once",
 ]

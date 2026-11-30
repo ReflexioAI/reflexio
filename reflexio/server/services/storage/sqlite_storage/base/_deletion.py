@@ -8,8 +8,15 @@ Peeled verbatim from ``_base.py`` (Tier-1 storage decomposition). Composed into
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 from typing import Any
 
+from reflexio.server.services.offline_tuner.evidence.open_world_policy import (
+    PRODUCTION_OPEN_WORLD_POLICY,
+)
+from reflexio.server.services.offline_tuner.open_world_records import (
+    OPEN_WORLD_EVIDENCE_OPTIMIZER_KIND,
+)
 from reflexio.server.services.storage.retention import (
     OPTIMIZATION_HISTORY_TABLES,
     RETENTION_CASCADES,
@@ -22,6 +29,69 @@ from reflexio.server.services.storage.retention_mixin import (
 )
 
 from .._base import SQLiteStorageBase
+
+#: A successor in one of these states has been replaced or reclaimed, so its
+#: publication record no longer describes a version anything serves.
+_TOMBSTONE_PLAYBOOK_STATUSES = ("superseded", "merged", "expired")
+
+#: Open-world job graphs the age pass may delete. Every hold is a reason the
+#: graph is still READ, and each is checked inside the deleting transaction:
+#:
+#: * not terminal, a live lease, or mid-publication -- an attempt still owns it;
+#: * an unconsumed publication claim -- a publisher may still commit through it;
+#: * a deployment lifecycle published inside the evidence policy's historical
+#:   window -- INV-2: ``incumbent_published_at`` reads it as the attribution
+#:   bound, and answers ``None`` only once the scan cannot reach that far
+#:   (``attempt_driver.resolve_incumbent_published_at``);
+#: * a publication whose successor is still a non-tombstone playbook -- that
+#:   version's provenance, and the predecessor projection its next publication
+#:   copies from its lifecycle. Read from the publication result, which every
+#:   publication writes (a lifecycle's provisional result names the same
+#:   successor in the same transaction).
+#:
+#: Times come from the database clock, as the capacity pass reads them, never
+#: from the caller's cutoff.
+_RECLAIMABLE_OPEN_WORLD_JOBS_SQL = f"""
+WITH clock(now) AS (SELECT CAST(strftime('%s', 'now') AS INTEGER))
+SELECT jobs.job_id
+FROM playbook_optimization_jobs AS jobs, clock
+WHERE jobs.optimizer_kind = :optimizer_kind
+  AND jobs.status IN ('completed', 'failed', 'skipped')
+  AND jobs.updated_at < :older_than
+  AND (jobs.lease_expires_at IS NULL OR jobs.lease_expires_at <= clock.now)
+  AND (jobs.stage IS NULL OR jobs.stage <> 'publishing')
+  AND NOT EXISTS (
+      SELECT 1 FROM user_playbook_publication_claims AS claims
+      WHERE claims.job_id = jobs.job_id AND claims.consumed = 0
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM user_playbook_deployment_lifecycles AS lifecycles
+      WHERE lifecycles.job_id = jobs.job_id
+        AND lifecycles.published_at > clock.now - :attribution_window
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM user_playbook_publication_results AS results
+      JOIN user_playbooks AS successor
+        ON successor.user_playbook_id = results.successor_user_playbook_id
+      WHERE results.job_id = jobs.job_id
+        AND (successor.status IS NULL
+             OR successor.status NOT IN {_TOMBSTONE_PLAYBOOK_STATUSES!r})
+  )
+ORDER BY jobs.updated_at, jobs.job_id
+LIMIT :limit
+"""
+
+#: Day-keyed sweep records older than the cutoff day. Only today's rows feed
+#: the queue; older ones are status history.
+_EXPIRED_SWEEP_PROGRESS_SQL = """
+DELETE FROM open_world_sweep_progress
+WHERE rowid IN (
+    SELECT rowid FROM open_world_sweep_progress
+    WHERE progress_day < :cutoff_day
+    ORDER BY progress_day, user_playbook_id
+    LIMIT :limit
+)
+"""
 
 
 class SQLiteDeletionMixin:
@@ -97,6 +167,61 @@ class SQLiteDeletionMixin:
                 self._retention_delete_dependencies(target, keys)
                 self._retention_delete_target_rows(target, keys)
             return physical_rows
+
+    @SQLiteStorageBase.handle_exceptions
+    def _retention_gc_retired_optimization_jobs(
+        self,
+        *,
+        older_than_epoch: int,
+        stale_before_epoch: int,
+        limit: int,
+    ) -> int:
+        """Delete aged, unreferenced open-world job graphs and sweep records.
+
+        The local install's history retention: the capacity pass skips
+        open-world jobs, so without this their graphs (job, evidence-bundle
+        and decision artifacts, invocations, compactions, lifecycle,
+        publication rows, events) are never reclaimed. Eligibility is
+        ``_RECLAIMABLE_OPEN_WORLD_JOBS_SQL``; dependents go by foreign-key
+        cascade, plus the three history tables that carry none.
+
+        Unfinished jobs are never touched here, live lease or not: a stranded
+        attempt is terminalized by the next freeze of its target, and only
+        then ages out.
+
+        Args:
+            older_than_epoch (int): Terminal jobs last updated before this,
+                and sweep records of earlier UTC days, are eligible.
+            stale_before_epoch (int): Unused; there is no staging to abandon.
+            limit (int): Most job graphs, and most sweep records, per call.
+
+        Returns:
+            int: Job graphs plus sweep records deleted.
+        """
+        del stale_before_epoch
+        cutoff_day = datetime.fromtimestamp(older_than_epoch, tz=UTC).date().isoformat()
+        with self.commit_scope():
+            job_ids = [
+                int(row["job_id"])
+                for row in self.conn.execute(
+                    _RECLAIMABLE_OPEN_WORLD_JOBS_SQL,
+                    {
+                        "optimizer_kind": OPEN_WORLD_EVIDENCE_OPTIMIZER_KIND,
+                        "older_than": older_than_epoch,
+                        "attribution_window": int(
+                            PRODUCTION_OPEN_WORLD_POLICY.historical_window_seconds
+                        ),
+                        "limit": limit,
+                    },
+                ).fetchall()
+            ]
+            self._delete_optimizer_rows_for_job_ids(job_ids)
+            self._delete_in_chunks("playbook_optimization_jobs", "job_id", job_ids)
+            progress = self.conn.execute(
+                _EXPIRED_SWEEP_PROGRESS_SQL,
+                {"cutoff_day": cutoff_day, "limit": limit},
+            )
+            return len(job_ids) + max(0, progress.rowcount)
 
     @SQLiteStorageBase.handle_exceptions
     def _retention_select_oldest_keys(
