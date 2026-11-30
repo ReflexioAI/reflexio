@@ -99,11 +99,8 @@ def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset, ro
 
 
 @pytest.mark.parametrize("clear_models", [False, True])
-@pytest.mark.parametrize("rollback", [True, False], ids=["rollback", "upgrade"])
 @patch("reflexio.client.client.httpx.Client")
-def test_full_save_preserves_eligibility_across_versions(
-    mock_session, clear_models, rollback
-):
+def test_full_save_preserves_eligibility_after_rollback(mock_session, clear_models):
     legacy = {
         "storage_config": None,
         "llm_config": {"should_run_model_name": "openai/dormant"},
@@ -116,9 +113,8 @@ def test_full_save_preserves_eligibility_across_versions(
         "llm_config": {"should_run_model_name": "openai/current-dormant"},
     }
     session.request.side_effect = [
-        _json_response(current if rollback else legacy),
-        _json_response(current_legacy_view if rollback else current),
-        *([] if rollback else [_json_response(current_legacy_view)]),
+        _json_response(current),
+        _json_response(current_legacy_view),
         _json_response({"success": True}),
     ]
     client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
@@ -128,15 +124,9 @@ def test_full_save_preserves_eligibility_across_versions(
         config.llm_config = None
 
     assert client.set_config(config)["success"]
-    read, probe, *writes = session.request.call_args_list
+    read, probe, write = session.request.call_args_list
     assert "Reflexio-Config-Format" in read.kwargs["headers"]
     assert "Reflexio-Config-Format" in probe.kwargs["headers"]
-    if rollback:
-        (write,) = writes
-    else:
-        refresh, write = writes
-        assert refresh.args[0] == "GET"
-        assert "Reflexio-Config-Format" not in refresh.kwargs["headers"]
     assert write.args[0] == "POST"
     assert "Reflexio-Config-Format" not in write.kwargs["headers"]
     payload = write.kwargs["json"]
@@ -150,8 +140,9 @@ def test_full_save_preserves_eligibility_across_versions(
         }
 
 
+@pytest.mark.parametrize("legacy_bypass", [False, True], ids=["disagrees", "dormant"])
 @patch("reflexio.client.client.httpx.Client")
-def test_mixed_save_refuses_a_legacy_view_with_different_eligibility(mock_session):
+def test_mixed_save_refuses_unverifiable_eligibility(mock_session, legacy_bypass):
     legacy = {
         "storage_config": None,
         "llm_config": {"should_run_model_name": "openai/dormant"},
@@ -162,18 +153,44 @@ def test_mixed_save_refuses_a_legacy_view_with_different_eligibility(mock_sessio
     session.request.side_effect = [
         _json_response(legacy),
         _json_response(current),
-        _json_response({**legacy, "skip_should_run_check": False}),
+        _json_response({**legacy, "skip_should_run_check": legacy_bypass}),
     ]
     client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
     config = client.get_config()
     config.llm_config = None
 
-    with pytest.raises(ReflexioAPIError, match="Replicas disagree"):
+    with pytest.raises(ReflexioAPIError, match="Reload settings after the upgrade"):
         client.set_config(config)
 
     assert [request.args[0] for request in session.request.call_args_list] == [
         "GET"
     ] * 3
+
+
+@patch("reflexio.client.client.httpx.Client")
+def test_mixed_save_accepts_agreeing_active_eligibility(mock_session):
+    current = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": "openai/active"},
+    }
+    legacy = {**current, "skip_should_run_check": False}
+    session = mock_session.return_value
+    session.request.side_effect = [
+        _json_response(legacy),
+        _json_response(current),
+        _json_response(legacy),
+        _json_response({"success": True}),
+    ]
+    client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
+    config = client.get_config()
+    config.profile_window_size = 25
+
+    assert client.set_config(config)["success"]
+    write = session.request.call_args
+    assert write.args[0] == "POST"
+    assert "Reflexio-Config-Format" not in write.kwargs["headers"]
+    assert write.kwargs["json"]["skip_should_run_check"] is False
+    assert write.kwargs["json"]["profile_window_size"] == 25
 
 
 @patch("reflexio.client.client.httpx.Client")

@@ -1787,9 +1787,11 @@ use the connected server's format. Before each full save the SDK checks the
 server format again, including after an upgrade or rollback at the same URL.
 If the earlier read saw a legacy replica and the probe sees a current
 replica, the SDK fetches a fresh legacy view so either replica can receive
-the save. When the two reads disagree on eligibility, the client stops before
-writing so the caller can retry after convergence. Selector-format saves
-retain omitted eligibility using the server's saved state at write time. In the legacy format, clearing other
+the save when both views agree on eligibility and the legacy write carries no
+dormant model. If the views disagree or the dormant model cannot be verified,
+the client stops before writing. Reload settings after the upgrade and retry
+the save. Selector-format saves retain omitted eligibility using the server's
+saved state at write time. In the legacy format, clearing other
 model overrides during a bypass keeps the
 dormant route from the format read, as does a bypass PATCH. A headerless
 legacy full replacement with no LLM settings uses the enabled default when

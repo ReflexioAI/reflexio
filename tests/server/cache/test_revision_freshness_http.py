@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from reflexio.client import ReflexioClient
+from reflexio.client.client import ReflexioAPIError
 from reflexio.models.config_schema import Config, LLMConfig, StorageConfigSQLite
 from reflexio.server.auth import default_get_org_id
 from reflexio.server.cache import reflexio_cache as cache
@@ -137,11 +138,8 @@ def test_legacy_http_settings_roundtrip_keeps_and_can_restore_a_dormant_model(
         cache.clear_reflexio_cache()
 
 
-@pytest.mark.parametrize(
-    "legacy_writer", [False, True], ids=["upgraded-writer", "legacy-writer"]
-)
 def test_sdk_save_after_upgrade_preserves_the_current_dormant_model(
-    tmp_path, monkeypatch, legacy_writer
+    tmp_path, monkeypatch
 ):
     org = "eligibility-format-upgrade"
     storage = LocalFileConfigStorage(org, base_dir=str(tmp_path))
@@ -171,15 +169,6 @@ def test_sdk_save_after_upgrade_preserves_the_current_dormant_model(
                         for key, value in headers.items()
                         if key.lower() != "reflexio-config-format"
                     }
-                if legacy_writer and method == "POST":
-                    # The predecessor can receive this save after the probe
-                    # already reached the current server. It cannot decode
-                    # a boolean selector or a missing bypass on a full save.
-                    payload = kwargs["json"]
-                    assert payload["skip_should_run_check"] is True
-                    assert isinstance(
-                        payload["llm_config"]["should_run_model_name"], str
-                    )
                 kwargs.pop("timeout", None)
                 return server.request(method, url, **kwargs)
 
@@ -203,7 +192,15 @@ def test_sdk_save_after_upgrade_preserves_the_current_dormant_model(
                 },
             ).json()["success"]
             config.profile_window_size = 25
-            assert sdk.set_config(config)["success"]
+            with pytest.raises(
+                ReflexioAPIError, match="Reload settings after the upgrade"
+            ):
+                sdk.set_config(config)
+            assert server.get("/api/get_config").json()["profile_window_size"] != 25
+
+            refreshed = sdk.get_config()
+            refreshed.profile_window_size = 25
+            assert sdk.set_config(refreshed)["success"]
 
             saved = server.get("/api/get_config").json()
             assert saved["profile_window_size"] == 25

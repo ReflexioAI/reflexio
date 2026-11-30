@@ -1801,18 +1801,20 @@ class ReflexioClient:
             and isinstance(config, ConfigResponse)
             and config._legacy_settings_origin == self.base_url
         ):
-            # A previous read at this address saw a legacy replica. Obtain
-            # the compatible view from the live server so either writer can
-            # accept the request without reviving an older dormant route.
+            # The legacy bypass payload carries a dormant model. A selector
+            # response hides it, so even identical selectors cannot establish
+            # that a subsequent legacy response contains the same model.
             legacy, snapshot = self._read_settings(selector=False)
             current_models = current.get("llm_config") or {}
             legacy_models = legacy.get("llm_config") or {}
-            if snapshot is not None and current_models.get(
-                "should_run_model_name"
-            ) != legacy_models.get("should_run_model_name"):
+            if snapshot is not None and (
+                snapshot.encode_save(payload)["skip_should_run_check"]
+                or current_models.get("should_run_model_name")
+                != legacy_models.get("should_run_model_name")
+            ):
                 raise ReflexioAPIError(
-                    "Replicas disagree on extraction eligibility. Retry the settings save "
-                    "after the server settings converge."
+                    "Cannot verify the extraction eligibility settings across server "
+                    "formats. Reload settings after the upgrade and retry the save."
                 )
         return self._write_settings("/api/set_config", payload, snapshot)
 
