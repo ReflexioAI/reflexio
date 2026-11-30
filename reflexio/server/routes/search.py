@@ -61,6 +61,7 @@ from reflexio.server.services.search_exposure import (
     SearchExposureBatch,
     issue_search_exposure_receipts,
     record_search_exposures,
+    search_exposure_caller,
     validate_search_exposure_batch,
 )
 from reflexio.server.services.search_metering_worker import enqueue_search_metering
@@ -285,7 +286,7 @@ def search_user_playbooks_endpoint(
             msg=response.msg,
             experiment=assignment,
         )
-        if caller_type == "production_agent":
+        if search_exposure_caller(caller_type):
             batch = SearchExposureBatch(
                 org_id=org_id,
                 request_id=payload.request_id,
@@ -536,7 +537,7 @@ def unified_search_endpoint(
             )
         search_runtime.checkpoint()
         search_runtime.set_outcome(resp.success)
-        if caller_type == "production_agent":
+        if search_exposure_caller(caller_type):
             exposure_batch = SearchExposureBatch(
                 org_id=org_id,
                 request_id=payload.request_id,

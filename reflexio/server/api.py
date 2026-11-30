@@ -305,6 +305,34 @@ def _resolve_lifespan_org_id(get_org_id: Callable[..., str] | None) -> str:
         return default_get_org_id()
 
 
+def _install_local_exposure_receipts() -> None:
+    """Receipt every local search so a publish can record what it served.
+
+    The offline tuner's evidence is the exposure a publish records from a
+    receipt its search returned. A local app classifies every caller as
+    ``internal``, so the issuer is told to receipt every caller; the receipt
+    binds the single local project. A composition that already registered
+    its own issuer or exposure recorder owns exposure and is left alone.
+    """
+    from reflexio.server.extensions import get_service, register_service
+    from reflexio.server.services.offline_tuner.exposure_receipts import (
+        ExposureReceiptIssuer,
+    )
+    from reflexio.server.services.search_exposure import (
+        SEARCH_EXPOSURE_RECEIPT_ISSUER,
+        SEARCH_EXPOSURE_RECORDER,
+    )
+
+    if (
+        get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER) is None
+        and get_service(SEARCH_EXPOSURE_RECORDER) is None
+    ):
+        register_service(
+            SEARCH_EXPOSURE_RECEIPT_ISSUER,
+            ExposureReceiptIssuer(issues_for_every_caller=True),
+        )
+
+
 def _wire_capabilities(
     app: FastAPI,
     capabilities: "CapabilityRegistry | None",
@@ -737,6 +765,7 @@ def create_app(  # noqa: C901
             from reflexio.server.routes import offline_tuner
 
             app.include_router(offline_tuner.router)
+            _install_local_exposure_receipts()
 
     # Include additional routers
     for router in additional_routers or []:

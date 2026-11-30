@@ -26,6 +26,8 @@ from fastapi import (
 )
 
 from reflexio.models.api_schema.offline_tuner_schema import (
+    OfflineTunerConfigRequest,
+    OfflineTunerConfigResponse,
     OfflineTunerRunningAttempt,
     OfflineTunerRunRequest,
     OfflineTunerRunResponse,
@@ -38,6 +40,7 @@ from reflexio.server.auth import default_get_org_id
 from reflexio.server.cache import reflexio_cache
 from reflexio.server.middleware import backstop_for
 from reflexio.server.services.local_offline_tuner import runner
+from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +189,37 @@ def get_offline_tuner_status(
             remaining_today=read.remaining_today,
             recent=[_tick(record) for record in read.recent],
         ),
+    )
+
+
+@router.put("/config", response_model=OfflineTunerConfigResponse)
+def set_offline_tuner_switch(
+    body: OfflineTunerConfigRequest,
+    context: RequestContext = Depends(get_local_tuner_context),  # noqa: B008
+) -> OfflineTunerConfigResponse:
+    """Turn every offline tuner on or off.
+
+    Turning it off also stops a run already in flight before its next model
+    call, because each dispatch re-reads the saved switch.
+
+    Args:
+        body (OfflineTunerConfigRequest): The new switch value.
+        context (RequestContext): The org's request context.
+
+    Returns:
+        OfflineTunerConfigResponse: The switch as saved.
+
+    Raises:
+        HTTPException: 409 ``tuner_not_composed`` when this app's configurator
+            has no offline-tuner switch.
+    """
+    configurator = context.configurator
+    setter = getattr(configurator, "set_offline_tuner_config", None)
+    if not callable(setter):
+        raise _refusal(runner.LocalTunerRefusedError("tuner_not_composed"))
+    setter(OfflineTunerConfig(enabled=body.enabled))
+    return OfflineTunerConfigResponse(
+        enabled=configurator.get_offline_tuner_config(read_saved=True).enabled
     )
 
 

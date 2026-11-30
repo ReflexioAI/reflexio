@@ -316,13 +316,17 @@ cost improvements; measure those separately.
 
 A local server can revise a user playbook from the sessions it was served in,
 using the same evidence-driven offline tuner as managed Reflexio. It is off by
-default; the switch is saved in `~/.reflexio/configs/offline_tuner_<org>.json`,
+default; turn it on with `PUT /api/offline_tuner/config` and `{"enabled": true}`.
+The switch is saved in `~/.reflexio/configs/offline_tuner_<org>.json`,
 separate from the org config, so clearing learned data does not turn it off.
 When on, `POST /api/offline_tuner/run` with `{"tuner": "playbook"}` tunes the
 next playbook in today's queue: it answers 202 once the evidence is frozen and
 runs the model calls in the background (200 `queue_empty` when every playbook
 already had its turn today; 409 with a `code` when it refuses, for example
 `offline_tuner_disabled`, `attempt_already_running` or `needs_embeddings`).
+Its evidence is what your agent was served: local search results carry an
+`exposure_receipt` on each user playbook, and publishing the turn with that
+receipt in `retrieved_learnings` records the exposure.
 `GET /api/offline_tuner/status` reports the switch, any running attempt, the
 playbooks left today and recent outcomes. Tuning uses the configured generation
 model (an API-key provider or a `local-cli/<host>` route) and needs a working

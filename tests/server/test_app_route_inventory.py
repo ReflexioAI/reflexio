@@ -943,6 +943,15 @@ FULL_ROUTES = [
         ("get_request_context", "default_get_org_id"),
     ),
     (
+        "/api/offline_tuner/config",
+        ("PUT",),
+        "OfflineTunerConfigResponse",
+        None,
+        ("offline_tuner",),
+        "set_offline_tuner_switch",
+        ("get_local_tuner_context", "default_get_org_id"),
+    ),
+    (
         "/api/offline_tuner/run",
         ("POST",),
         "OfflineTunerRunResponse",

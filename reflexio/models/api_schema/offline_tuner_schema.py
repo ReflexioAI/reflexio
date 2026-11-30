@@ -18,6 +18,20 @@ class OfflineTunerRunRequest(BaseModel):
     tuner: OfflineTunerName
 
 
+class OfflineTunerConfigRequest(BaseModel):
+    """The one on/off switch shared by every offline tuner."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
+
+
+class OfflineTunerConfigResponse(BaseModel):
+    """The switch as saved."""
+
+    enabled: bool
+
+
 class OfflineTunerRunResponse(BaseModel):
     """Answer to ``POST /api/offline_tuner/run``.
 

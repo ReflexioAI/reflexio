@@ -226,3 +226,30 @@ def test_an_app_with_capabilities_does_not_mount_the_local_routes() -> None:
     assert "/api/offline_tuner/run" in {
         getattr(route, "path", "") for route in create_app().routes
     }
+
+
+def test_the_config_route_saves_the_shared_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    org_id: str,
+    contexts: list[Any],
+) -> None:
+    model = host_cli(monkeypatch, tmp_path, "claude-code")
+    context = local_context(
+        tmp_path, monkeypatch, org_id, generation_model=model, enabled=False
+    )
+    contexts.append(context)
+    client = _client(context)
+
+    for enabled in (True, False, True):
+        saved = client.put("/api/offline_tuner/config", json={"enabled": enabled})
+        assert saved.status_code == 200, saved.text
+        assert saved.json() == {"enabled": enabled}
+        assert client.get("/api/offline_tuner/status").json()["enabled"] is enabled
+        sidecar = context.configurator.config_storage.offline_tuner_config_file
+        assert f'"enabled":{str(enabled).lower()}' in Path(sidecar).read_text()
+
+    for body in ({}, {"enabled": "yes"}, {"enabled": 1}, {"enabled": True, "x": 1}):
+        rejected = client.put("/api/offline_tuner/config", json=body)
+        assert rejected.status_code == 422, (body, rejected.text)
+    assert context.configurator.get_offline_tuner_config(read_saved=True).enabled

@@ -8,8 +8,12 @@ Description: Local (single-org, single-project) runner for the offline tuners: t
 |------|----------------|
 | `runner.py` | `begin_local_playbook_attempt` / `finish_local_playbook_attempt` (the two halves `POST /api/offline_tuner/run` calls), `run_local_offline_tuner_once` (the daily scheduler's hook) and `local_offline_tuner_status` (`GET /api/offline_tuner/status`) |
 
-The routes live in `server/routes/offline_tuner.py` and are mounted only by an
-app built without enterprise capabilities.
+The routes (`PUT /config`, `POST /run`, `GET /status`) live in
+`server/routes/offline_tuner.py` and are mounted only by an app built without
+enterprise capabilities. That app also registers an `ExposureReceiptIssuer`
+that receipts every caller's search (local callers are all `internal`), bound
+to the single local project, so a publish carrying the receipt records the
+exposure the tuner's queue and evidence read.
 
 ## Purpose
 

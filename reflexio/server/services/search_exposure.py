@@ -27,7 +27,14 @@ MAX_EXPOSURE_EVENTS_PER_BATCH = 100
 
 
 class SearchExposureReceiptIssuer(Protocol):
-    """Issue stateless served-version receipts without persisting exposures."""
+    """Issue stateless served-version receipts without persisting exposures.
+
+    An issuer may carry ``issues_for_every_caller = True`` to widen issuance
+    past ``production_agent`` callers (read with ``getattr``, so issuers that
+    predate it keep their meaning). A local app sets it: there every caller is
+    classified ``internal``, including the coding agent whose searches serve
+    playbooks, and a receipt nobody echoes back on publish records nothing.
+    """
 
     def issue(self, batch: SearchExposureBatch) -> dict[int, str]: ...
 
@@ -35,6 +42,22 @@ class SearchExposureReceiptIssuer(Protocol):
 SEARCH_EXPOSURE_RECEIPT_ISSUER = ServiceKey[SearchExposureReceiptIssuer](
     "search_exposure_receipt_issuer"
 )
+
+
+def search_exposure_caller(caller_type: str) -> bool:
+    """Whether a search by this caller records or receipts what it served.
+
+    Args:
+        caller_type (str): The billing caller classification.
+
+    Returns:
+        bool: True for ``production_agent``, and for every caller when the
+        registered receipt issuer says so.
+    """
+    if caller_type == "production_agent":
+        return True
+    issuer = get_service(SEARCH_EXPOSURE_RECEIPT_ISSUER)
+    return getattr(issuer, "issues_for_every_caller", False) is True
 
 
 def issue_search_exposure_receipts(batch: SearchExposureBatch) -> dict[int, str]:
@@ -548,6 +571,7 @@ __all__ = [
     "MAX_EXPOSURE_EVENTS_PER_BATCH",
     "SEARCH_EXPOSURE_RECORDER",
     "SEARCH_EXPOSURE_RECEIPT_ISSUER",
+    "search_exposure_caller",
     "SearchExposureReceiptIssuer",
     "issue_search_exposure_receipts",
     "ExposureEventWriteResult",
