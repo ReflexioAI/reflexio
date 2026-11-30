@@ -46,8 +46,8 @@ from reflexio.server.services.playbook.rule_evidence.wire import (
     GlobalRuleAudit as Proposal,
 )
 
+from ..procedural_bundle import validate_procedural_bundle_revision
 from .models import AbstainDecision, AcceptDecision, EvidenceDocument
-from .procedural_bundle import validate_procedural_bundle_revision
 from .rule_evidence import (
     diagnostic_population_digest,
     native_rule_evidence_input,

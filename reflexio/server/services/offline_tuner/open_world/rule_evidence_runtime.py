@@ -103,6 +103,7 @@ from ..evidence.open_world_store import (
     OpenWorldEvidenceBundleStore,
     _parse_canonical_bundle,
 )
+from ..procedural_bundle import ProceduralBundleRevisionError
 from .diagnostics import (
     TERMINAL_DIAGNOSTIC_METADATA_KEY,
     build_terminal_failure_diagnostic,
@@ -110,7 +111,6 @@ from .diagnostics import (
     diagnostic_payload,
 )
 from .evidence_documents import RehydratedEvidence
-from .procedural_bundle import ProceduralBundleRevisionError
 from .rule_evidence import (
     EvidenceEditValidation,
     diagnostic_population_digest,

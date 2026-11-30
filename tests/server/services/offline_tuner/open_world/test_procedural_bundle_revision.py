@@ -1,6 +1,6 @@
 import pytest
 
-from reflexio.server.services.offline_tuner.open_world.procedural_bundle import (
+from reflexio.server.services.offline_tuner.procedural_bundle import (
     ProceduralBundleRevisionError,
     validate_procedural_bundle_revision,
 )
@@ -26,10 +26,10 @@ BUNDLE = codec.encode(
 )
 
 
-def edit(original, first, last):
+def edit(original, first, last, replacement="synthetic"):
     entries = {entry["text"].strip(): entry["id"] for entry in catalog(original)}
     return SourceLinkedEdit.model_construct(
-        clause_start=entries[first], clause_end=entries[last]
+        clause_start=entries[first], clause_end=entries[last], replacement=replacement
     )
 
 
@@ -66,8 +66,13 @@ def test_exact_linked_edit_survives_stale_framing():
         hypothesis="synthetic",
         abstention_reason="",
         edits=[
-            edit(original, f"Read {LINK}.", f"Read {LINK}."),
-            edit(original, "# Approval", "# Approval"),
+            edit(
+                original,
+                f"Read {LINK}.",
+                f"Read {LINK}.",
+                f"Read {LINK.replace('#approval', '#authorization')}.",
+            ),
+            edit(original, "# Approval", "# Approval", "# Authorization"),
         ],
     )
     revised = original.replace("#approval)", "#authorization)").replace(
@@ -75,3 +80,29 @@ def test_exact_linked_edit_survives_stale_framing():
     )
     validate_procedural_bundle_revision(original, revised, audit)
     assert codec.read_existing(revised).pages[1].content.startswith("# Authorization")
+
+
+def test_edit_cannot_reassign_reference_content_under_stale_framing():
+    marker = "\n## references/work.md\n\n"
+    new_reference = "Added" + marker + "Original"
+    canonical = codec.encode(
+        Document(
+            name="delivery",
+            pages=[
+                Page(path="SKILL.md", content="A" * 8),
+                Page(path="references/work.md", content=new_reference),
+            ],
+        )
+    )
+    original = canonical.replace("A" * 8 + marker + "Added", "Change.")
+    replacement = "A" * 8 + marker + "Added"
+    revised = original.replace("Change.", replacement)
+    assert revised == canonical
+    assert codec.read_existing(original).pages[1].content == "Original"
+    audit = SourceLinkedAudit(
+        hypothesis="synthetic",
+        abstention_reason="",
+        edits=[edit(original, "Change.", "Change.", replacement)],
+    )
+    with pytest.raises(ProceduralBundleRevisionError, match="moved a page boundary"):
+        validate_procedural_bundle_revision(original, revised, audit)

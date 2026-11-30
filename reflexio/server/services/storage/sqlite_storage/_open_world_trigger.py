@@ -12,6 +12,12 @@ import sqlite3
 from typing import Any, NoReturn
 
 from reflexio.models.structured_output import StrictStructuredOutput
+from reflexio.server.services.offline_tuner.procedural_bundle import (
+    ProceduralBundleRevisionError,
+    validate_procedural_bundle_revision,
+)
+from reflexio.server.services.playbook.procedural.codec import PREFIX
+from reflexio.server.services.playbook.rule_evidence.models import SourceLinkedAudit
 from reflexio.server.services.playbook.rule_evidence.trigger_maintenance import (
     PROFILE,
     TriggerSourceFrame,
@@ -417,6 +423,15 @@ class SQLiteTriggerV2Mixin:
             or payload["content_diff"] != diff
         ):
             rule.integrity("Content result is not its completed source-linked audit")
+        if incumbent["content"].startswith(PREFIX):
+            try:
+                validate_procedural_bundle_revision(
+                    incumbent["content"],
+                    final_content,
+                    SourceLinkedAudit.model_validate(resolved["rule_audit"]),
+                )
+            except ProceduralBundleRevisionError as error:
+                rule.integrity(str(error))
 
     def _authorize_trigger_result_locked(
         self,
