@@ -62,17 +62,22 @@ def test_current_sdk_reads_legacy_bypass_without_exposing_the_old_switch(mock_se
 
 
 @pytest.mark.parametrize("reset", [False, True])
+@pytest.mark.parametrize("rollback", [False, True], ids=["same-format", "rollback"])
 @patch("reflexio.client.client.httpx.Client")
-def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset):
+def test_get_edit_set_uses_the_pre_upgrade_server_format(mock_session, reset, rollback):
     session = mock_session.return_value
+    predecessor = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": "openai/dormant"},
+        "skip_should_run_check": True,
+    }
+    current = {
+        "storage_config": None,
+        "llm_config": {"should_run_model_name": False},
+    }
     session.request.side_effect = [
-        _json_response(
-            {
-                "storage_config": None,
-                "llm_config": {"should_run_model_name": "openai/dormant"},
-                "skip_should_run_check": True,
-            }
-        ),
+        _json_response(current if rollback else predecessor),
+        _json_response(predecessor),
         _json_response({"success": True}),
     ]
     client = ReflexioClient(api_key="test", url_endpoint="http://localhost")
@@ -203,6 +208,7 @@ def test_client_set_config_does_not_send_response_overlay(mock_session_class) ->
     get_payload["offline_tuner_config"] = {"enabled": False}
     mock_session.request.side_effect = [
         _json_response(get_payload),
+        _json_response(get_payload),
         _json_response({"success": True, "msg": "Configuration set successfully"}),
     ]
 
@@ -211,7 +217,7 @@ def test_client_set_config_does_not_send_response_overlay(mock_session_class) ->
     response = client.set_config(config)
 
     assert response == {"success": True, "msg": "Configuration set successfully"}
-    assert mock_session.request.call_count == 2
+    assert mock_session.request.call_count == 3
     args, kwargs = mock_session.request.call_args
     assert args[0] == "POST"
     assert args[1].endswith("/api/set_config")

@@ -183,6 +183,13 @@ class BaseConfigurator(ABC):
         write = None
         if legacy_eligibility:
             config, write = decode_legacy_eligibility_write(config)
+            if config.get("llm_config") is None:
+                # A legacy full replacement with no model block uses the
+                # enabled default. Carry the resolved intent through the
+                # typed persistence entry point without inventing a block.
+                result = Config.model_validate(config)
+                result._normalized_full_settings = True
+                return result
         normalized = preserve_omitted_model_settings(config, saved.llm_config)
         if write is None:
             return normalized
@@ -192,6 +199,8 @@ class BaseConfigurator(ABC):
 
     def normalize_typed_config_payload(self, config: Config) -> Config:
         """Preserve write intent for embedded callers passing a Config instance."""
+        if config._normalized_full_settings:
+            return config
         models = config.llm_config
         if isinstance(models, dict):
             models = LLMConfig.model_validate(models)
