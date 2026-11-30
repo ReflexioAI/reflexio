@@ -519,6 +519,19 @@ class SweepProgressRecord(NamedTuple):
     attempted_at: int
 
 
+class InFlightAttemptRow(NamedTuple):
+    """An open-world attempt that is frozen, leased and not yet terminal.
+
+    Read from the durable job row, never from in-process bookkeeping, so a run
+    started by another process is visible and a crashed run stops matching
+    once its lease lapses. ``started_at`` is the job's creation epoch second.
+    """
+
+    job_id: int
+    user_playbook_id: int
+    started_at: int
+
+
 __all__ = [
     "OPEN_WORLD_ABSTAINED_TERMINAL_OUTCOMES",
     "OPEN_WORLD_ATTEMPT_DECISION_ARTIFACT_KIND",
@@ -528,6 +541,7 @@ __all__ = [
     "OPEN_WORLD_EVIDENCE_ARTIFACT_KIND",
     "OPEN_WORLD_EVIDENCE_OPTIMIZER_KIND",
     "INVOCATION_ERROR_BY_REFUSAL",
+    "InFlightAttemptRow",
     "OnlineSessionMemoRow",
     "OpenWorldInvocationIntegrityError",
     "OpenWorldEvidenceGovernanceError",

@@ -1,0 +1,42 @@
+# /reflexio/server/services/local_offline_tuner
+Description: Local (single-org, single-project) runner for the offline tuners: the shared on/off switch, the no-overlap guard and the run-once hook a scheduler calls.
+
+## Main Entry Points
+
+
+| Path | Responsibility |
+|------|----------------|
+| `runner.py` | `begin_local_playbook_attempt` / `finish_local_playbook_attempt` (the two halves `POST /api/offline_tuner/run` calls), `run_local_offline_tuner_once` (the daily scheduler's hook) and `local_offline_tuner_status` (`GET /api/offline_tuner/status`) |
+
+The routes live in `server/routes/offline_tuner.py` and are mounted only by an
+app built without enterprise capabilities.
+
+## Purpose
+
+
+1. **Gate** - refuse before any model call when the tuner is switched off, an attempt is already running, embeddings are unavailable or the pipeline cannot be composed.
+2. **Choose** - take the head of today's queue (`offline_tuner.sweep_progress`), one playbook per tick, as the hosted sweep does.
+3. **Run** - freeze, complete and publish through `offline_tuner.attempt_driver`, recording one progress row per tick.
+
+## Architecture Pattern
+
+
+```
+POST /api/offline_tuner/run          scheduler (daily)
+        |                                   |
+begin_local_playbook_attempt  <----  run_local_offline_tuner_once
+  switch (saved) -> lock -> in-flight lease read -> build pipeline
+  -> queue head -> embedding preflight -> freeze -> "attempt_frozen"
+        |  (background task)                |
+finish_local_playbook_attempt  <------------+
+  complete under a per-dispatch switch check -> outcome row -> unlock
+```
+
+## Requirements / Problems to Avoid
+
+
+- **One switch, a sidecar file** - `DefaultConfigurator.get_offline_tuner_config()` reads `configs/offline_tuner_<org>.json`, kept out of the org config so clearing data or rewriting the config does not switch tuning off. Missing or invalid reads as off.
+- **Re-read before each dispatch** - `finish_local_playbook_attempt` runs the attempt inside a `completion_io_scope` hook that re-reads the saved switch and refuses the next physical model call once it is off. The hook never alters a request.
+- **Never overlap** - an in-process lock per org and a durable read of any attempt holding a live lease (`load_in_flight_open_world_attempt`). The lease lapses on its own after a crash.
+- **No environment reads, no named provider** - the generation model comes from the org config through `resolve_model_name(ModelRole.GENERATION)`, so API-key providers and `local-cli/<host>` routes on a subscription login both run.
+- **No text-only fallback** - publication embeds the successor, so a run without a working embedding provider is refused (`needs_embeddings`), never degraded.

@@ -13,6 +13,7 @@ from reflexio.server.services.configurator.config_storage import ConfigStorage
 from reflexio.server.services.configurator.local_file_config_storage import (
     LocalFileConfigStorage,
 )
+from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 from reflexio.server.services.storage.sqlite_storage._dataset_path import (
     resolve_sqlite_db_path,
@@ -68,6 +69,9 @@ class DefaultConfigurator(BaseConfigurator):
         StorageConfigSQLite: lambda _: True,  # db_path defaults via env var if None
     }
 
+    #: The switch as last read or saved; loaded on first use.
+    _offline_tuner_config: OfflineTunerConfig | None = None
+
     @classmethod
     def validate_storage_upgrade(
         cls,
@@ -102,6 +106,41 @@ class DefaultConfigurator(BaseConfigurator):
         if base_dir:
             return LocalFileConfigStorage(org_id=org_id, base_dir=base_dir)
         return LocalFileConfigStorage(org_id=org_id)
+
+    def _offline_tuner_store(self) -> LocalFileConfigStorage:
+        storage = self.config_storage
+        if not isinstance(storage, LocalFileConfigStorage):
+            raise TypeError("the offline tuner switch requires local config storage")
+        return storage
+
+    def get_offline_tuner_config(
+        self, *, read_saved: bool = False
+    ) -> OfflineTunerConfig:
+        """Return the one on/off switch shared by every offline tuner.
+
+        Args:
+            read_saved (bool): Re-read the saved file instead of returning the
+                value this configurator last loaded or saved. A run checks the
+                saved value before each model dispatch so a switch turned off
+                elsewhere stops it.
+
+        Returns:
+            OfflineTunerConfig: The switch.
+        """
+        cached = self._offline_tuner_config
+        if read_saved or cached is None:
+            cached = self._offline_tuner_store().load_offline_tuner_config()
+            self._offline_tuner_config = cached
+        return cached
+
+    def set_offline_tuner_config(self, config: OfflineTunerConfig) -> None:
+        """Persist the shared offline-tuner switch.
+
+        Args:
+            config (OfflineTunerConfig): The switch to save.
+        """
+        self._offline_tuner_store().save_offline_tuner_config(config)
+        self._offline_tuner_config = config
 
 
 # ---------------------------------------------------------------------------

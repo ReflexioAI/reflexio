@@ -312,6 +312,22 @@ Rollback uses the previous release and its original configuration, rather than a
 second runtime engine. This standardization does not establish online quality or
 cost improvements; measure those separately.
 
+#### Offline playbook tuning (local server)
+
+A local server can revise a user playbook from the sessions it was served in,
+using the same evidence-driven offline tuner as managed Reflexio. It is off by
+default; the switch is saved in `~/.reflexio/configs/offline_tuner_<org>.json`,
+separate from the org config, so clearing learned data does not turn it off.
+When on, `POST /api/offline_tuner/run` with `{"tuner": "playbook"}` tunes the
+next playbook in today's queue: it answers 202 once the evidence is frozen and
+runs the model calls in the background (200 `queue_empty` when every playbook
+already had its turn today; 409 with a `code` when it refuses, for example
+`offline_tuner_disabled`, `attempt_already_running` or `needs_embeddings`).
+`GET /api/offline_tuner/status` reports the switch, any running attempt, the
+playbooks left today and recent outcomes. Tuning uses the configured generation
+model (an API-key provider or a `local-cli/<host>` route) and needs a working
+embedding provider. Two runs never overlap.
+
 [Read more about agent playbooks →](https://www.reflexio.ai/docs/concepts/agent-playbook)
 
 ### Expert Learning

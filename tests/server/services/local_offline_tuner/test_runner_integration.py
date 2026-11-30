@@ -1,0 +1,280 @@
+"""The local runner on real SQLite: refusals, overlap, the switch, one tick."""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from reflexio.server.llm.providers.embedding_service_provider import (
+    EmbeddingUnavailableError,
+)
+from reflexio.server.services.local_offline_tuner import runner
+from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
+from reflexio.server.services.offline_tuner.open_world_records import SweepQueueEntry
+from tests.server.services.local_offline_tuner.support import (
+    fake_dispatch,
+    host_cli,
+    local_context,
+    refuse_network,
+    seed_served_playbook,
+)
+
+
+@pytest.fixture
+def org_id() -> str:
+    return f"local-runner-{uuid4().hex}"
+
+
+@pytest.fixture
+def cli_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, org_id: str) -> Any:
+    model = host_cli(monkeypatch, tmp_path, "claude-code")
+    refuse_network(monkeypatch)
+    context = local_context(tmp_path, monkeypatch, org_id, generation_model=model)
+    yield context
+    context.storage.conn.close()
+
+
+def _progress(context: Any) -> list[tuple[int, str]]:
+    return [
+        (row.user_playbook_id, row.outcome)
+        for row in context.storage.list_open_world_sweep_progress(limit=10)
+    ]
+
+
+def test_a_switched_off_tuner_refuses_before_reading_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, org_id: str
+) -> None:
+    model = host_cli(monkeypatch, tmp_path, "codex")
+    context = local_context(
+        tmp_path, monkeypatch, org_id, generation_model=model, enabled=False
+    )
+    seed_served_playbook(context.storage)
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(context)
+
+    assert refused.value.code == "offline_tuner_disabled"
+    assert _progress(context) == []
+    assert runner.run_local_offline_tuner_once(context).refused == (
+        "offline_tuner_disabled"
+    )
+    context.storage.conn.close()
+
+
+def test_an_empty_queue_starts_nothing_and_releases_the_lock(cli_context: Any) -> None:
+    start = runner.begin_local_playbook_attempt(cli_context)
+
+    assert (start.outcome, start.attempt) == ("queue_empty", None)
+    # The lock was released: a second call answers the same, not "running".
+    assert runner.begin_local_playbook_attempt(cli_context).outcome == "queue_empty"
+
+
+def test_no_embeddings_refuses_before_any_model_call(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    dispatched = fake_dispatch(
+        monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
+    )
+
+    def embeddings_off(*_args: Any, **_kwargs: Any) -> list[float]:
+        # What the embedding provider answers when it is switched off.
+        raise EmbeddingUnavailableError("Embedding provider is disabled")
+
+    monkeypatch.setattr(cli_context.storage.llm_client, "get_embedding", embeddings_off)
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(cli_context)
+
+    assert refused.value.code == "needs_embeddings"
+    assert dispatched == []
+    assert _progress(cli_context) == [], "a deployment refusal spends no turn"
+    assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
+
+
+def test_an_unresolvable_generation_model_is_not_composed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, org_id: str
+) -> None:
+    context = local_context(
+        tmp_path, monkeypatch, org_id, generation_model="local-cli/claude-code"
+    )
+    seed_served_playbook(context.storage)
+    monkeypatch.setattr(
+        context.configurator,
+        "get_config",
+        lambda: (_ for _ in ()).throw(RuntimeError("no generation provider")),
+    )
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(context)
+
+    assert refused.value.code == "tuner_not_composed"
+    context.storage.conn.close()
+
+
+def test_a_held_lock_or_a_live_lease_refuses_a_second_run(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    playbook_id = seed_served_playbook(cli_context.storage)
+    fake_dispatch(
+        monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
+    )
+    start = runner.begin_local_playbook_attempt(cli_context)
+    attempt = start.attempt
+    assert attempt is not None and attempt.playbook_id == playbook_id
+
+    # Same process: the in-process lock answers.
+    with pytest.raises(runner.LocalTunerRefusedError) as in_process:
+        runner.begin_local_playbook_attempt(cli_context)
+    assert in_process.value.code == "attempt_already_running"
+
+    # Another process: only the durable lease is visible to it.
+    attempt.lock.release()
+    try:
+        with pytest.raises(runner.LocalTunerRefusedError) as durable:
+            runner.begin_local_playbook_attempt(cli_context)
+        assert durable.value.code == "attempt_already_running"
+        assert durable.value.detail == {
+            "job_id": attempt.job_id,
+            "user_playbook_id": playbook_id,
+        }
+    finally:
+        assert attempt.lock.acquire(blocking=False)
+    runner.finish_local_playbook_attempt(attempt)
+    assert cli_context.storage.load_in_flight_open_world_attempt(now=0) is None
+
+
+def test_one_tick_freezes_runs_and_publishes_through_a_host_cli(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    playbook_id = seed_served_playbook(cli_context.storage)
+    dispatched = fake_dispatch(
+        monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
+    )
+
+    tick = runner.run_local_offline_tuner_once(cli_context)
+
+    assert (tick.outcome, tick.playbook_id, tick.refused) == (
+        "published",
+        playbook_id,
+        None,
+    )
+    assert dispatched and set(dispatched) == {"local-cli/claude-code"}
+    job = cli_context.storage.get_playbook_optimization_job(tick.job_id)
+    assert (job.status, job.terminal_outcome) == ("completed", "applied")
+    assert _progress(cli_context)[0] == (playbook_id, "published")
+    # The day is spent: the next tick finds nothing to do.
+    assert runner.run_local_offline_tuner_once(cli_context).outcome == "queue_empty"
+
+
+def test_switching_off_mid_run_stops_the_next_model_call(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    dispatched = fake_dispatch(
+        monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
+    )
+    real_dispatch = type(cli_context.storage.llm_client)._run_completion
+    sidecar = Path(cli_context.configurator.config_storage.offline_tuner_config_file)
+
+    def dispatch_then_switch_off(self: Any, params: Any, deadline: Any) -> Any:
+        response = real_dispatch(self, params, deadline)
+        # Switched off elsewhere (another configurator, the dashboard).
+        sidecar.write_text(OfflineTunerConfig(enabled=False).model_dump_json())
+        return response
+
+    monkeypatch.setattr(
+        type(cli_context.storage.llm_client),
+        "_run_completion",
+        dispatch_then_switch_off,
+    )
+
+    tick = runner.run_local_offline_tuner_once(cli_context)
+
+    assert len(dispatched) == 1, "no model call after the switch went off"
+    assert tick.outcome.startswith("terminal_failure_"), tick
+    job = cli_context.storage.get_playbook_optimization_job(tick.job_id)
+    assert job.status == "failed"
+    assert json.loads(sidecar.read_text()) == {"enabled": False}
+
+
+def test_ineligible_evidence_spends_the_turn_and_names_the_reason(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reflexio.models.api_schema.domain import UserPlaybook
+
+    cli_context.storage.save_user_playbooks(
+        [
+            UserPlaybook(
+                user_id="someone",
+                playbook_name="unserved",
+                agent_version="v1",
+                request_id="unserved-seed",
+                content="Never served zqunserved.",
+                trigger="never",
+            )
+        ]
+    )
+    # Never served, so the queue's activity window holds it out; hand it to
+    # the runner directly to reach the selector's own abstention.
+    unserved = SweepQueueEntry(
+        playbook_id=_only_playbook(cli_context), last_attempt_epoch=0
+    )
+    monkeypatch.setattr(
+        runner, "playbooks_without_progress_today", lambda *_a, **_k: (unserved,)
+    )
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(cli_context)
+
+    assert refused.value.code == "evidence_not_eligible"
+    reason = refused.value.detail["reason"]
+    assert _progress(cli_context) == [
+        (refused.value.detail["user_playbook_id"], f"ineligible_{reason}")
+    ]
+
+
+def _only_playbook(context: Any) -> int:
+    (row,) = context.storage.conn.execute(
+        "SELECT user_playbook_id FROM user_playbooks"
+    ).fetchall()
+    return int(row[0])
+
+
+def test_concurrent_begins_admit_exactly_one(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    fake_dispatch(
+        monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
+    )
+    barrier = threading.Barrier(4)
+    results: list[Any] = []
+
+    def begin() -> None:
+        barrier.wait()
+        try:
+            results.append(runner.begin_local_playbook_attempt(cli_context))
+        except runner.LocalTunerRefusedError as exc:
+            results.append(exc.code)
+
+    threads = [threading.Thread(target=begin) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    started = [r for r in results if isinstance(r, runner.LocalTunerStart)]
+    assert len(started) == 1
+    assert (
+        sorted(r for r in results if isinstance(r, str))
+        == ["attempt_already_running"] * 3
+    )
+    attempt = started[0].attempt
+    assert attempt is not None
+    runner.finish_local_playbook_attempt(attempt)

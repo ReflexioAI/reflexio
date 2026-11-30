@@ -1,0 +1,173 @@
+"""Local offline-tuner routes: run one tuner now, and read its status.
+
+Mounted only by a local app (``create_app`` with no enterprise capabilities);
+an enterprise deployment owns these paths with its own gate.
+
+THE RUN ROUTE SPENDS MODEL CALLS. It is split where the work stops being cheap:
+the gate, queue read, embedding probe and evidence freeze run inside the
+request, so every refusal answers 409 with its own code; the analyst calls run
+in a background task after the 202 is sent. Poll ``GET /status`` for the
+outcome.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Response,
+    status,
+)
+
+from reflexio.models.api_schema.offline_tuner_schema import (
+    OfflineTunerRunningAttempt,
+    OfflineTunerRunRequest,
+    OfflineTunerRunResponse,
+    OfflineTunerStatusResponse,
+    OfflineTunerTick,
+    PlaybookTunerStatus,
+)
+from reflexio.server.api_endpoints.request_context import RequestContext
+from reflexio.server.auth import default_get_org_id
+from reflexio.server.cache import reflexio_cache
+from reflexio.server.services.local_offline_tuner import runner
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/offline_tuner", tags=["offline_tuner"])
+
+
+def get_local_tuner_context(
+    org_id: str = Depends(default_get_org_id),
+) -> RequestContext:
+    """The org's cached request context, shared with the rest of the app.
+
+    Args:
+        org_id (str): The org resolved by the auth seam.
+
+    Returns:
+        RequestContext: The cached context (storage, configurator, prompts).
+    """
+    return reflexio_cache.get_reflexio(org_id=org_id).request_context
+
+
+def _refusal(exc: runner.LocalTunerRefusedError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"code": exc.code, "message": str(exc), **exc.detail},
+    )
+
+
+def _finish_in_background(attempt: runner.LocalPlaybookAttempt) -> None:
+    """Run the paid half; nothing above this frame can report a failure."""
+    try:
+        runner.finish_local_playbook_attempt(attempt)
+    except Exception:  # noqa: BLE001 - the outcome is already recorded durably
+        logger.exception(
+            "event=local_offline_tuner_run_failed org=%s job_id=%s",
+            attempt.org_id,
+            attempt.job_id,
+        )
+
+
+@router.post(
+    "/run",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=OfflineTunerRunResponse,
+    response_model_exclude_none=True,
+)
+def run_offline_tuner(
+    body: OfflineTunerRunRequest,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    context: RequestContext = Depends(get_local_tuner_context),  # noqa: B008
+) -> OfflineTunerRunResponse:
+    """Freeze one playbook attempt now and run its model calls in background.
+
+    Args:
+        body (OfflineTunerRunRequest): Which tuner to run.
+        response (Response): Downgraded to 200 when the queue is empty.
+        background_tasks (BackgroundTasks): Carries the paid half.
+        context (RequestContext): The org's request context.
+
+    Returns:
+        OfflineTunerRunResponse: 202 ``accepted`` with the playbook and job, or
+        200 ``queue_empty`` when every playbook already had its turn today.
+
+    Raises:
+        HTTPException: 409 with ``code`` ``offline_tuner_disabled``,
+            ``attempt_already_running``, ``needs_embeddings``,
+            ``tuner_not_composed`` or ``evidence_not_eligible``.
+    """
+    try:
+        start = runner.begin_local_playbook_attempt(context)
+    except runner.LocalTunerRefusedError as exc:
+        raise _refusal(exc) from exc
+    attempt = start.attempt
+    if attempt is None:
+        response.status_code = status.HTTP_200_OK
+        return OfflineTunerRunResponse(status="queue_empty", tuner=body.tuner)
+    try:
+        background_tasks.add_task(_finish_in_background, attempt)
+    except BaseException:
+        attempt.lock.release()
+        raise
+    return OfflineTunerRunResponse(
+        status="accepted",
+        tuner=body.tuner,
+        user_playbook_id=attempt.playbook_id,
+        job_id=attempt.job_id,
+    )
+
+
+def _tick(record: Any) -> OfflineTunerTick:
+    return OfflineTunerTick(
+        user_playbook_id=record.user_playbook_id,
+        progress_day=record.progress_day,
+        outcome=record.outcome,
+        job_id=record.job_id,
+        attempted_at=record.attempted_at,
+    )
+
+
+@router.get(
+    "/status",
+    response_model=OfflineTunerStatusResponse,
+)
+def get_offline_tuner_status(
+    context: RequestContext = Depends(get_local_tuner_context),  # noqa: B008
+) -> OfflineTunerStatusResponse:
+    """Return the switch, any running attempt, today's queue and recent ticks.
+
+    Args:
+        context (RequestContext): The org's request context.
+
+    Returns:
+        OfflineTunerStatusResponse: The status read model.
+    """
+    read = runner.local_offline_tuner_status(context)
+    running = read.running
+    return OfflineTunerStatusResponse(
+        enabled=read.enabled,
+        playbook=PlaybookTunerStatus(
+            running=(
+                None
+                if running is None
+                else OfflineTunerRunningAttempt(
+                    job_id=running.job_id,
+                    user_playbook_id=running.user_playbook_id,
+                    started_at=running.started_at,
+                )
+            ),
+            remaining_today=read.remaining_today,
+            recent=[_tick(record) for record in read.recent],
+        ),
+    )
+
+
+__all__ = ["get_local_tuner_context", "router"]

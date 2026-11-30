@@ -1,7 +1,12 @@
+import json
 import logging
+import os
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from pydantic import ValidationError
 
 from reflexio.cli.paths import reflexio_home
 from reflexio.config_file import LocalConfigFile
@@ -12,6 +17,7 @@ from reflexio.models.config_schema import (
     StorageConfigSQLite,
 )
 from reflexio.server.services.configurator.config_storage import ConfigStorage
+from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +45,11 @@ class LocalFileConfigStorage(ConfigStorage):
         else:
             self.base_dir = str(reflexio_home() / "configs")
             self.config_file = str(Path(self.base_dir) / f"config_{org_id}.json")
+        # A sidecar, not a field of the org config: clearing learned data or
+        # rewriting the org config must not silently switch the tuners off.
+        self.offline_tuner_config_file = str(
+            Path(self.base_dir) / f"offline_tuner_{org_id}.json"
+        )
 
     def _default_storage_config(self) -> StorageConfigSQLite:
         """Return the default storage config (always SQLite for local file storage)."""
@@ -165,3 +176,56 @@ class LocalFileConfigStorage(ConfigStorage):
         return LocalConfigFile(self.config_file).publish_document(
             document, create_only=create_only, admit=self._admit_storage_upgrade
         )
+
+    def load_offline_tuner_config(self) -> OfflineTunerConfig:
+        """Read the saved offline-tuner switch from its sidecar file.
+
+        A missing file is the default (off). An unreadable or invalid file
+        also reads as off, with a warning: the switch gates paid model calls,
+        so an unknown value must never enable them.
+
+        Returns:
+            OfflineTunerConfig: The saved switch, or the default.
+        """
+        path = Path(self.offline_tuner_config_file)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return OfflineTunerConfig()
+        except OSError as exc:
+            logger.warning(
+                "Offline tuner switch at %s is unreadable (%s); treating it as off",
+                path,
+                type(exc).__name__,
+            )
+            return OfflineTunerConfig()
+        try:
+            return OfflineTunerConfig.model_validate(json.loads(raw))
+        except (ValueError, ValidationError) as exc:
+            logger.warning(
+                "Offline tuner switch at %s is invalid (%s); treating it as off",
+                path,
+                type(exc).__name__,
+            )
+            return OfflineTunerConfig()
+
+    def save_offline_tuner_config(self, config: OfflineTunerConfig) -> None:
+        """Atomically replace the offline-tuner sidecar file.
+
+        Args:
+            config (OfflineTunerConfig): The switch to persist.
+        """
+        path = Path(self.offline_tuner_config_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(config.model_dump_json())
+                handle.flush()
+                os.fsync(handle.fileno())
+            Path(tmp_name).replace(path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise

@@ -730,6 +730,14 @@ def create_app(  # noqa: C901
         # Include pending tool call routes
         app.include_router(pending_tool_call_api.router)
 
+        # Local offline-tuner routes. An enterprise composition owns these
+        # paths behind its own gate, so they mount only without capabilities,
+        # and are imported here so such an app never loads the tuner for them.
+        if capabilities is None:
+            from reflexio.server.routes import offline_tuner
+
+            app.include_router(offline_tuner.router)
+
     # Include additional routers
     for router in additional_routers or []:
         app.include_router(router)
