@@ -1,0 +1,106 @@
+"""Profile tuning input builder: eligibility and input handling."""
+
+import copy
+
+import pytest
+
+from reflexio.server.services.offline_tuner.profile.inputs import (
+    build_profile_tuning_input,
+)
+
+from .test_identity_golden import NATIVE, NOW, PREDECESSOR_VERSION, ROWS
+
+
+def _build(**overrides):
+    arguments = {
+        "org_id": "org-1",
+        "project_id": "project-1",
+        "user_id": "user-1",
+        "native": NATIVE,
+        "predecessor_version": PREDECESSOR_VERSION,
+        "anchors": {11, 12},
+        "evidence_rows": ROWS,
+        "now": NOW,
+    }
+    return build_profile_tuning_input(**(arguments | overrides))
+
+
+def test_builder_does_not_mutate_its_inputs() -> None:
+    native, rows = copy.deepcopy(NATIVE), copy.deepcopy(ROWS)
+
+    _build(native=native, evidence_rows=rows)
+
+    assert native == NATIVE
+    assert rows == ROWS
+
+
+def test_missing_anchor_yields_no_input() -> None:
+    assert _build(evidence_rows=ROWS[1:]) is None
+
+
+def test_extra_anchor_yields_no_input() -> None:
+    assert _build(anchors={11, 12, 13}) is None
+
+
+def test_no_fresh_user_message_yields_no_input() -> None:
+    assert _build(evidence_rows=ROWS[:3]) is None
+
+
+def test_empty_rows_yield_no_input() -> None:
+    assert _build(evidence_rows=[]) is None
+
+
+def test_whitespace_rows_are_dropped_before_identity() -> None:
+    selected = _build()
+
+    assert selected is not None
+    assert [item.interaction_id for item in selected.packet.evidence] == [
+        11,
+        12,
+        22,
+        31,
+    ]
+
+
+def test_identity_binds_the_scope() -> None:
+    first, second = _build(), _build(project_id="project-2")
+
+    assert first is not None and second is not None
+    assert first.packet.packet_id != second.packet.packet_id
+
+
+def test_identity_ignores_the_observation_time() -> None:
+    first, second = _build(), _build(now=NOW + 86_400)
+
+    assert first is not None and second is not None
+    assert first.packet.packet_id == second.packet.packet_id
+
+
+@pytest.mark.parametrize("change", ["missing", "extra"])
+def test_rows_must_have_exactly_the_hashed_keys(change: str) -> None:
+    row = dict(ROWS[0])
+    if change == "missing":
+        del row["provenance_sha256"]
+    else:
+        row["created_at"] = 0
+
+    with pytest.raises(ValueError, match="hashed row keys"):
+        _build(evidence_rows=[row, *ROWS[1:]])
+
+
+def test_requests_without_a_session_open_separate_windows() -> None:
+    later = {
+        **ROWS[3],
+        "interaction_id": 23,
+        "request_id": "request-3",
+        "content": "Still coffee",
+    }
+    selected = _build(evidence_rows=[*ROWS[:4], later])
+
+    assert selected is not None
+    assert [item.source_window_id for item in selected.packet.evidence] == [
+        "window-0",
+        "window-0",
+        "window-1",
+        "window-2",
+    ]
