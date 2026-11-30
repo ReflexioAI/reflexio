@@ -79,6 +79,9 @@ def test_local_lifespan_uses_the_same_bound_identity(
     from reflexio.server.llm import model_defaults
     from reflexio.server.services import durable_learning, search_metering_worker
     from reflexio.server.services.lineage import gc_scheduler, vector_backfill_sweep
+    from reflexio.server.services.local_offline_tuner import (
+        scheduler as local_tuner_scheduler,
+    )
     from reflexio.server.services.playbook import aggregation_scheduler
 
     observed: dict[str, str] = {}
@@ -111,6 +114,11 @@ def test_local_lifespan_uses_the_same_bound_identity(
         lambda org_id: observed.update(aggregation=org_id),
     )
     monkeypatch.setattr(
+        local_tuner_scheduler,
+        "start_local_offline_tuner_scheduler",
+        lambda org_id: observed.update(local_tuner=org_id),
+    )
+    monkeypatch.setattr(
         search_metering_worker, "start_search_metering_worker", lambda: None
     )
     monkeypatch.setattr(
@@ -127,6 +135,7 @@ def test_local_lifespan_uses_the_same_bound_identity(
         "gc": "local-at-launch",
         "durable": "local-at-launch",
         "aggregation": "local-at-launch",
+        "local_tuner": "local-at-launch",
     }
 
 

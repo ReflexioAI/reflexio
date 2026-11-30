@@ -28,7 +28,7 @@ Entry points:
 ``begin_local_playbook_attempt`` / ``finish_local_playbook_attempt`` are the two
 halves the run-now route calls (fast half in the request, paid half in the
 background). ``run_local_offline_tuner_once`` runs both in one call; it is the
-hook the daily scheduler calls.
+hook the daily scheduler (``scheduler.py``) calls.
 
 Nothing here reads the environment or names a provider, host or model. The
 generation model comes from the org config through the shared resolver, so any
@@ -304,6 +304,22 @@ def _switch(context: LocalTunerContext) -> OfflineTunerSwitchConfigurator:
     return cast(OfflineTunerSwitchConfigurator, configurator)
 
 
+def offline_tuner_enabled(context: LocalTunerContext) -> bool:
+    """Whether the saved switch is on; a context with no switch reads as off.
+
+    Args:
+        context (LocalTunerContext): The org's request context.
+
+    Returns:
+        bool: The saved switch value.
+    """
+    try:
+        switch = _switch(context)
+    except LocalTunerRefusedError:
+        return False
+    return switch.get_offline_tuner_config(read_saved=True).enabled
+
+
 def _status_reads(storage: Any) -> OpenWorldTunerStatusReads:
     if not all(
         callable(getattr(storage, name, None))
@@ -543,18 +559,24 @@ def begin_local_playbook_attempt(
 def _dispatch_only_while_enabled(
     configurator: OfflineTunerSwitchConfigurator,
     storage: Any,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Callable[[dict[str, Any], float, Callable[[], Any]], Any]:
     """A completion hook that re-reads the switch and authority per dispatch.
 
     It never alters the request: it either refuses before the provider is
-    reached or calls the unchanged dispatch. Refused when the saved switch is
-    off or the dataset's learning authority stopped admitting learning.
+    reached or calls the unchanged dispatch. Refused when the caller is
+    shutting down, the saved switch is off or the dataset's learning
+    authority stopped admitting learning.
     """
 
     def hook(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
     ) -> Any:
         del params, hard_timeout
+        if stop_requested is not None and stop_requested():
+            raise ProviderRequestGuardError(
+                "the tuner's scheduler is stopping; the model call was not made"
+            )
         if not configurator.get_offline_tuner_config(read_saved=True).enabled:
             raise ProviderRequestGuardError(
                 "offline tuning was switched off; the model call was not made"
@@ -562,6 +584,12 @@ def _dispatch_only_while_enabled(
         if not _learning_open(storage):
             raise ProviderRequestGuardError(
                 "dataset learning is held; the model call was not made"
+            )
+        # Again, last: both reads above do I/O, and a stop requested while
+        # they ran must still keep this call from starting.
+        if stop_requested is not None and stop_requested():
+            raise ProviderRequestGuardError(
+                "the tuner's scheduler is stopping; the model call was not made"
             )
         return dispatch()
 
@@ -593,7 +621,11 @@ def outcome_label(result: driver.OpenWorldAttemptResult) -> str:
     return f"{OUTCOME_ABSTAINED_PREFIX}{result.abstain_reason}"
 
 
-def finish_local_playbook_attempt(attempt: LocalPlaybookAttempt) -> str:
+def finish_local_playbook_attempt(
+    attempt: LocalPlaybookAttempt,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
+) -> str:
     """Run the paid half of one attempt and record its outcome.
 
     The runner converts analysis failures into durable terminal records, so an
@@ -602,13 +634,18 @@ def finish_local_playbook_attempt(attempt: LocalPlaybookAttempt) -> str:
 
     Args:
         attempt (LocalPlaybookAttempt): The attempt from the fast half.
+        stop_requested (Callable[[], bool] | None): Checked before each model
+            dispatch beside the switch; True refuses the call, so an owner
+            that is shutting down starts no further paid call.
 
     Returns:
         str: The outcome label recorded for this attempt.
     """
     try:
         with completion_io_scope(
-            _dispatch_only_while_enabled(attempt.configurator, attempt.storage)
+            _dispatch_only_while_enabled(
+                attempt.configurator, attempt.storage, stop_requested
+            )
         ):
             result = driver.complete_open_world_attempt(
                 pipeline=attempt.pipeline,
@@ -651,17 +688,21 @@ def run_local_offline_tuner_once(
     *,
     tuner: Literal["playbook"] = "playbook",
     now: int | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> LocalTunerTickResult:
     """Take one playbook's turn, start to finish, on the caller's thread.
 
     The daily scheduler's entry point. A refusal is returned rather than
-    raised, because a scheduler has no caller to answer; a scheduler drains
-    the day by calling this until the outcome is ``queue_empty`` or refused.
+    raised, because a scheduler has no caller to answer. The scheduler calls
+    this once per tick, so today's queue drains across ticks until the outcome
+    is ``queue_empty``.
 
     Args:
         context (LocalTunerContext): The org's request context.
         tuner (Literal["playbook"]): Which tuner to run.
         now (int | None): Unix-seconds clock override for the fast half.
+        stop_requested (Callable[[], bool] | None): The caller's shutdown
+            signal, checked before each model dispatch.
 
     Returns:
         LocalTunerTickResult: What this tick did.
@@ -680,7 +721,7 @@ def run_local_offline_tuner_once(
     attempt = start.attempt
     if attempt is None:
         return LocalTunerTickResult(outcome=start.outcome)
-    label = finish_local_playbook_attempt(attempt)
+    label = finish_local_playbook_attempt(attempt, stop_requested=stop_requested)
     return LocalTunerTickResult(
         outcome=label, playbook_id=attempt.playbook_id, job_id=attempt.job_id
     )
@@ -702,10 +743,7 @@ def local_offline_tuner_status(
     Returns:
         LocalTunerStatus: The status read model.
     """
-    try:
-        enabled = _switch(context).get_offline_tuner_config(read_saved=True).enabled
-    except LocalTunerRefusedError:
-        enabled = False
+    enabled = offline_tuner_enabled(context)
     storage = context.storage
     try:
         reads = _status_reads(storage)
@@ -753,6 +791,7 @@ __all__ = [
     "begin_local_playbook_attempt",
     "finish_local_playbook_attempt",
     "local_offline_tuner_status",
+    "offline_tuner_enabled",
     "outcome_label",
     "run_local_offline_tuner_once",
 ]
