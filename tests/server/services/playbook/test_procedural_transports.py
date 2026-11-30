@@ -770,16 +770,18 @@ def test_a_gateway_serving_the_model_name_gets_no_thinking_off_form() -> None:
     assert set(client.thinking_off_ladders.values()) == {None}
 
 
+@pytest.mark.parametrize("walks", [MAX_CALLS, 0])
 def test_a_spent_allowance_is_a_capacity_hold_not_a_method_outcome(
-    minimax_client,
+    minimax_client, walks: int
 ) -> None:
-    from reflexio.server.services.storage.storage_base._extraction_stream import (
-        OverflowAttemptBudgetExceededError,
+    from reflexio.server.services.playbook.procedural.transport import (
+        ProceduralAllowanceExhaustedError,
     )
 
     client, requests, _ = minimax_client
-    client.calls = client.physical_calls = MAX_CALLS
-    with pytest.raises(OverflowAttemptBudgetExceededError) as raised:
+    # walks=0: the inline continuation restores physical dispatches only.
+    client.calls, client.physical_calls = walks, MAX_CALLS
+    with pytest.raises(ProceduralAllowanceExhaustedError) as raised:
         _review(client, thinking_disabled=True)
     assert not isinstance(raised.value, ContractError)
     assert classify_window_failure(raised.value) == HoldInput(

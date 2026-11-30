@@ -393,12 +393,12 @@ def test_six_call_operation_bound_does_not_allow_a_seventh_stage() -> None:
     client, native = _client([_response(_finish()) for _ in range(6)])
     for _ in range(6):
         assert _ask_source(client) == []
-    from reflexio.server.services.storage.storage_base._extraction_stream import (
-        OverflowAttemptBudgetExceededError,
+    from reflexio.server.services.playbook.procedural.transport import (
+        ProceduralAllowanceExhaustedError,
     )
 
     # A capacity hold, not a model-contract outcome the journal would retain.
-    with pytest.raises(OverflowAttemptBudgetExceededError, match="allowance exhausted"):
+    with pytest.raises(ProceduralAllowanceExhaustedError, match="allowance exhausted"):
         _ask_source(client)
     assert client.calls == client.physical_calls == 6
     assert native.generate_chat_response_with_provenance.call_count == 6

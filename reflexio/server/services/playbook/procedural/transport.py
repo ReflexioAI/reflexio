@@ -28,14 +28,14 @@ from reflexio.server.llm._model_compat import (
     qualified_model_id,
     reasoning_exhausted_retry_extra_body,
 )
-from reflexio.server.llm.input_budget import OutputTruncatedRequestError
+from reflexio.server.llm.input_budget import (
+    InputBudgetExceededError,
+    OutputTruncatedRequestError,
+)
 from reflexio.server.llm.litellm_client import LiteLLMClient, ToolCallingChatResponse
 from reflexio.server.llm.tools import (
     ToolLoopTrace,
     ToolLoopTurn,
-)
-from reflexio.server.services.storage.storage_base._extraction_stream import (
-    OverflowAttemptBudgetExceededError,
 )
 
 from . import review
@@ -143,6 +143,15 @@ def retained_failure(error_type: str, reason: str) -> ContractError:
         else RetainedContractError
     )
     return failure("Retained procedural method failure: " + reason)
+
+
+class ProceduralAllowanceExhaustedError(InputBudgetExceededError):
+    """The operation's physical dispatch allowance is already spent.
+
+    A capacity overrun, not a model answer: held for an operator like any
+    other, never retained as a method outcome. A guard error, so the inline
+    continuation re-raises it to the window owner as before.
+    """
 
 
 class ProceduralOutputTruncatedError(OutputTruncatedRequestError):
@@ -471,10 +480,10 @@ class StageClient:
         """
         if stage not in self.profiles:
             raise ContractError("Unknown procedural stage")
-        if self.calls >= MAX_CALLS:
+        if max(self.calls, self.physical_calls) >= MAX_CALLS:
             # Spent dispatches, not a model answer: held as a capacity overrun
             # rather than retained and replayed as a method outcome.
-            raise OverflowAttemptBudgetExceededError(
+            raise ProceduralAllowanceExhaustedError(
                 "Procedural allowance exhausted before review"
             )
         tools = [
