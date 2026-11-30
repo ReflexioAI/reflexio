@@ -1013,9 +1013,12 @@ class OpenWorldAttemptContract:
     )
     @pytest.mark.parametrize("stale", ["fence", "expiry"])
     def test_every_fenced_call_checks_fence_and_lease(
-        self, port_harness: AttemptHarness, operation: str, stale: str
+        self,
+        accepted_attempt: tuple[AttemptHarness, Attempt],
+        operation: str,
+        stale: str,
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         storage = attempt.storage
         binding = _binding(attempt)
         row = _load(attempt, binding)
@@ -1347,13 +1350,13 @@ class OpenWorldAttemptContract:
     )
     def test_an_artifact_disagreeing_with_its_sources_is_refused(
         self,
-        port_harness: AttemptHarness,
+        accepted_attempt: tuple[AttemptHarness, Attempt],
         kind: str,
         change: Callable[[dict[str, Any]], None],
         error: type[StorageError],
         message: str,
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         stored = attempt.read(kind)
         assert stored is not None
 

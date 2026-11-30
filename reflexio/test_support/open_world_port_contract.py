@@ -85,7 +85,9 @@ from reflexio.server.services.offline_tuner.open_world_records import (
     SweepQueueEntry,
 )
 from reflexio.test_support.open_world_attempt_contract import (
+    Attempt,
     OpenWorldAttemptContract,
+    _accepted,
 )
 from reflexio.test_support.open_world_evidence_contract import (
     OpenWorldEvidenceContract,
@@ -258,6 +260,13 @@ class OpenWorldPortContract(
     OpenWorldPublicationContract,
 ):
     """The port's behaviour, asserted identically on every backend."""
+
+    @pytest.fixture
+    def accepted_attempt(
+        self, port_harness: PortHarness
+    ) -> tuple[PortHarness, Attempt]:
+        """Provide independently writable accepted state for refusal tests."""
+        return port_harness, _accepted(port_harness)
 
     # ----------------------------------------------------------------- I16
     # The record
