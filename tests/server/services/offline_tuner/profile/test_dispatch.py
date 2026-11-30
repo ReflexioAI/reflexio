@@ -559,6 +559,45 @@ def test_switch_off_while_entering_the_embedding_scope_sends_nothing(
     assert h.store.finished[0]["outcome"] == "failed"
 
 
+def test_switch_off_during_the_embedding_probe_reserves_nothing(h: Harness) -> None:
+    def embed(_text: str) -> list[float]:
+        h.switch_off()
+        return list(VECTOR)
+
+    h.embed = embed
+
+    result = h.run()
+
+    assert (result.outcome, result.refusal) == ("refused", "offline_tuner_disabled")
+    assert h.store.reserved == [] and h.calls == []
+
+
+def test_a_response_the_client_rejects_still_records_its_model(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The client accepts a response only within its deadline; one that comes
+    # back too late was still served by the provider.
+    from reflexio.server.llm import _litellm_text_generation as generation
+
+    real = generation.time.monotonic
+    h.replies.append(PRESERVE)
+    # The fixture's fake, called with ``self`` once patched onto the class.
+    dispatch: Any = LiteLLMClient._run_completion
+
+    def slow(self: Any, params: dict[str, Any], deadline: Any) -> Any:
+        response = dispatch(self, params, deadline)
+        # Every later clock read is past every deadline.
+        monkeypatch.setattr(generation.time, "monotonic", lambda: real() + 10_000)
+        return response
+
+    monkeypatch.setattr(LiteLLMClient, "_run_completion", slow)
+
+    result = h.run()
+
+    assert (result.outcome, result.served_model) == ("failed", h.route.served)
+    assert h.store.finished[0]["served_model"] == h.route.served
+
+
 def test_correction_without_a_vector_fails(h: Harness) -> None:
     vectors = [list(VECTOR), []]
     h.embed = lambda _text: vectors.pop(0)

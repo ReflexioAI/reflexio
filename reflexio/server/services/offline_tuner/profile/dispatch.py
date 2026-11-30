@@ -51,6 +51,7 @@ from typing import Any, Literal, Protocol
 
 from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.server.llm import ProviderRequestGuardError
+from reflexio.server.llm._litellm_types import ModelProvenance
 from reflexio.server.llm.completion_io import completion_io_scope
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMClientError
 from reflexio.server.llm.providers.embedding_service_provider import (
@@ -234,6 +235,42 @@ def _embeddings_serve(embed: EmbedDocument) -> bool:
         return False
 
 
+def _switch_refusal(
+    configurator: OfflineTunerSwitch, should_stop: Callable[[], bool] | None
+) -> ProfileTuningDispatchResult | None:
+    if not configurator.get_offline_tuner_config(read_saved=True).enabled:
+        return ProfileTuningDispatchResult("refused", "offline_tuner_disabled")
+    if should_stop is not None and should_stop():
+        return ProfileTuningDispatchResult("refused", "stopped")
+    return None
+
+
+def _prepare(
+    selected: ProfileTuningInput,
+    embed: EmbedDocument,
+    configurator: OfflineTunerSwitch,
+    should_stop: Callable[[], bool] | None,
+) -> PreparedDecision | ProfileTuningDispatchResult:
+    """Every refusal that needs no write, or the prepared request."""
+    if refused := _switch_refusal(configurator, should_stop):
+        return refused
+    packet = selected.packet
+    try:
+        prepared = prepare_decision_request(
+            packet,
+            identity="actor-" + packet.packet_id,
+            observation_time=packet.cutoff,
+            source_order=selected.source_order,
+        )
+    except ValueError:
+        return ProfileTuningDispatchResult("refused", "not_eligible")
+    if not _embeddings_serve(embed):
+        return ProfileTuningDispatchResult("refused", "needs_embeddings")
+    # Again after the probe, which can take a while: a switch turned off
+    # meanwhile must not spend this input on a call the hook would refuse.
+    return _switch_refusal(configurator, should_stop) or prepared
+
+
 def dispatch_profile_tuning(
     store: ProfileTuningStore,
     client: LiteLLMClient,
@@ -267,28 +304,22 @@ def dispatch_profile_tuning(
             should_stop is not None and should_stop()
         )
 
-    if not configurator.get_offline_tuner_config(read_saved=True).enabled:
-        return ProfileTuningDispatchResult("refused", "offline_tuner_disabled")
-    if should_stop is not None and should_stop():
-        return ProfileTuningDispatchResult("refused", "stopped")
+    prepared = _prepare(selected, embed, configurator, should_stop)
+    if isinstance(prepared, ProfileTuningDispatchResult):
+        return prepared
     packet = selected.packet
-    try:
-        prepared = prepare_decision_request(
-            packet,
-            identity="actor-" + packet.packet_id,
-            observation_time=packet.cutoff,
-            source_order=selected.source_order,
-        )
-    except ValueError:
-        return ProfileTuningDispatchResult("refused", "not_eligible")
-    if not _embeddings_serve(embed):
-        return ProfileTuningDispatchResult("refused", "needs_embeddings")
     messages = profile_tuning_messages(prepared)
-
     if not store.reserve_profile_tuning(selected):
         return ProfileTuningDispatchResult("refused", "not_reserved")
 
     dispatched = False
+    observed_model: str | None = None
+
+    def observe(provenance: ModelProvenance) -> None:
+        # Runs on each response before the client can reject it, so a decision
+        # that fails later still records the model that answered.
+        nonlocal observed_model
+        observed_model = provenance.model_name
 
     def admit_once(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
@@ -321,6 +352,7 @@ def dispatch_profile_tuning(
                 max_retries=1,
                 temperature=0,
                 parse_structured_output=False,
+                provider_response_guard=observe,
             )
         served_model = result.provenance.model_name
         if not isinstance(result.value, str):
@@ -359,6 +391,7 @@ def dispatch_profile_tuning(
             packet.packet_id,
             type(exc).__name__,
         )
+        served_model = served_model or observed_model
         outcome = "failed"
         vector = None
     # Settled once, outside the handler: a store failure is not a model failure.
