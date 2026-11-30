@@ -706,11 +706,13 @@ def test_a_thinking_off_review_cut_off_again_is_held_not_retained(
     assert requests[1][1]["thinking"] == {"type": "disabled"}
 
 
+@pytest.mark.parametrize("walks", [MAX_CALLS - 1, 0])
 def test_the_thinking_off_resend_respects_the_operation_allowance(
-    minimax_client,
+    minimax_client, walks: int
 ) -> None:
+    # walks=0: earlier fallback rungs spent the physical dispatches.
     client, requests, replies = minimax_client
-    client.calls = client.physical_calls = MAX_CALLS - 1
+    client.calls, client.physical_calls = walks, MAX_CALLS - 1
     replies.append(_minimax_reply("length"))
     exhausted = MagicMock()
     with pytest.raises(ProceduralOutputTruncatedError, match="no call remains"):

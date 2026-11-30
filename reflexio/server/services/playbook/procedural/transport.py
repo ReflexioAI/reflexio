@@ -644,7 +644,9 @@ class StageClient:
             )
         if on_reasoning_exhausted is not None:
             on_reasoning_exhausted()
-        if self.calls >= MAX_CALLS:
+        # One walk can spend several physical dispatches (fallback rungs), so
+        # the physical count decides whether the resend can still dispatch.
+        if max(self.calls, self.physical_calls) >= MAX_CALLS:
             raise ProceduralOutputTruncatedError(
                 "Procedural stage output was cut off by its output limit "
                 "and no call remains for its thinking-off form"
