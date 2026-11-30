@@ -105,12 +105,14 @@ assert selected.exists() and selected.read_text() == ''
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_judge_settings_in_developer_dotenv_do_not_leak(tmp_path: Path, legacy: bool):
+def test_inference_settings_in_developer_dotenv_do_not_leak(tmp_path: Path, legacy: bool):
     project = Path(__file__).resolve().parents[1]
     developer_env = tmp_path / ".env"
     developer_contents = (
         ("REFLEXIO_SEARCH_JUDGE=off\n" if legacy else "")
-        + "REFLEXIO_SEARCH_JUDGE_API_KEY=fixture-judge\nOPENAI_API_KEY=fixture-credential\n"
+        + "REFLEXIO_SEARCH_JUDGE_API_KEY=fixture-judge\n"
+        + "REFLEXIO_RERANK_ENABLED=false\nREFLEXIO_RERANK_DEVICE=off\n"
+        + "OPENAI_API_KEY=fixture-credential\n"
     )
     developer_env.write_text(developer_contents)
     env = os.environ.copy()
@@ -136,10 +138,14 @@ bootstrap["pytest_configure"](SimpleNamespace(args=["tests"]))
 assert os.environ.get("OPENAI_API_KEY") == "fixture-credential"
 assert "REFLEXIO_SEARCH_JUDGE" not in os.environ
 assert "REFLEXIO_SEARCH_JUDGE_API_KEY" not in os.environ
+assert "REFLEXIO_RERANK_ENABLED" not in os.environ
+assert "REFLEXIO_RERANK_DEVICE" not in os.environ
 from reflexio.cli import env_loader
 _load_dotenv_pruned = env_loader._load_dotenv_pruned
 env_loader.load_reflexio_env()
 assert "REFLEXIO_SEARCH_JUDGE_API_KEY" not in os.environ
+assert "REFLEXIO_RERANK_ENABLED" not in os.environ
+assert "REFLEXIO_RERANK_DEVICE" not in os.environ
 mode_home = Path("mode-home")
 mode_home.mkdir()
 (mode_home / ".env.self_host").write_text("REFLEXIO_SEARCH_JUDGE=off" + chr(10))
