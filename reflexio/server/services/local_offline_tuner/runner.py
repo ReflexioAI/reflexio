@@ -585,6 +585,12 @@ def _dispatch_only_while_enabled(
             raise ProviderRequestGuardError(
                 "dataset learning is held; the model call was not made"
             )
+        # Again, last: both reads above do I/O, and a stop requested while
+        # they ran must still keep this call from starting.
+        if stop_requested is not None and stop_requested():
+            raise ProviderRequestGuardError(
+                "the tuner's scheduler is stopping; the model call was not made"
+            )
         return dispatch()
 
     return hook

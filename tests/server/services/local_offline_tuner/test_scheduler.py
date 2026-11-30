@@ -282,3 +282,25 @@ def test_the_playbook_step_lets_the_runner_read_the_freeze_clock(
     # No instant from the tick: the freeze samples its own clock after the
     # embedding preflight, on the same UTC day its progress record is charged.
     assert seen == [{"tuner": "playbook", "stop_requested": stop}]
+
+
+def test_a_stop_requested_during_the_dispatch_checks_still_blocks_the_call() -> None:
+    from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
+
+    stopping = False
+
+    class _Authority:
+        def read_learning_policy_authority(self) -> Any:
+            nonlocal stopping
+            stopping = True  # Shutdown arrives while this read is in flight.
+            return SimpleNamespace(phase="open", active_policy=PROFILE_AUTHORING_POLICY)
+
+    dispatched: list[bool] = []
+    hook = runner._dispatch_only_while_enabled(  # noqa: SLF001
+        _Switch(True), _Authority(), lambda: stopping
+    )
+
+    with pytest.raises(runner.ProviderRequestGuardError, match="stopping"):
+        hook({}, 1.0, lambda: dispatched.append(True))
+
+    assert dispatched == []

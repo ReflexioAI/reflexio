@@ -86,14 +86,20 @@ ORDER BY jobs.updated_at, jobs.job_id
 LIMIT :limit
 """
 
-#: Day-keyed sweep records older than the cutoff day. Only today's rows feed
-#: the queue; older ones are status history.
+#: Day-keyed sweep records older than the cutoff day, except each playbook's
+#: latest one: the queue orders by a playbook's last ``attempted_at``, so
+#: deleting it would make a long-tried playbook look untried again.
 _EXPIRED_SWEEP_PROGRESS_SQL = """
 DELETE FROM open_world_sweep_progress
 WHERE rowid IN (
-    SELECT rowid FROM open_world_sweep_progress
-    WHERE progress_day < :cutoff_day
-    ORDER BY progress_day, user_playbook_id
+    SELECT old.rowid FROM open_world_sweep_progress AS old
+    WHERE old.progress_day < :cutoff_day
+      AND EXISTS (
+          SELECT 1 FROM open_world_sweep_progress AS newer
+          WHERE newer.user_playbook_id = old.user_playbook_id
+            AND newer.progress_day > old.progress_day
+      )
+    ORDER BY old.progress_day, old.user_playbook_id
     LIMIT :limit
 )
 """
@@ -196,7 +202,8 @@ class SQLiteDeletionMixin:
 
         Args:
             older_than_epoch (int): Terminal jobs last updated before this,
-                and sweep records of earlier UTC days, are eligible.
+                and sweep records of earlier UTC days that a newer record of the
+                same playbook supersedes, are eligible.
             stale_before_epoch (int): Unused; there is no staging to abandon.
             limit (int): Most job graphs, and most sweep records, per call.
 

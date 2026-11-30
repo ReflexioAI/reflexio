@@ -303,13 +303,19 @@ def test_each_call_is_bounded_by_its_limit(storage: Any) -> None:
     assert len(_jobs(storage)) == 1
 
 
-def test_sweep_records_of_days_before_the_cutoff_are_deleted(storage: Any) -> None:
+def test_old_sweep_records_go_but_each_playbooks_latest_stays(storage: Any) -> None:
     today = time.strftime("%Y-%m-%d", time.gmtime(_now()))
     cutoff = _now() - WINDOW
     before = time.strftime("%Y-%m-%d", time.gmtime(cutoff - DAY))
     on_cutoff = time.strftime("%Y-%m-%d", time.gmtime(cutoff))
+    rows = (
+        (1, before),  # superseded by playbook 1's newer record: deleted
+        (1, today),
+        (2, before),  # playbook 2's latest: the queue's fairness reads it
+        (3, on_cutoff),
+    )
     with storage.commit_scope():
-        for playbook_id, day in ((1, before), (2, on_cutoff), (3, today)):
+        for playbook_id, day in rows:
             storage.conn.execute(
                 "INSERT INTO open_world_sweep_progress (user_playbook_id,"
                 " progress_day, outcome, attempted_at) VALUES (?, ?, 'published', 0)",
@@ -319,12 +325,12 @@ def test_sweep_records_of_days_before_the_cutoff_are_deleted(storage: Any) -> No
     assert _gc(storage, older_than=cutoff) == 1
 
     remaining = {
-        row["progress_day"]
+        (row["user_playbook_id"], row["progress_day"])
         for row in storage.conn.execute(
-            "SELECT progress_day FROM open_world_sweep_progress"
+            "SELECT user_playbook_id, progress_day FROM open_world_sweep_progress"
         )
     }
-    assert remaining == {on_cutoff, today}
+    assert remaining == {(1, today), (2, before), (3, on_cutoff)}
 
 
 def test_a_kept_sweep_record_stops_naming_a_deleted_job(storage: Any) -> None:
