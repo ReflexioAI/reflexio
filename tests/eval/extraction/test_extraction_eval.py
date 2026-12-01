@@ -366,7 +366,9 @@ def test_live_extraction_provider_returns_canned_items(tmp_path):
         return profile_turn
 
     ctx = RequestContext(org_id="eval-extract-prov", storage_base_dir=str(tmp_path))
-    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6"))
+    # No fallbacks: the procedural client validates every configured rung, so
+    # an ambient ladder would make setup depend on the developer's config.
+    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6", fallback_models=[]))
     provider = make_extraction_provider(llm_client=client, request_context=ctx)
 
     case = {"id": "t", "sessions": [{"role": "user", "content": "I prefer dark mode."}]}
