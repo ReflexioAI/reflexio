@@ -155,11 +155,16 @@ def run_bound_to_parent(launcher: int | None, target: Any, *args: Any) -> None:
     target(*args)
 
 
-def kill_process_tree(process: subprocess.Popen[Any]) -> None:
-    """Kill a child started by ``popen_tree_options`` and all its descendants."""
+def kill_process_tree(process: subprocess.Popen[Any]) -> bool:
+    """Kill a child started by ``popen_tree_options`` and all its descendants.
+
+    Returns whether the tree's retirement is confirmed (a Windows job could
+    not be emptied otherwise).
+    """
+    confirmed = True
     if os.name == "nt" and _owner_job is not None:
         # The job still holds descendants whose own parent already exited.
-        _terminate_other_job_members(_owner_job, last_resort=False)
+        confirmed = _terminate_other_job_members(_owner_job, last_resort=False)
     elif os.name == "nt":
         # TerminateProcess does not end children: "When the system is
         # terminating a process, it does not terminate any child processes".
@@ -179,6 +184,7 @@ def kill_process_tree(process: subprocess.Popen[Any]) -> None:
             os.killpg(process.pid, signal.SIGKILL)
     with suppress(OSError):
         process.kill()
+    return confirmed
 
 
 def kill_worker_group(pid: int) -> None:
@@ -220,6 +226,7 @@ def _stdin_closed(timeout: float | None) -> bool:
 
 
 _parent_exited = threading.Event()
+_parent_cleanup_done = threading.Event()
 _launch_lock = threading.Lock()
 _launched: list[subprocess.Popen[str]] = []
 _owner_job: int | None = None
@@ -400,6 +407,7 @@ def _stop_cli_after_parent_exit() -> None:
         _terminate_other_job_members(_owner_job, last_resort=True)
     for process in launched:
         kill_process_tree(process)
+    _parent_cleanup_done.set()
 
 
 def private_scratch_root(root: Path) -> os.stat_result:
@@ -756,9 +764,9 @@ def _run(
             raise RuntimeError("Native CLI launch completed after cancellation")
         stdout, stderr = process.communicate(input_text, timeout=_remaining(request))
     except BaseException as exc:
-        kill_process_tree(process)
+        retired = kill_process_tree(process)
         process.wait()
-        execution.exit_confirmed = True
+        execution.exit_confirmed = retired
         if isinstance(exc, subprocess.TimeoutExpired):
             exc.timeout = timeout
         raise
@@ -822,9 +830,9 @@ def _execute_cli_request(
         )
         # Keep the real handle reachable. Interrupting this wait exits without
         # a terminal receipt, so the parent still retains admission and files.
-        # Once the launcher is gone (and its tree was stopped) nothing can
+        # Once the launcher is gone and its tree was stopped, nothing can
         # read a receipt, so the owner exits and leaves its scratch fenced.
-        _parent_exited.wait()
+        _parent_cleanup_done.wait()
         return None
     _publish(directory / f"retired-{counter}.pickle", (counter, status, result))
     # A later call cannot confirm the retirement of an earlier uncertain launch.
