@@ -476,15 +476,18 @@ spent AS MATERIALIZED (
       AND substr(progress.outcome, 1, length(:evidence_prefix)) = :evidence_prefix
       AND progress.attempt_count < :attempt_cap
 ),
--- Sessions with activity since the earliest such attempt. A request counts as
--- of created_at + lookback: until then its session may still have been
--- waiting on the judge when the attempt ran.
+-- Sessions with activity since the earliest such attempt. An older request
+-- can become new evidence once its evaluation delay elapses. Requests created
+-- after an attempt are new activity at their actual creation time.
 active AS MATERIALIZED (
     SELECT activity.session_id, activity.user_id,
            max(activity.at_epoch) AS last_epoch
     FROM (
         SELECT later.session_id, later.user_id,
-               unixepoch(later.created_at) + :lookback AS at_epoch
+               CASE WHEN unixepoch(later.created_at) + :lookback <= :now
+                    THEN unixepoch(later.created_at) + :lookback
+                    ELSE unixepoch(later.created_at)
+               END AS at_epoch
         FROM requests AS later
         WHERE unixepoch(later.created_at)
               > (SELECT min(spent.attempted_at) FROM spent) - :lookback
