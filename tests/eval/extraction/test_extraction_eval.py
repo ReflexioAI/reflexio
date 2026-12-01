@@ -211,18 +211,119 @@ def test_real_judge_smoke():  # pragma: no cover - manual, costs money
 # below.
 #
 # Mock level: we use a *real* ``LiteLLMClient`` and patch ``litellm.completion``
-# to return canned native structured final responses — mirroring
-# ``tests/server/services/{playbook,profile}/test_*_extractor.py``. We mock at
-# this seam (rather than ``client.generate_chat_response``) because the
-# extractors route through ``run_resumable_extraction_agent`` ->
-# the native structured-output loop; ``litellm.completion`` is the lowest
-# no-network seam that leaves the full agent loop + RIDM + config + ctor
-# wiring and source-evidence validation under test.
-#
-# Pending-tool-calls: the auto-wired ``Config`` has
-# ``pending_tool_call_config.pending_ttl_seconds == 0`` by default, so only
-# a structured final response is sufficient — exactly two
-# ``litellm.completion`` calls total (one per extractor).
+# — the lowest no-network seam — so the full extractor wiring, RIDM + config
+# building and source-evidence validation stay under test. Ordinary text routes
+# the playbook half through the procedural engine (source reader, procedure
+# compiler, result reviewer), so the seam answers each stage with the tool call
+# it offers, mirroring ``tests/server/services/playbook/
+# test_procedural_window_integration.py``. The profile half receives one native
+# structured final response.
+
+
+_PROCEDURAL_STAGE_TOOLS = frozenset(
+    {"record_observation", "create_procedure", "review_result"}
+)
+
+
+def _offered_procedural_stage(params: dict[str, Any]) -> str | None:
+    """Name the procedural stage a request offers, direct or batch-wrapped.
+
+    A configured single-call transport offers only ``return_procedural_batch``,
+    whose schema still names the stage's declarations, so read the whole
+    offered schema rather than the outer tool names.
+    """
+    import json
+
+    offered = json.dumps(params.get("tools") or [])
+    stages = [name for name in sorted(_PROCEDURAL_STAGE_TOOLS) if name in offered]
+    assert len(stages) <= 1, f"Ambiguous procedural stage: {stages}"
+    return stages[0] if stages else None
+
+
+def _procedural_stage_response(params: dict[str, Any]) -> Any:
+    """Answer one procedural stage with the tool call it requests."""
+    import json
+
+    import litellm
+    import yaml
+
+    names = {tool["function"]["name"] for tool in params["tools"]}
+    stage = _offered_procedural_stage(params)
+    body = yaml.safe_load(params["messages"][1]["content"])
+    if stage == "record_observation":
+        name, arguments = (
+            "record_observation",
+            {
+                "topic": "Workspace theme",
+                "observation": "The user prefers dark mode.",
+                "evidence": body["sources"][0]["segments"][0]["excerpts"][0]["id"],
+            },
+        )
+    elif stage == "create_procedure":
+        name, arguments = (
+            "create_procedure",
+            {
+                "group": "workspace-theme",
+                "name": "dark-mode-default",
+                "trigger": "user states a UI preference",
+                "entry": "Default the workspace to dark mode for this user.",
+                "evidence": body["source_observations"][0]["evidence"],
+            },
+        )
+    elif stage == "review_result":
+        name, arguments = (
+            "review_result",
+            {
+                "unit": "U0",
+                "decision": "accept",
+                "result_support": "pass",
+                "scope_conditions": "pass",
+                "useful_nonduplicate": "pass",
+                "preservation_and_correction": "pass",
+                "resource_consistency": "pass",
+                "reason": "The source directly supports the complete change.",
+            },
+        )
+    else:
+        raise AssertionError(f"Unexpected procedural stage: {sorted(names)}")
+    if "return_procedural_batch" in names:
+        arguments = {
+            "calls": [
+                {"id": "entry", "name": name, "arguments": arguments},
+                {
+                    "id": "done",
+                    "name": "finish_batch",
+                    "arguments": {
+                        "status": "complete",
+                        "reason": "Complete declaration batch.",
+                    },
+                },
+            ]
+        }
+        name = "return_procedural_batch"
+    return litellm.ModelResponse(
+        model=params["model"],
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "stage",
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": json.dumps(arguments),
+                            },
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        usage={"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+    )
 
 
 def test_live_extraction_provider_returns_canned_items(tmp_path):
@@ -235,26 +336,15 @@ def test_live_extraction_provider_returns_canned_items(tmp_path):
 
     from reflexio.server.api_endpoints.request_context import RequestContext
     from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
+    from reflexio.server.services.playbook.procedural import codec
+    from reflexio.server.services.playbook.procedural.models import Document, Page
     from reflexio.test_support.llm_mock import (
         make_structured_finish,
     )
 
-    # The playbook extractor runs first (one completion), then the profile
-    # extractor (one completion). Both final responses must satisfy the native
-    # schema and evidence validators without a repair call.
-    playbook_turn = make_structured_finish(
-        {
-            "playbooks": [
-                {
-                    "trigger": "user states a UI preference",
-                    "content": "Default the workspace to dark mode for this user.",
-                    "rationale": "The explicit preference applies to future workspace configuration tasks and selecting dark mode honors it.",
-                    "evidence_kind": "preference",
-                    "evidence_refs": ["T1"],
-                }
-            ]
-        },
-    )
+    # The playbook extractor runs first (reader, compiler and reviewer stages),
+    # then the profile extractor (one completion). Every response must satisfy
+    # its stage's contract and evidence validators without a repair call.
     profile_turn = make_structured_finish(
         {
             "profiles": [
@@ -266,33 +356,63 @@ def test_live_extraction_provider_returns_canned_items(tmp_path):
             ]
         },
     )
+    stages: list[str] = []
+
+    def completion(**params: Any) -> Any:
+        stage = _offered_procedural_stage(params)
+        if stage is not None:
+            stages.append(stage)
+            return _procedural_stage_response(params)
+        stages.append("profile")
+        return profile_turn
 
     ctx = RequestContext(org_id="eval-extract-prov", storage_base_dir=str(tmp_path))
-    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6"))
+    # No fallbacks: the procedural client validates every configured rung, so
+    # an ambient ladder would make setup depend on the developer's config.
+    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6", fallback_models=[]))
     provider = make_extraction_provider(llm_client=client, request_context=ctx)
 
     case = {"id": "t", "sessions": [{"role": "user", "content": "I prefer dark mode."}]}
 
     with (
-        patch(
-            "litellm.completion", side_effect=[playbook_turn, profile_turn]
-        ) as completion,
+        patch("litellm.completion", side_effect=completion),
         patch.dict(
             os.environ,
             {"ANTHROPIC_API_KEY": "test-key", "MOCK_LLM_RESPONSE": "false"},
         ),
     ):
-        os.environ.pop("CLAUDE_SMART_USE_LOCAL_CLI", None)
+        # Keep the Claude primary on the patched LiteLLM seam: a native
+        # selector would move the request to a local CLI instead.
+        for native_selector in (
+            "CLAUDE_SMART_USE_LOCAL_CLI",
+            "REFLEXIO_NATIVE_CLI_MODEL",
+            "REFLEXIO_OPENCLAW_EXECUTABLE",
+        ):
+            os.environ.pop(native_selector, None)
         profiles, playbooks = provider(case)
 
-    assert completion.call_count == 2
-    # Both halves of the extraction returned the canned items as lists.
+    # Reader, compiler and reviewer run once each, then the profile extractor.
+    assert stages == [
+        "record_observation",
+        "create_procedure",
+        "review_result",
+        "profile",
+    ]
+    # Both halves of the extraction returned the scripted items as lists.
     assert isinstance(profiles, list)
     assert isinstance(playbooks, list)
     assert len(playbooks) == 1
-    # The model's own wording is preserved: it restates the quoted preference
-    # as an action without adding detail the quote does not support.
-    assert playbooks[0].content == "Default the workspace to dark mode for this user."
+    # The compiled entry and its trigger reach the playbook unchanged; the
+    # procedural engine stores the entry as a one-page skill bundle.
+    assert codec.decode(playbooks[0].content) == Document(
+        name="dark-mode-default",
+        pages=[
+            Page(
+                path="SKILL.md",
+                content="Default the workspace to dark mode for this user.",
+            )
+        ],
+    )
     assert playbooks[0].trigger == "user states a UI preference"
     # source_interaction_ids must come from the single passed interaction.
     assert playbooks[0].source_interaction_ids == [1]
