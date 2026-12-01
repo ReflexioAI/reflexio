@@ -42,7 +42,7 @@ cannot run before the watch exists. It watches its
 multiprocessing parent sentinel and, on POSIX, whether it was reparented away
 from the launcher PID, which also catches a launcher that died before the watch
 started while a forked sibling held the pipe. On POSIX the worker is a session
-leader and kills its group; on Windows it runs in its own Job Object and terminates it. `PR_SET_PDEATHSIG` is not used
+leader and kills its group; on Windows it runs in its own Job Object that kills its members when the worker exits. When the launcher retires a worker (result, timeout or kill), it also kills the worker's session group on POSIX. `PR_SET_PDEATHSIG` is not used
 because Linux sends it when the forking thread exits.
 
 The native launch owner reads a stdin pipe that the launcher holds until it
@@ -51,7 +51,7 @@ owner refuses further launches and kills the CLI tree. Both checks run once
 synchronously before any work starts. CLIs start in their own session on POSIX
 and are killed by process group, also on the timeout path. When a call
 completes, the owner also stops anything the CLI left running in its group or
-job before it publishes the retirement receipt. On
+job before it publishes the retirement receipt, and withholds the receipt (retaining admission) if a Windows job cannot be confirmed empty. On
 Windows the owner runs in a Job Object, so every process it starts belongs to
 the job even after the CLI root exits; the owner terminates the other members
 and then records retirement as usual. A descendant that starts its own session

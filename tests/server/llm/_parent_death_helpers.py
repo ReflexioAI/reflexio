@@ -110,7 +110,7 @@ def main() -> None:
         params["api_base"] = url
         params["cli_role"] = mode
         generation._litellm_completion_worker = cli_worker  # type: ignore[assignment]
-    elif mode == "worker-child":
+    elif mode in ("worker-child", "worker-child-retired"):
         params["api_base"] = url
         generation._litellm_completion_worker = direct_child_worker  # type: ignore[assignment]
     else:
@@ -118,6 +118,8 @@ def main() -> None:
         # live worker keeps sending for as long as it runs.
         params["max_retries"] = 1_000_000
     try:
-        generation._run_isolated_completion(params, time.monotonic() + 120)
+        # A retired call hits its hard timeout while the launcher lives on.
+        budget = 5 if mode == "worker-child-retired" else 120
+        generation._run_isolated_completion(params, time.monotonic() + budget)
     finally:
         print("completion returned before the launching process was killed")

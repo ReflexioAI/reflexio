@@ -181,6 +181,18 @@ def kill_process_tree(process: subprocess.Popen[Any]) -> None:
         process.kill()
 
 
+def kill_worker_group(pid: int) -> None:
+    """POSIX: stop what a retired completion worker started in its session.
+
+    Call before the worker is reaped, or while members remain: the group id is
+    reserved by its leader or any member. A worker that is not a session
+    leader has no group with its pid, so this then does nothing.
+    """
+    if os.name != "nt":
+        with suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+
 def popen_tree_options() -> dict[str, Any]:
     """Start a child in its own process group so its whole tree can be killed."""
     return {} if os.name == "nt" else {"start_new_session": True}
@@ -231,8 +243,50 @@ def _contain_self_in_job() -> int | None:
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = (
+            ("per_process_user_time", ctypes.c_int64),
+            ("per_job_user_time", ctypes.c_int64),
+            ("limit_flags", wintypes.DWORD),
+            ("minimum_working_set", ctypes.c_size_t),
+            ("maximum_working_set", ctypes.c_size_t),
+            ("active_process_limit", wintypes.DWORD),
+            ("affinity", ctypes.c_size_t),
+            ("priority_class", wintypes.DWORD),
+            ("scheduling_class", wintypes.DWORD),
+        )
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = (
+            ("basic", BasicLimits),
+            ("io_counters", ctypes.c_uint64 * 6),
+            ("process_memory_limit", ctypes.c_size_t),
+            ("job_memory_limit", ctypes.c_size_t),
+            ("peak_process_memory", ctypes.c_size_t),
+            ("peak_job_memory", ctypes.c_size_t),
+        )
+
+    kernel32.SetInformationJobObject.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    )
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    limits = ExtendedLimits()
+    # "Causes all processes associated with the job to terminate when the
+    # last handle to the job is closed": this process holds the only handle,
+    # so however it exits, its descendants go with it.
+    limits.basic.limit_flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     job = kernel32.CreateJobObjectW(None, None)
-    if job and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+    if (
+        job
+        and kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        )
+        and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+    ):
         return job
     logger.warning("Process job unavailable; descendants use taskkill /T")
     return None
@@ -250,15 +304,16 @@ def _terminate_job(job: int) -> None:
     kernel32.TerminateJobObject(job, 1)
 
 
-def _terminate_other_job_members(job: int, *, last_resort: bool) -> None:
+def _terminate_other_job_members(job: int, *, last_resort: bool) -> bool:
     """Windows: end every process in the owner's job except the owner itself.
 
     The owner then sees its CLI exit, publishes the retirement receipt and
     marks its lease retired, so scratch cleanup is not fenced forever.
     Membership is checked on each opened handle, so a reused PID is spared.
+    Returns whether the job was confirmed empty apart from this owner.
     """
     if sys.platform != "win32":
-        return
+        return True
     import ctypes
     from ctypes import wintypes
 
@@ -302,7 +357,7 @@ def _terminate_other_job_members(job: int, *, last_resort: bool) -> None:
             break
         others = [pid for pid in members.ids[: members.listed] if pid != os.getpid()]
         if not others and members.assigned <= 1:
-            return
+            return True
         for pid in others:
             handle = kernel32.OpenProcess(access, False, pid)
             if not handle:
@@ -316,28 +371,25 @@ def _terminate_other_job_members(job: int, *, last_resort: bool) -> None:
         # End the whole job, this owner included. Its scratch then stays
         # fenced, which is safer than a CLI that keeps sending.
         _terminate_job(job)
+    return False
 
 
-def _retire_cli_tree(process: subprocess.Popen[str]) -> None:
+def _retire_cli_tree(process: subprocess.Popen[str]) -> bool:
     """After the CLI exits, stop anything it left running in its containment.
 
     A helper that redirected its output does not hold the CLI's pipes, so the
-    CLI's exit does not prove the call's processes are gone. The leader's
-    process-group id stays reserved while any member is alive.
+    CLI's exit does not prove the call's processes are gone. Returns whether
+    retirement is confirmed; an unconfirmed tree keeps its receipt withheld.
     """
     if os.name == "nt":
-        if _owner_job is not None:
-            _terminate_other_job_members(_owner_job, last_resort=False)
-        return
+        if _owner_job is None:
+            return True  # No containment exists; logged when the job failed.
+        return _terminate_other_job_members(_owner_job, last_resort=False)
+    # SIGKILL cannot be caught, and the group id stays reserved while any
+    # member is alive; a member left as a zombie is no longer running.
     with suppress(OSError):
         os.killpg(process.pid, signal.SIGKILL)
-    end = time.monotonic() + 1.0
-    while time.monotonic() < end:
-        try:
-            os.killpg(process.pid, 0)
-        except OSError:
-            return
-        time.sleep(0.01)
+    return True
 
 
 def _stop_cli_after_parent_exit() -> None:
@@ -703,9 +755,6 @@ def _run(
         if (directory / "cancelled").exists():
             raise RuntimeError("Native CLI launch completed after cancellation")
         stdout, stderr = process.communicate(input_text, timeout=_remaining(request))
-        _retire_cli_tree(process)
-        execution.exit_confirmed = True
-        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
     except BaseException as exc:
         kill_process_tree(process)
         process.wait()
@@ -717,6 +766,10 @@ def _run(
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
+    execution.exit_confirmed = _retire_cli_tree(process)
+    if not execution.exit_confirmed:
+        raise RuntimeError("Native CLI descendants could not be retired")
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 def native_cli_main(
@@ -769,7 +822,9 @@ def _execute_cli_request(
         )
         # Keep the real handle reachable. Interrupting this wait exits without
         # a terminal receipt, so the parent still retains admission and files.
-        threading.Event().wait()
+        # Once the launcher is gone (and its tree was stopped) nothing can
+        # read a receipt, so the owner exits and leaves its scratch fenced.
+        _parent_exited.wait()
         return None
     _publish(directory / f"retired-{counter}.pickle", (counter, status, result))
     # A later call cannot confirm the retirement of an earlier uncertain launch.

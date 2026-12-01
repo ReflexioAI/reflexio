@@ -1868,12 +1868,21 @@ def _stopped(process: Any) -> bool:
 
 
 @pytest.mark.integration
-def test_cli_helper_with_redirected_output_stops_when_the_call_retires(tmp_path):
-    """The CLI's exit alone does not retire a helper that left its pipes."""
+@pytest.mark.parametrize(
+    ("mode", "role"),
+    [("detached", "grandchild"), ("worker-child-retired", "workerchild")],
+    ids=["cli-helper-redirected-output", "provider-child-of-timed-out-worker"],
+)
+def test_call_processes_stop_when_the_call_retires(tmp_path, mode, role):
+    """A finished or timed-out call leaves nothing running that it started.
+
+    A CLI helper that redirected its output does not hold the CLI's pipes,
+    and a child that provider code started outlives its killed worker.
+    """
     import psutil
 
     provider = _FakeProvider()
-    parent = _start_launcher("detached", provider.url, tmp_path / "launcher.log")
+    parent = _start_launcher(mode, provider.url, tmp_path / "launcher.log")
     helpers: list[psutil.Process] = []
     try:
         parent.wait(timeout=60)  # The call completes; nothing is killed.
@@ -1881,7 +1890,7 @@ def test_cli_helper_with_redirected_output_stops_when_the_call_retires(tmp_path)
         for pid in provider.senders()[1]:
             with contextlib.suppress(psutil.NoSuchProcess):
                 helpers.append(psutil.Process(pid))
-        assert provider.senders()[0] == {"grandchild"}, "Helper never sent"
+        assert provider.senders()[0] == {role}, "The call's child never sent"
         while not all(_stopped(helper) for helper in helpers) and (
             time.monotonic() < done_at + _PARENT_DEATH_STOP_BOUND_SECONDS
         ):
