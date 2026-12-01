@@ -20,7 +20,11 @@ exposure the tuner's queue and evidence read.
 ## Central Invariant
 
 **On one local dataset at most one tuner model call is in flight, and no tuner
-model call is dispatched outside the caps, idle, pause and quota gates.** Every
+model call is dispatched outside the caps, idle, pause and quota gates.** A
+model call is a generation (completion) call. Embedding requests (the
+admission probe, the successor's embedding at publication) are not gated: a
+local install usually serves them locally, and a remote embedding provider
+keeps its own admission. Every
 physical call a local tuner makes goes through `LocalTunerGates.dispatch`, which
 holds the dataset's call lock for the whole call and re-checks each gate under
 it right before the provider is reached: the slow Codex allowance read first,

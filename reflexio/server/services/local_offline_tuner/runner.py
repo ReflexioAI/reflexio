@@ -653,6 +653,8 @@ def _dispatch_only_while_enabled(
     def hook(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
     ) -> Any:
+        # The call's own budget starts now: the reads below spend it too.
+        deadline = time.monotonic() + max(0.0, hard_timeout)
         admitted()
         # Again inside the gates, after their slow allowance read; and the
         # stop flag last, under the call lock: every read above and in the
@@ -665,6 +667,7 @@ def _dispatch_only_while_enabled(
             dispatch,
             stop_requested,
             still_admitted=admitted,
+            deadline=deadline,
         )
 
     return hook

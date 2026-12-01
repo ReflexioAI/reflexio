@@ -1,7 +1,12 @@
 """The local tuners' spending rules: one model call at a time, inside four gates.
 
 CENTRAL INVARIANT: on one local dataset, at most one tuner model call is in
-flight, and no tuner model call is dispatched outside the gates below. Every
+flight, and no tuner model call is dispatched outside the gates below. A
+"model call" is a generation (completion) call, the kind a subscription
+allowance or API-key budget is spent on. Embedding requests (the admission
+probe and the successor's embedding at publication) are not model calls and
+are not gated here: on a local install they are usually served locally, and a
+remote embedding provider keeps its own admission. Every
 physical call a local tuner makes goes through ``LocalTunerGates.dispatch``,
 which holds the dataset's call lock for the whole call and re-checks every gate
 under it, immediately before the provider is reached:
@@ -512,6 +517,7 @@ class LocalTunerGates:
         send: Callable[[], Any],
         stop_requested: Callable[[], bool] | None = None,
         still_admitted: Callable[[], None] | None = None,
+        deadline: float | None = None,
     ) -> Any:
         """Send one tuner model call, alone and inside every gate, or refuse.
 
@@ -533,6 +539,10 @@ class LocalTunerGates:
             still_admitted (Callable[[], None] | None): The caller's own live
                 checks (its switch, its dataset authority), re-run after the
                 slow gate; raises to refuse.
+            deadline (float | None): The call's absolute ``time.monotonic()``
+                deadline when the caller already spent part of
+                ``hard_timeout`` before calling; defaults to now plus
+                ``hard_timeout``.
 
         Returns:
             Any: What ``send`` returned.
@@ -543,11 +553,12 @@ class LocalTunerGates:
                 allowance, the allowance ran out, the caller is stopping or
                 ``still_admitted`` refused; nothing was sent.
         """
-        deadline = time.monotonic() + max(0.0, hard_timeout)
+        if deadline is None:
+            deadline = time.monotonic() + max(0.0, hard_timeout)
         model = params.get("model")
         model = model if isinstance(model, str) else None
         provider = params.get("custom_llm_provider")
-        release = self._acquire(hard_timeout)
+        release = self._acquire(deadline - time.monotonic())
         if release is None:
             raise ProviderRequestGuardError(
                 "another tuner model call is in flight; the model call was not made"

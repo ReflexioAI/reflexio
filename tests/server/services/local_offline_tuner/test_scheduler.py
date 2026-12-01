@@ -371,3 +371,33 @@ def test_a_lone_tuner_reads_no_backlog() -> None:
     )
 
     assert tuner.tick().failed == ()
+
+
+def test_the_hooks_own_reads_spend_the_calls_allowance() -> None:
+    import time
+
+    from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
+
+    class _SlowAuthority:
+        reads = 0
+
+        def read_learning_policy_authority(self) -> Any:
+            self.reads += 1
+            if self.reads == 1:
+                time.sleep(0.3)  # The hook's first read outlasts the allowance.
+            return SimpleNamespace(phase="open", active_policy=PROFILE_AUTHORING_POLICY)
+
+    storage = _SlowAuthority()
+    gates = runner.LocalTunerGates(
+        storage, org_id="local-deadline", require_idle=False, clock=lambda: float(NOW)
+    )
+    hook = runner._dispatch_only_while_enabled(  # noqa: SLF001
+        _Switch(True), storage, gates, None
+    )
+    dispatched: list[bool] = []
+
+    with pytest.raises(runner.ProviderRequestGuardError):
+        hook({"model": "provider/model"}, 0.2, lambda: dispatched.append(True))
+
+    assert dispatched == []
+    assert gates.ledger().calls == {}

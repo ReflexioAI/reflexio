@@ -102,6 +102,15 @@ def _stop(process: subprocess.Popen[str]) -> None:
     if os.name != "nt":
         with contextlib.suppress(OSError):
             os.killpg(process.pid, signal.SIGKILL)
+    else:
+        # The whole tree, so a child holding stdout cannot block the reader.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(  # noqa: S603 - fixed argv, our own child's pid
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],  # noqa: S607
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
     with contextlib.suppress(OSError):
         process.kill()
     process.wait(timeout=5)
