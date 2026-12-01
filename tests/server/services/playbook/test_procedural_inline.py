@@ -1,6 +1,7 @@
 """Actual inline/manual retained-output lifecycle for the selected method."""
 
 import json
+import re
 from unittest.mock import Mock
 
 import litellm
@@ -526,7 +527,13 @@ def test_manual_partial_provider_failure_is_recorded_not_claimed_as_automatic_re
         return wire(params, timeout)
 
     monkeypatch.setattr(client, "_completion_with_hard_timeout", outage)
-    with pytest.raises(RuntimeError, match="did not complete"):
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(
+            "did not complete: error "
+            "(ProviderRequestGuardError/procedural_provider_interrupted)"
+        ),
+    ):
         service.run(_manual_request())
     with storage._stream_sql(read_only=True) as db:
         rows = db.query(
@@ -542,4 +549,32 @@ def test_manual_partial_provider_failure_is_recorded_not_claimed_as_automatic_re
     assert checkpoint["physical_calls"] == 2
     assert len(checkpoint["completed"]) == 1
     assert len(calls) == 2
+    assert storage.get_user_playbooks(user_id="u", agent_version="v") == []
+
+
+def test_manual_stage_failure_message_names_its_cause(pipeline, monkeypatch):
+    """Error trackers group by message, so a failed run names its cause.
+
+    Only the exception class and its type-derived kind may appear; the
+    exception's own text can carry tenant content and must stay out.
+    """
+    _, storage, service, client, calls, _ = inline_setup(pipeline, monkeypatch)
+    wire = client._completion_with_hard_timeout
+    secret = "tenant-visible text that must not reach the message"
+
+    def failing_stage(params, timeout):
+        if "source_observations" in yaml.safe_load(params["messages"][1]["content"]):
+            calls.append(params)
+            raise ValueError(secret)
+        return wire(params, timeout)
+
+    monkeypatch.setattr(client, "_completion_with_hard_timeout", failing_stage)
+    with pytest.raises(RuntimeError) as raised:
+        service.run(_manual_request())
+    # The LLM client wraps the stage error; the label carries that class.
+    assert (
+        "Procedural playbook extraction did not complete: "
+        "error (LiteLLMClientError/non_transient)"
+    ) in str(raised.value)
+    assert secret not in str(raised.value)
     assert storage.get_user_playbooks(user_id="u", agent_version="v") == []
