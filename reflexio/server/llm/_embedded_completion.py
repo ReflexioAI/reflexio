@@ -5,31 +5,18 @@ import multiprocessing
 import os
 import pickle
 import socket
-import threading
 import time
-from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
 from typing import Any, cast
 
 
 def watch_embedded_listener() -> None:
     """Keep watching through result queue shutdown, including a blocked feeder."""
-    parent = multiprocessing.parent_process()
-    if parent is None:
+    if multiprocessing.parent_process() is None:
         raise RuntimeError("An embedded completion requires an owning listener")
-    sentinel = parent.sentinel
+    from reflexio.server.llm._native_cli import bind_worker_to_parent
 
-    def stop_after_listener_exit() -> None:
-        wait([sentinel])
-        os._exit(1)
-
-    if wait([sentinel], timeout=0):
-        os._exit(1)
-    threading.Thread(
-        target=stop_after_listener_exit,
-        name="reflexio-completion-listener",
-        daemon=True,
-    ).start()
+    bind_worker_to_parent()
 
 
 def capture_embedded_call(params: dict[str, Any], deadline: float) -> bytes:

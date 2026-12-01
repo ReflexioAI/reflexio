@@ -324,14 +324,17 @@ def test_embedded_catalog_capture_respects_the_attempt_deadline(monkeypatch):
 
 
 def test_spawn_handshake_carries_only_completion_ownership_handles():
-    from reflexio.server.llm._native_cli import NativeCLIOwner
+    from reflexio.server.llm._embedded_completion import run_embedded_completion
+    from reflexio.server.llm._native_cli import NativeCLIOwner, run_bound_to_parent
 
     native = NativeCLIOwner(time.monotonic() + 5)
     context = Mock()
     try:
         native.create_embedded_worker(context)
-        args = context.Process.call_args.kwargs["args"]
-        assert args == (
+        process = context.Process.call_args.kwargs
+        assert process["target"] is run_bound_to_parent
+        assert process["args"] == (
+            run_embedded_completion,
             native.context.directory,
             context.Queue.return_value,
             native.deadline,

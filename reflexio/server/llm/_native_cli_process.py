@@ -10,13 +10,15 @@ import logging
 import os
 import pickle
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -34,6 +36,90 @@ PRELAUNCH_REJECTED = 75
 _REAP_EMPTY = 0
 _REAP_RETRY = 1
 _REAP_RETAINED = 2
+
+
+_PARENT_POLL_SECONDS = 0.2
+
+
+def stop_with_parent(
+    parent_exited: Callable[[float | None], bool], stop: Callable[[], None]
+) -> None:
+    """Invariant: no completion worker or its children outlive the launching process.
+
+    A launching process that dies cannot enforce its hard timeout, so each
+    child it starts for a completion watches it and calls ``stop`` once it is
+    gone. ``parent_exited`` waits up to its timeout for a portable signal
+    (a pipe at EOF, or the parent's process handle on Windows). POSIX also
+    checks reparenting, because a forked sibling can hold a copy of the pipe.
+    ``PR_SET_PDEATHSIG`` is not used: Linux sends it when the forking THREAD
+    exits, and workers are forked from short-lived request threads.
+    """
+    parent = os.getppid()
+    timeout = None if os.name == "nt" else _PARENT_POLL_SECONDS
+
+    def watch() -> None:
+        try:
+            while not parent_exited(timeout):
+                if os.name != "nt" and os.getppid() != parent:
+                    break
+        except BaseException:  # noqa: BLE001, S110 - an unreadable signal means gone
+            pass
+        stop()
+
+    threading.Thread(target=watch, name="reflexio-parent-watch", daemon=True).start()
+
+
+def kill_process_tree(process: subprocess.Popen[Any]) -> None:
+    """Kill a child started by ``popen_tree_options`` and all its descendants."""
+    if os.name == "nt":
+        # TerminateProcess does not end children: "When the system is
+        # terminating a process, it does not terminate any child processes".
+        taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32")
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(  # noqa: S603 - fixed system tool, numeric pid
+                [str(taskkill / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+    elif process.returncode is None:
+        # The unreaped leader keeps its process-group id from being reused.
+        with suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with suppress(OSError):
+        process.kill()
+
+
+def popen_tree_options() -> dict[str, Any]:
+    """Start a child in its own process group so its whole tree can be killed."""
+    return {} if os.name == "nt" else {"start_new_session": True}
+
+
+def _stdin_closed(timeout: float | None) -> bool:
+    """Whether the launching process closed (or lost) this owner's stdin."""
+    descriptor = sys.stdin.fileno()
+    if os.name != "nt":
+        import select
+
+        if not select.select([descriptor], [], [], timeout)[0]:
+            return False
+    # Windows pipes are not selectable; a blocking read returns on EOF.
+    return not os.read(descriptor, 1)
+
+
+_parent_exited = threading.Event()
+_launch_lock = threading.Lock()
+_launched: list[subprocess.Popen[str]] = []
+
+
+def _stop_cli_after_parent_exit() -> None:
+    with _launch_lock:
+        _parent_exited.set()
+        launched = list(_launched)
+    for process in launched:
+        kill_process_tree(process)
 
 
 def private_scratch_root(root: Path) -> os.stat_result:
@@ -368,13 +454,18 @@ def _run(
     )
     execution.exit_confirmed = False
     try:
-        process = subprocess.Popen(  # noqa: S603 — constructed provider argv
-            argv,
-            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **kwargs,
-        )
+        with _launch_lock:
+            if _parent_exited.is_set():
+                raise OSError("Native CLI launching process exited")
+            process = subprocess.Popen(  # noqa: S603 — constructed provider argv
+                argv,
+                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **popen_tree_options(),
+                **kwargs,
+            )
+            _launched.append(process)
     except OSError:
         # Popen reports failed OS creation/exec after collecting its failed child.
         execution.exit_confirmed = True
@@ -387,7 +478,7 @@ def _run(
         execution.exit_confirmed = True
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
     except BaseException as exc:
-        process.kill()
+        kill_process_tree(process)
         process.wait()
         execution.exit_confirmed = True
         if isinstance(exc, subprocess.TimeoutExpired):
@@ -461,6 +552,9 @@ def _execute_cli_request(
 if __name__ == "__main__":
     if sys.argv[1] == "--retire-scratch":
         sys.exit(_retire_current_generation(Path(sys.argv[2])))
+    # The launching process holds this owner's stdin open until it collects
+    # the owner. EOF means it died: stop the CLI and everything it started.
+    stop_with_parent(_stdin_closed, _stop_cli_after_parent_exit)
     sys.exit(
         native_cli_main(
             sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), len(sys.argv) == 5
