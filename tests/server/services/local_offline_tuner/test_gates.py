@@ -507,3 +507,24 @@ def test_admission_closing_during_the_charge_refuses_uncharged(
 
     assert sent == []
     assert gate.ledger().calls == {}
+
+
+def test_the_default_allowance_read_is_capped_by_the_calls_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[float] = []
+
+    def read(route: str, *, timeout: float) -> float | None:
+        del route
+        seen.append(timeout)
+        return 90.0
+
+    monkeypatch.setattr(gates, "read_codex_remaining_percent", read)
+    gate = gates.LocalTunerGates(
+        _storage(tmp_path), org_id="local", require_idle=False, clock=lambda: NOW
+    )
+
+    gate.dispatch("playbook", {"model": "local-cli/codex"}, 2.0, lambda: None)
+
+    assert len(seen) == 1
+    assert 0 < seen[0] <= 2.0

@@ -76,7 +76,10 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
 from reflexio.server.llm import ProviderRequestGuardError
-from reflexio.server.llm._codex_allowance import read_codex_remaining_percent
+from reflexio.server.llm._codex_allowance import (
+    CODEX_ALLOWANCE_READ_TIMEOUT_SECONDS,
+    read_codex_remaining_percent,
+)
 from reflexio.server.llm._native_model_ref import MODEL_PREFIX, PROVIDER_KEY
 from reflexio.server.llm._provider_concurrency import on_current_provider_slot_retired
 from reflexio.server.llm.failure import exception_chain
@@ -404,10 +407,16 @@ class LocalTunerGates:
             else FileLock(f"{prefix}.call.lock", thread_local=False)
         )
 
-    def _read_allowance(self, model: str) -> float | None:
-        reader = self._codex_allowance or read_codex_remaining_percent
+    def _read_allowance(self, model: str, budget: float | None) -> float | None:
+        timeout = CODEX_ALLOWANCE_READ_TIMEOUT_SECONDS
+        if budget is not None:
+            timeout = min(timeout, budget)
+        if timeout <= 0:
+            return None
         try:
-            return reader(model)
+            if self._codex_allowance is not None:
+                return self._codex_allowance(model)
+            return read_codex_remaining_percent(model, timeout=timeout)
         except Exception as exc:  # noqa: BLE001 - unknown is a refusal, not a crash
             logger.warning(
                 "event=local_tuner_codex_allowance_failed error_class=%s",
@@ -442,13 +451,20 @@ class LocalTunerGates:
         return None
 
     def _allowance_refusal(
-        self, model: str | None, custom_llm_provider: Any
+        self,
+        model: str | None,
+        custom_llm_provider: Any,
+        budget: float | None = None,
     ) -> GateRefusal | None:
-        """The Codex allowance gate; launches the Codex CLI on that route only."""
+        """The Codex allowance gate; launches the Codex CLI on that route only.
+
+        ``budget`` caps the read in seconds (a call's remaining allowance); a
+        read that cannot finish inside it is unknown, so the gate refuses.
+        """
         if model is None or native_host(model, custom_llm_provider) != _CODEX_HOST:
             return None
         route = model if model.startswith(MODEL_PREFIX) else MODEL_PREFIX + model
-        remaining = self._read_allowance(route)
+        remaining = self._read_allowance(route, budget)
         if remaining is None:
             return "codex_allowance_unknown"
         if remaining < CODEX_MIN_REMAINING_PERCENT:
@@ -565,7 +581,9 @@ class LocalTunerGates:
             )
         handed_off = False
         try:
-            refusal = self._allowance_refusal(model, provider)
+            refusal = self._allowance_refusal(
+                model, provider, deadline - time.monotonic()
+            )
             if refusal is not None:
                 raise LocalTunerGateClosedError(refusal)
             if still_admitted is not None:

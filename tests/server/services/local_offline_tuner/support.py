@@ -99,7 +99,9 @@ def report_codex_allowance(
     monkeypatch: pytest.MonkeyPatch, remaining: float | None
 ) -> None:
     """Answer the gates' Codex allowance read without launching a CLI."""
-    monkeypatch.setattr(gates, "read_codex_remaining_percent", lambda _route: remaining)
+    monkeypatch.setattr(
+        gates, "read_codex_remaining_percent", lambda _route, **_kwargs: remaining
+    )
 
 
 def refuse_network(monkeypatch: pytest.MonkeyPatch) -> None:

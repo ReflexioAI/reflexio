@@ -122,6 +122,24 @@ def test_no_codex_executable_is_unknown(
         ({"rateLimits": None}, None),
         (None, None),
         (json.loads('{"rateLimits": {}}'), None),
+        (
+            {
+                "rateLimits": {"primary": _window(10)},
+                "rateLimitsByLimitId": {
+                    "codex": {"primary": _window(10)},
+                    "other-model": {"primary": _window(90)},
+                },
+            },
+            10.0,
+        ),
+        (
+            {
+                "rateLimits": {"primary": _window(10)},
+                "rateLimitsByLimitId": {"other": {"primary": "bad"}},
+            },
+            None,
+        ),
+        ({"rateLimits": {"primary": _window(10)}, "rateLimitsByLimitId": []}, None),
     ],
 )
 def test_remaining_percent_reads_only_well_formed_windows(

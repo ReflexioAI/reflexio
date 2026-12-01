@@ -86,7 +86,7 @@ class _Audit:
             clock=self.clock,
         )
 
-    def read_allowance(self, route: str) -> float | None:
+    def read_allowance(self, route: str, **_kwargs: Any) -> float | None:
         assert route == self.route, "the allowance was read for another route"
         self.allowance_reads += 1
         return self.allowance
@@ -362,7 +362,7 @@ def test_a_user_returning_during_the_allowance_read_costs_no_turn(
     context, dispatched, audit = _audited(tmp_path, monkeypatch, contexts, route)
     seed_served_playbook(context.storage)
 
-    def user_returns(read_route: str) -> float | None:
+    def user_returns(read_route: str, **_kwargs: Any) -> float | None:
         context.storage.add_request(
             Request(
                 request_id="during-probe",

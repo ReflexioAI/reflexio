@@ -64,24 +64,8 @@ _REQUESTS = (
 )
 
 
-def remaining_percent(result: Any) -> float | None:
-    """The share of the allowance left, from one ``account/rateLimits/read`` result.
-
-    The tightest window decides: the larger ``usedPercent`` of ``primary`` and
-    ``secondary``. A backend that says ordinary usage is not allowed leaves 0.
-
-    Args:
-        result (Any): The JSON-RPC ``result`` object.
-
-    Returns:
-        float | None: Percent remaining in ``[0, 100]``, or ``None`` when the
-        result carries no usable window.
-    """
-    if not isinstance(result, dict):
-        return None
-    if result.get("ordinaryUsageAllowed") is False:
-        return 0.0
-    snapshot = result.get("rateLimits")
+def _snapshot_used(snapshot: Any) -> list[float] | None:
+    """``usedPercent`` of a snapshot's windows; ``None`` when any is malformed."""
     if not isinstance(snapshot, dict):
         return None
     used: list[float] = []
@@ -98,6 +82,40 @@ def remaining_percent(result: Any) -> float | None:
         ):
             return None
         used.append(float(value))
+    return used
+
+
+def remaining_percent(result: Any) -> float | None:
+    """The share of the allowance left, from one ``account/rateLimits/read`` result.
+
+    The tightest window decides, across the default ``rateLimits`` snapshot
+    and every bucket in ``rateLimitsByLimitId``: the read does not say which
+    bucket a model draws on, so every bucket must clear the floor. A backend
+    that says ordinary usage is not allowed leaves 0.
+
+    Args:
+        result (Any): The JSON-RPC ``result`` object.
+
+    Returns:
+        float | None: Percent remaining in ``[0, 100]``, or ``None`` when the
+        result carries no usable window or any malformed one.
+    """
+    if not isinstance(result, dict):
+        return None
+    if result.get("ordinaryUsageAllowed") is False:
+        return 0.0
+    snapshots = [result.get("rateLimits")]
+    buckets = result.get("rateLimitsByLimitId")
+    if isinstance(buckets, dict):
+        snapshots.extend(buckets.values())
+    elif buckets is not None:
+        return None
+    used: list[float] = []
+    for snapshot in snapshots:
+        windows = _snapshot_used(snapshot)
+        if windows is None:
+            return None
+        used.extend(windows)
     if not used:
         return None
     return min(100.0, max(0.0, 100.0 - max(used)))
