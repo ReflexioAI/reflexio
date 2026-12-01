@@ -35,7 +35,10 @@ under it, immediately before the provider is reached:
 
 The call lock is an in-process lock plus a file lock beside the SQLite file
 (``<db>.offline_tuner.call.lock``), so the run-now route, the scheduler, every
-tuner and a second process on the same dataset share it. It closes the gap the
+tuner and a second process on the same dataset share it. Once a call is sent
+the lock is released with the call's provider permit
+(``on_current_provider_slot_retired``), so an isolated worker or native CLI
+that outlives a timeout holds it until the process actually exits. It closes the gap the
 admission lease leaves: a lease can lapse during a long call, and the attempt
 admitted after it then waits here instead of calling alongside it.
 
@@ -70,6 +73,7 @@ from filelock import Timeout as FileLockTimeout
 from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm._codex_allowance import read_codex_remaining_percent
 from reflexio.server.llm._native_model_ref import MODEL_PREFIX, PROVIDER_KEY
+from reflexio.server.llm._provider_concurrency import on_current_provider_slot_retired
 from reflexio.server.llm.failure import exception_chain
 
 logger = logging.getLogger(__name__)
@@ -269,11 +273,12 @@ class _Store:
 
 def _read_ledger(path: Path, day: str) -> GateLedger:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except FileNotFoundError:
         return GateLedger(day=day, calls={})
     try:
-        return _parse_ledger(raw)
+        # UnicodeDecodeError is a ValueError: undecodable bytes are corrupt too.
+        return _parse_ledger(raw.decode("utf-8"))
     except (ValueError, KeyError, TypeError) as exc:
         logger.warning(
             "event=local_tuner_ledger_unreadable error_class=%s "
@@ -466,28 +471,37 @@ class LocalTunerGates:
             refusal = self._allowance_refusal(model, None)
         return refusal
 
-    def _acquire(self, timeout: float) -> bool:
+    def _acquire(self, timeout: float) -> Callable[[], None] | None:
+        """Take the call lock; return its once-only release, or None on timeout."""
         deadline = time.monotonic() + max(0.0, timeout)
         if not self._thread_lock.acquire(timeout=max(0.0, timeout)):
-            return False
-        if self._file_lock is None:
-            return True
-        try:
-            self._file_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
-        except FileLockTimeout:
-            self._thread_lock.release()
-            return False
-        except BaseException:
-            self._thread_lock.release()
-            raise
-        return True
+            return None
+        file_lock = self._file_lock
+        if file_lock is not None:
+            try:
+                file_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+            except FileLockTimeout:
+                self._thread_lock.release()
+                return None
+            except BaseException:
+                self._thread_lock.release()
+                raise
+        guard = threading.Lock()
+        released = False
 
-    def _release(self) -> None:
-        try:
-            if self._file_lock is not None:
-                self._file_lock.release()
-        finally:
-            self._thread_lock.release()
+        def release() -> None:
+            nonlocal released
+            with guard:
+                if released:
+                    return
+                released = True
+            try:
+                if file_lock is not None:
+                    file_lock.release()
+            finally:
+                self._thread_lock.release()
+
+        return release
 
     def dispatch(
         self,
@@ -532,10 +546,12 @@ class LocalTunerGates:
         model = params.get("model")
         model = model if isinstance(model, str) else None
         provider = params.get("custom_llm_provider")
-        if not self._acquire(hard_timeout):
+        release = self._acquire(hard_timeout)
+        if release is None:
             raise ProviderRequestGuardError(
                 "another tuner model call is in flight; the model call was not made"
             )
+        handed_off = False
         try:
             refusal = self._allowance_refusal(model, provider)
             if refusal is not None:
@@ -555,6 +571,10 @@ class LocalTunerGates:
                     "the model call was not made"
                 )
             self._charge(tuner, model, provider)
+            # From here the lock is released with the call's provider permit:
+            # when an isolated worker or native process outlives a timeout,
+            # the permit (and this lock) are held until it actually exits.
+            handed_off = on_current_provider_slot_retired(release)
             try:
                 response = send()
             except Exception as exc:
@@ -564,7 +584,8 @@ class LocalTunerGates:
                 self._pause("reply_envelope")
             return response
         finally:
-            self._release()
+            if not handed_off:
+                release()
 
     def _charge(self, tuner: str, model: str | None, provider: Any) -> None:
         now = self._clock()

@@ -306,3 +306,41 @@ def test_the_live_gates_are_reread_after_the_slow_allowance_probe(
     assert closed.value.code == "user_active"
     assert order == ["probe", "still_admitted"]
     assert sent == []
+
+
+def test_an_undecodable_ledger_is_a_spent_day(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    path = Path(f"{Path(storage.db_path).resolve()}.offline_tuner.calls.json")
+    path.write_bytes(b"\xff\xfe\x00not utf-8")
+
+    assert _gates(storage).admission_refusal("playbook", "x/y") == "daily_cap_reached"
+    tomorrow = _gates(storage, clock=NOW + 24 * 60 * 60)
+    assert tomorrow.admission_refusal("playbook", "x/y") is None
+
+
+def test_the_call_lock_is_held_until_the_provider_permit_retires(
+    tmp_path: Path,
+) -> None:
+    from reflexio.server.llm import _provider_concurrency as concurrency
+
+    storage = _storage(tmp_path)
+    first, second = _gates(storage), _gates(storage)
+    worker: list[Any] = []
+
+    def times_out_with_a_live_worker() -> None:
+        # The isolated worker outlives the caller, as on a hard timeout.
+        worker.append(concurrency.retain_current_provider_slot())
+        raise TimeoutError("hard timeout")
+
+    with (
+        pytest.raises(TimeoutError),
+        concurrency.named_provider_slot("tuner-gates-test"),
+    ):
+        first.dispatch("playbook", {"model": "x/y"}, 1.0, times_out_with_a_live_worker)
+
+    # The caller has returned; its worker has not exited.
+    with pytest.raises(gates.ProviderRequestGuardError, match="in flight"):
+        second.dispatch("profile", {"model": "x/y"}, 0.05, lambda: None)
+
+    worker[0]()  # The worker exits and releases its permit.
+    second.dispatch("profile", {"model": "x/y"}, 0.05, lambda: None)

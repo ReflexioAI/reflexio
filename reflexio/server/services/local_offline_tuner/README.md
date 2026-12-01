@@ -31,7 +31,7 @@ holds it on real SQLite for each host CLI and an API-key route.
 
 | Rule | Value | Where it is enforced |
 |------|-------|----------------------|
-| One call in flight; tuners alternate | one call lock per dataset (in-process lock + `<db>.offline_tuner.call.lock`); the scheduler offers the tuner that started the last attempt its turn last, and otherwise the bigger backlog first | `gates.LocalTunerGates.dispatch`, `scheduler.turn_order` |
+| One call in flight; tuners alternate | one call lock per dataset (in-process lock + `<db>.offline_tuner.call.lock`), released with the call's provider permit (`on_current_provider_slot_retired`), so a worker or native CLI that outlives a timeout keeps it until it exits; the scheduler offers the tuner that started the last attempt its turn last, and otherwise the bigger backlog first | `gates.LocalTunerGates.dispatch`, `scheduler.turn_order` |
 | Daily cap per tuner | 10 calls/UTC day on a `local-cli/<host>` route (a host CLI on its subscription login: Claude Code, Codex, OpenCode); 50 on any other route (an API key). Read from the call's own route; nothing else is named | `gates.daily_call_cap`, charged in `dispatch` before the call is sent |
 | Idle user (scheduled runs) | no call while the dataset has a request created in the last 30 minutes (`requests.created_at`, the record every published claude-smart turn writes). Run-now skips this gate | `gates._user_active` |
 | Rate-limit pause | a call failing with provider rate-limit evidence (`rate_limit_evidence`, or a host CLI's usage-limit message in `USAGE_LIMIT_PHRASES`), or returning a rate-limit envelope in its body, pauses every tuner for 5 hours from that call | `gates.LocalTunerGates._pause_on_rate_limit` |
