@@ -52,7 +52,7 @@ from reflexio.server.llm._native_cli import (
     NativeCLIOwner,
     native_cli_worker,
 )
-from reflexio.server.llm._native_cli_process import try_scratch_lease
+from reflexio.server.llm._native_cli_process import kill_worker_group, try_scratch_lease
 from reflexio.server.llm._native_model_ref import (
     authorize_native_model,
     native_request_authority,
@@ -121,7 +121,15 @@ def retire_completion_worker(
     if process.pid is None:
         close_handles()
         return
+
+    def stop_worker_group() -> None:
+        # A worker is a session leader; anything provider code started in it
+        # must not outlive the call. Only a real worker owns a group id.
+        if isinstance(process, BaseProcess) and process.pid is not None:
+            kill_worker_group(process.pid)
+
     if not process.is_alive():
+        stop_worker_group()
         process.join()
         close_handles()
         return
@@ -142,6 +150,7 @@ def retire_completion_worker(
             release()
 
     try:
+        stop_worker_group()
         process.kill()
         threading.Thread(
             target=reap, name="reflexio-completion-reaper", daemon=True

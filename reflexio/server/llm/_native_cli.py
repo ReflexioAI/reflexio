@@ -31,10 +31,12 @@ from reflexio.server.llm._native_cli_process import (
     PRELAUNCH_REJECTED,
     _publish,
     ensure_scratch_generation,
+    importable_reference,
     prepare_embedded_scratch,
     private_scratch_root,
     reject_invalid_launch_strings,
     remove_embedded_scratch,
+    run_bound_to_parent,
 )
 from reflexio.server.llm._provider_concurrency import retain_current_provider_slot
 
@@ -325,9 +327,19 @@ class NativeCLIOwner:
         result_queue = None
         try:
             result_queue = context.Queue(maxsize=1)
+            # An unknown context relies on its sentinel alone.
+            start_method = getattr(context, "get_start_method", None)
+            direct = callable(start_method) and start_method() in ("fork", "spawn")
             process = context.Process(
-                target=target,
-                args=(payload, result_queue, self.deadline, *native),
+                target=run_bound_to_parent,
+                args=(
+                    os.getpid() if direct else None,
+                    importable_reference(target),
+                    payload,
+                    result_queue,
+                    self.deadline,
+                    *native,
+                ),
                 daemon=True,
             )
             return process, result_queue
@@ -457,19 +469,26 @@ class NativeCLIOwner:
                 self.context.directory,
                 str(counter),
                 repr(self.deadline),
+                str(os.getpid()),
             ]
             if self.context.supervised:
                 command.append("supervised")
+            # The owner stops its CLI tree once this stdin reaches EOF, which
+            # also happens when this process dies without cleaning up.
             broker = subprocess.Popen(  # noqa: S603 — owned stdlib-only helper
                 command,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 close_fds=True,
             )
         except OSError:
             task.exit_confirmed = True
             raise
         task.process = broker
-        returncode = broker.wait()
+        try:
+            returncode = broker.wait()
+        finally:
+            if broker.stdin is not None:
+                broker.stdin.close()
         if self.context.supervised and returncode == PRELAUNCH_REJECTED:
             task.exit_confirmed = True
             raise RuntimeError("Native launch owner rejected the request before launch")
