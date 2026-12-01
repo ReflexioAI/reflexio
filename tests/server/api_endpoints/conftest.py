@@ -12,6 +12,20 @@ from reflexio.server.cache.reflexio_cache import (
     get_reflexio,
     invalidate_reflexio_cache,
 )
+from reflexio.server.rate_limit import limiter
+
+
+@pytest.fixture(autouse=True)
+def _reset_route_rate_limits():
+    """Give every test its own route quota.
+
+    ``limiter`` is process-global and every ``TestClient`` shares the
+    ``testclient`` key, so without this a test's 429 depends on how many
+    requests earlier tests in the same worker sent to that route.
+    """
+    limiter.reset()
+    yield
+    limiter.reset()
 
 
 @pytest.fixture
