@@ -71,6 +71,7 @@ def _profile_tuning_catalog() -> list[dict[str, Any]]:
             "CREATE TABLE profiles(profile_id TEXT PRIMARY KEY, created_at, status);"
             "CREATE TABLE interactions(interaction_id INTEGER PRIMARY KEY);"
             "CREATE TABLE requests(request_id TEXT PRIMARY KEY);"
+            "CREATE TABLE subject_write_barriers(subject_ref TEXT, status TEXT);"
         )
         base = _catalog(reference, 1_000)
         migrate_profile_tuning(reference)

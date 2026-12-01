@@ -28,6 +28,16 @@ has to differ.
   would stall every local write, and learning compute refuses to start inside
   a writer. It re-runs its whole check in a short transaction on entry and at
   each compute admission, immediately before the transport sends.
+* **Send hold.** In place of those row locks, the entry check records a
+  durable, bounded hold (``send_hold_until``) on the reserved attempt in the
+  same transaction that proved the subject is not being erased. Erasure is
+  ordered after the hold instead of racing the transport: the user clear (the
+  SQLite erasure) waits for it outside the writer, and a trigger refuses to
+  begin a ``subject_write_barriers`` erasure while it is live. The scope also
+  installs a model-call deadline inside the hold, so the transport kills a
+  call before the hold lapses; a crashed sender's hold lapses by itself. The
+  hold is released when the scope exits. It orders subject erasure only;
+  other deletes of bound rows still invalidate the result at settlement.
 * **Pending content search.** ``pending`` proposal content is mirrored into
   ``profile_tuning_pending_fts`` and its Unicode n-gram twin by triggers, the
   same pattern ``profiles`` uses, for the provisional search overlay.
@@ -36,6 +46,7 @@ has to differ.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
 import threading
@@ -47,6 +58,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID
 
+from reflexio.server.llm.call_deadline import model_deadline
 from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.services.durable_learning.learning_admission import (
     LearningWork,
@@ -84,7 +96,18 @@ from reflexio.server.work_scope import current_project_id
 if TYPE_CHECKING:
     from reflexio.server.services.storage.storage_base import BaseStorage
 
+logger = logging.getLogger(__name__)
+
 type Binding = tuple[int, str, str, str]
+
+#: How long one dispatch scope may hold off erasure of its subject: the shared
+#: client's own ceiling for one ladder walk. The scope's model-call deadline
+#: ends ``_SEND_HOLD_MARGIN_SECONDS`` earlier, so the transport stops a call
+#: before the hold lapses even across a small wall-clock step.
+_SEND_HOLD_SECONDS = 600.0
+_SEND_HOLD_MARGIN_SECONDS = 5.0
+#: How often a user clear re-checks a live send hold while it waits.
+_SEND_HOLD_POLL_SECONDS = 0.05
 
 #: Targets per page, and the anchor/fresh message bounds of one packet.
 _PAGE = 64
@@ -150,6 +173,8 @@ CREATE TABLE IF NOT EXISTS profile_tuning_attempts (
     served_model TEXT,
     content TEXT,
     embedding TEXT,
+    -- Unix time until which an admitted send holds off the subject's erasure.
+    send_hold_until REAL,
     CHECK (
         (status = 'pending' AND content IS NOT NULL AND embedding IS NOT NULL)
         OR (status <> 'pending' AND content IS NULL AND embedding IS NULL)
@@ -183,6 +208,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_tuning_one_pending
     ON profile_tuning_attempts(profile_id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_pending_user
     ON profile_tuning_attempts(user_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_send_hold
+    ON profile_tuning_attempts(governance_subject_ref)
+    WHERE send_hold_until IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_evidence_interaction
     ON profile_tuning_evidence(interaction_id);
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_evidence_request
@@ -205,6 +233,26 @@ END;
 CREATE TRIGGER IF NOT EXISTS profile_tuning_profile_deleted
 AFTER DELETE ON profiles BEGIN
     DELETE FROM profile_tuning_attempts WHERE profile_id = OLD.profile_id;
+END;
+
+-- Erasure cannot begin while an admitted send holds its subject.
+CREATE TRIGGER IF NOT EXISTS profile_tuning_send_orders_erasure
+BEFORE INSERT ON subject_write_barriers
+WHEN NEW.status IN ('erasing', 'erased') AND EXISTS (
+    SELECT 1 FROM profile_tuning_attempts
+     WHERE governance_subject_ref = NEW.subject_ref AND status = 'reserved'
+       AND send_hold_until > ((julianday('now') - 2440587.5) * 86400.0)
+) BEGIN
+    SELECT RAISE(ABORT, 'profile tuner send in flight');
+END;
+CREATE TRIGGER IF NOT EXISTS profile_tuning_send_orders_erasure_update
+BEFORE UPDATE OF status, subject_ref ON subject_write_barriers
+WHEN NEW.status IN ('erasing', 'erased') AND EXISTS (
+    SELECT 1 FROM profile_tuning_attempts
+     WHERE governance_subject_ref = NEW.subject_ref AND status = 'reserved'
+       AND send_hold_until > ((julianday('now') - 2440587.5) * 86400.0)
+) BEGIN
+    SELECT RAISE(ABORT, 'profile tuner send in flight');
 END;
 
 -- Pending proposal content, for the provisional search overlay.
@@ -326,6 +374,19 @@ def _source_sha256(text: str) -> str:
     return sha256(text.encode()).hexdigest()
 
 
+class ProfileTuningSendInFlightError(Exception):
+    """A user clear found a live send hold; retry it after ``until``."""
+
+    def __init__(self, until: float) -> None:
+        super().__init__("Profile tuner send in flight")
+        self.until = until
+
+
+def wait_for_profile_tuning_send(until: float) -> None:
+    """Sleep briefly toward a send hold's lapse; the caller re-checks after."""
+    time.sleep(max(0.0, min(_SEND_HOLD_POLL_SECONDS, until - time.time())))
+
+
 def _packet_project_id() -> str:
     """The one non-empty project a local packet names; see the module docstring."""
     return receipt_project_id()
@@ -431,23 +492,30 @@ class SQLiteProfileTuningMixin:
         fresh_after: int,
         now: int,
     ) -> list[ProfileTuningEvidenceRow] | None:
-        """Every anchor plus the newest fresh admitted messages, in native order."""
+        """Every anchor plus the newest fresh admitted messages, in native order.
+
+        Anchors are the stored ``source_interaction_ids``, bound by id, owner
+        and request provenance only: consolidation merges profiles across
+        sources and keeps every merged anchor. Fresh evidence must come from
+        the profile's own source.
+        """
         select = (
             "SELECT i.interaction_id, i.request_id, r.session_id, lower(i.role) AS role, "
             "i.ingestion_seq, i.content, r.learning_admission, r.created_at "
             "FROM interactions i JOIN requests r "
             "ON r.request_id = i.request_id AND r.user_id = i.user_id "
-            "WHERE i.user_id = ? AND COALESCE(r.source, '') = ? "
+            "WHERE i.user_id = ? "
             "AND r.evaluation_only = 0 AND lower(i.role) IN ('user', 'assistant') "
             f"AND trim(i.content, {_BLANK}) <> '' "
         )
         marks = ",".join("?" for _ in anchors)
         anchor_rows = self.conn.execute(
             f"{select} AND i.interaction_id IN ({marks})",  # noqa: S608
-            (user_id, source, *anchors),
+            (user_id, *anchors),
         ).fetchall()
         fresh_rows = self.conn.execute(
-            f"{select} AND i.interaction_id NOT IN ({marks}) "  # noqa: S608
+            f"{select} AND COALESCE(r.source, '') = ? "  # noqa: S608
+            f"AND i.interaction_id NOT IN ({marks}) "
             "AND json_extract(r.learning_admission, '$.profile.eligible') = 1 "
             "AND i.ingestion_seq BETWEEN json_extract(r.learning_admission, '$.min_seq') "
             "AND json_extract(r.learning_admission, '$.max_seq') "
@@ -658,8 +726,14 @@ class SQLiteProfileTuningMixin:
                 == 1
             )
 
-    def _check_dispatch(self, selected: ProfileTuningInput) -> None:
-        """One short writer transaction proving the packet may still be sent."""
+    def _check_dispatch(
+        self, selected: ProfileTuningInput, hold_until: float, *, take: bool
+    ) -> None:
+        """One short writer transaction proving the packet may still be sent.
+
+        With ``take``, records the send hold in the same transaction; without,
+        requires that hold to still be the packet's and not about to lapse.
+        """
         user = self._user_in_scope(selected)
         work = LearningWork(
             self.org_id,
@@ -685,7 +759,8 @@ class SQLiteProfileTuningMixin:
                     "Profile tuner evidence changed"
                 )
             reserved = self.conn.execute(
-                "SELECT predecessor_guard FROM profile_tuning_attempts "
+                "SELECT predecessor_guard, send_hold_until "
+                "FROM profile_tuning_attempts "
                 "WHERE packet_id = ? AND user_id = ? AND root_request_id = ? "
                 "AND candidate_version = ? AND status = 'reserved'",
                 (selected.packet.packet_id, user, selected.root_request_id, VERSION),
@@ -696,22 +771,64 @@ class SQLiteProfileTuningMixin:
                 raise ProfileTuningDispatchUnavailableError(
                     "Profile tuner reservation is unavailable"
                 )
+            if take:
+                self.conn.execute(
+                    "UPDATE profile_tuning_attempts SET send_hold_until = ? "
+                    "WHERE packet_id = ? AND status = 'reserved'",
+                    (hold_until, selected.packet.packet_id),
+                )
+            elif (
+                reserved["send_hold_until"] != hold_until
+                or time.time() >= hold_until - _SEND_HOLD_MARGIN_SECONDS
+            ):
+                raise ProfileTuningDispatchUnavailableError(
+                    "Profile tuner send hold lapsed"
+                )
 
     @contextmanager
     def _dispatch_scope(self, selected: ProfileTuningInput) -> Iterator[None]:
-        self._check_dispatch(selected)
+        # Wall clock first: the monotonic deadline below then ends earlier.
+        hold_until = time.time() + _SEND_HOLD_SECONDS
+        deadline = time.monotonic() + _SEND_HOLD_SECONDS - _SEND_HOLD_MARGIN_SECONDS
+        self._check_dispatch(selected, hold_until, take=True)
         outer = external_compute_admission.get()
 
         def admit() -> None:
             if outer is not None:
                 outer()
-            self._check_dispatch(selected)
+            self._check_dispatch(selected, hold_until, take=False)
 
         token = external_compute_admission.set(admit)
         try:
-            yield
+            with model_deadline(deadline):
+                yield
         finally:
             external_compute_admission.reset(token)
+            self._release_send_hold(selected.packet.packet_id, hold_until)
+
+    def _release_send_hold(self, packet_id: str, hold_until: float) -> None:
+        try:
+            with self.commit_scope():
+                self.conn.execute(
+                    "UPDATE profile_tuning_attempts SET send_hold_until = NULL "
+                    "WHERE packet_id = ? AND send_hold_until = ?",
+                    (packet_id, hold_until),
+                )
+        except Exception as exc:  # noqa: BLE001 - the hold still lapses on its own
+            logger.warning(
+                "event=profile_tuner_send_hold_release_failed error_class=%s",
+                type(exc).__name__,
+            )
+
+    def _refuse_clear_during_profile_tuning_send_locked(self, user_id: str) -> None:
+        """Inside the user clear's writer: refuse while a send holds the user."""
+        row = self.conn.execute(
+            "SELECT max(send_hold_until) AS until FROM profile_tuning_attempts "
+            "WHERE user_id = ? AND status = 'reserved' AND send_hold_until > ?",
+            (user_id, time.time()),
+        ).fetchone()
+        if row["until"] is not None:
+            raise ProfileTuningSendInFlightError(row["until"])
 
     def profile_tuning_dispatch_scope(
         self, selected: ProfileTuningInput
@@ -719,15 +836,17 @@ class SQLiteProfileTuningMixin:
         """Admit provider sends for this packet only while it is still dispatchable.
 
         SQLite has one writer, and learning compute refuses to run inside it,
-        so no lock is held across the model call. The full check runs on
-        entry and again at every compute admission inside the scope, the point
-        the shared transports reach immediately before sending, after any
-        capacity wait. ``finish_profile_tuning`` re-validates before writing.
+        so the writer is not held across the model call. The full check runs
+        on entry and again at every compute admission inside the scope, the
+        point the shared transports reach immediately before sending, after
+        any capacity wait. ``finish_profile_tuning`` re-validates before
+        writing.
 
-        Unlike the native store's row locks, the last check commits before the
-        transport hands the request to its worker, so an erasure committing in
-        that instant is not ordered before the send. Closing it would mean
-        holding a lock across the model call, which this backend refuses.
+        The entry check also records the send hold (module docstring), so a
+        subject erasure that starts after it waits until the scope exits or
+        the hold lapses; every call inside the scope is bounded by a deadline
+        that ends before the hold does, and an admission once the hold is
+        about to lapse is refused.
         """
         return self._dispatch_scope(selected)
 
@@ -877,29 +996,32 @@ class SQLiteProfileTuningMixin:
         rows = self.conn.execute(
             "SELECT e.interaction_id, e.request_id, e.source_sha256, "
             "e.provenance_sha256, e.citation_order, i.content, i.ingestion_seq, "
-            "r.session_id, r.learning_admission, r.created_at "
+            "r.session_id, r.learning_admission, r.created_at, "
+            "COALESCE(r.source, '') AS source "
             "FROM profile_tuning_evidence e "
             "JOIN interactions i ON i.interaction_id = e.interaction_id "
             "AND i.request_id = e.request_id AND i.user_id = ? AND lower(i.role) = e.role "
             "JOIN requests r ON r.request_id = i.request_id AND r.user_id = i.user_id "
-            "AND r.evaluation_only = 0 AND COALESCE(r.source, '') = ? "
+            "AND r.evaluation_only = 0 "
             "WHERE e.packet_id = ? ORDER BY e.citation_order IS NULL, e.citation_order",
-            (user_id, attempt["source"], attempt["packet_id"]),
+            (user_id, attempt["packet_id"]),
         ).fetchall()
         if len(rows) != attempt["evidence_count"]:
             return None
         for row in rows:
             admission = _admission(row["learning_admission"])
             received = _received(admission, row["created_at"])
+            anchor = row["interaction_id"] in anchors
             if (
                 received is None
+                or not (anchor or row["source"] == attempt["source"])
                 or _source_sha256(row["content"]) != row["source_sha256"]
                 or profile_tuning_evidence_guard(
                     session_id=row["session_id"],
                     ingestion_seq=row["ingestion_seq"],
                     admission=admission,
                     received=received,
-                    is_anchor=row["interaction_id"] in anchors,
+                    is_anchor=anchor,
                 )
                 != row["provenance_sha256"]
             ):
@@ -1098,26 +1220,30 @@ class SQLiteProfileTuningMixin:
         ids = [binding[0] for binding in bindings]
         current = self.conn.execute(
             "SELECT i.interaction_id, i.request_id, lower(i.role) AS role, i.content, "
-            "i.ingestion_seq, r.session_id, r.learning_admission, r.created_at "
+            "i.ingestion_seq, r.session_id, r.learning_admission, r.created_at, "
+            "COALESCE(r.source, '') AS source "
             "FROM interactions i JOIN requests r "
             "ON r.request_id = i.request_id AND r.user_id = i.user_id "
             f"WHERE i.user_id = ? AND i.interaction_id IN ({','.join('?' for _ in ids)}) "  # noqa: S608
-            "AND r.evaluation_only = 0 AND COALESCE(r.source, '') = ? "
-            "ORDER BY i.interaction_id",
-            (user, *ids, profile.get("source") or ""),
+            "AND r.evaluation_only = 0 ORDER BY i.interaction_id",
+            (user, *ids),
         ).fetchall()
         found: list[Binding] = []
         for row in current:
             admission = _admission(row["learning_admission"])
             received = _received(admission, row["created_at"])
+            # Anchors keep their own source; fresh rows need the profile's.
             anchor = row["interaction_id"] in anchors
             if received is None or not (
                 anchor
-                or _admitted(
-                    admission,
-                    row["ingestion_seq"],
-                    profile["last_modified_timestamp"] + 1,
-                    selected.packet.cutoff,
+                or (
+                    row["source"] == (profile.get("source") or "")
+                    and _admitted(
+                        admission,
+                        row["ingestion_seq"],
+                        profile["last_modified_timestamp"] + 1,
+                        selected.packet.cutoff,
+                    )
                 )
             ):
                 return False

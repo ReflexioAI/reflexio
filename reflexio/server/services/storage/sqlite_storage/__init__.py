@@ -18,7 +18,11 @@ from ._open_world_evidence import SQLiteOpenWorldEvidenceMixin
 from ._open_world_publication import SQLiteOpenWorldPublicationMixin
 from ._operations import OperationMixin
 from ._profile_lifecycle import SQLiteProfileLifecycleMixin
-from ._profile_tuning import SQLiteProfileTuningMixin
+from ._profile_tuning import (
+    ProfileTuningSendInFlightError,
+    SQLiteProfileTuningMixin,
+    wait_for_profile_tuning_send,
+)
 from ._requests import RequestMixin
 from ._session_outcomes import SessionOutcomeStoreMixin
 from ._shadow_verdicts import ShadowVerdictsMixin as SQLiteShadowVerdictsMixin
@@ -94,10 +98,16 @@ class SQLiteStorage(
         return None
 
     def clear_user_data(self, user_id: str) -> dict[str, int]:
-        # Hold the re-entrant storage lock across the composed clear so a marker
-        # cannot land between outcome cleanup and request deletion.
-        with self._lock:
-            return super().clear_user_data(user_id)
+        while True:
+            # Hold the re-entrant storage lock across the composed clear so a
+            # marker cannot land between outcome cleanup and request deletion.
+            with self._lock:
+                try:
+                    return super().clear_user_data(user_id)
+                except ProfileTuningSendInFlightError as held:
+                    until = held.until
+            # Wait outside the lock: the sender needs it to release its hold.
+            wait_for_profile_tuning_send(until)
 
 
 __all__ = [

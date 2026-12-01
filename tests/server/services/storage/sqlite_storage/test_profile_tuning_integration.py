@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, timedelta
 from typing import Any
 
@@ -22,6 +23,7 @@ import pytest
 
 from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.models.api_schema.service_schemas import DeleteUserProfileRequest
+from reflexio.server.llm.call_deadline import model_call_deadline
 from reflexio.server.llm.compute_admission import (
     ComputeAdmissionError,
     admit_external_compute,
@@ -50,6 +52,9 @@ from reflexio.server.services.offline_tuner.profile.records import (
 )
 from reflexio.server.services.offline_tuner.profile.store import ProfileTuningStore
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+from reflexio.server.services.storage.sqlite_storage import (
+    _profile_tuning as profile_tuning_module,
+)
 from reflexio.server.services.storage.sqlite_storage._profile_tuning import (
     migrate_profile_tuning,
 )
@@ -100,15 +105,21 @@ class World:
         )[0]
 
     def request(
-        self, request_id: str, *, session: str, admission: dict[str, Any] | None
+        self,
+        request_id: str,
+        *,
+        session: str,
+        admission: dict[str, Any] | None,
+        source: str = "",
     ) -> None:
         self.storage.conn.execute(
             "INSERT INTO requests (request_id, user_id, created_at, source, "
-            "session_id, learning_admission) VALUES (?, ?, ?, '', ?, ?)",
+            "session_id, learning_admission) VALUES (?, ?, ?, ?, ?, ?)",
             (
                 request_id,
                 USER,
                 "2026-01-01T00:00:00+00:00",
+                source,
                 session,
                 json.dumps(admission) if admission else None,
             ),
@@ -126,7 +137,9 @@ class World:
         self.storage.conn.commit()
         return int(cursor.lastrowid or 0)
 
-    def admitted(self, request_id: str, messages: list[tuple[str, str]]) -> list[int]:
+    def admitted(
+        self, request_id: str, messages: list[tuple[str, str]], source: str = ""
+    ) -> list[int]:
         start = self.seq + 1
         ids = []
         for role, content in messages:
@@ -135,6 +148,7 @@ class World:
         self.request(
             request_id,
             session="s-new",
+            source=source,
             admission={
                 "profile": {"eligible": True},
                 "min_seq": start,
@@ -461,8 +475,11 @@ def test_dispatch_scope_rechecks_at_the_send_boundary(
         storage.profile_tuning_dispatch_scope(selected),
     ):
         admit_external_compute()
-        # Erasure begins while the request waits for provider capacity.
-        world.erase()
+        # The profile changes while the request waits for provider capacity.
+        storage.conn.execute(
+            "UPDATE profiles SET notes = 'changed' WHERE profile_id = ?", (PROFILE,)
+        )
+        storage.conn.commit()
         with pytest.raises(ComputeAdmissionError):
             admit_external_compute()
 
@@ -944,3 +961,161 @@ def test_concurrent_finish_and_release_have_one_winner(
             storage.conn.commit()
     finally:
         other.conn.close()
+
+
+@contextmanager
+def _admitted_send(storage: SQLiteStorage, selected: ProfileTuningInput):
+    """The dispatch scope after its compute admission: the transport sends now."""
+    with (
+        user_extraction_lease(storage, USER, max_wait_seconds=0),
+        learning_work_scope(
+            storage,
+            LearningWork(storage.org_id, "", USER, "request", selected.root_request_id),
+        ),
+        storage.profile_tuning_dispatch_scope(selected),
+    ):
+        admit_external_compute()
+        yield
+
+
+def _user_rows(storage: SQLiteStorage) -> int:
+    return storage.conn.execute(
+        "SELECT count(*) FROM interactions WHERE user_id = ?", (USER,)
+    ).fetchone()[0]
+
+
+def test_user_clear_waits_for_an_admitted_send(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """A clear that starts after the send was admitted is ordered after it."""
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    other = SQLiteStorage(org_id=storage.org_id, db_path=storage.db_path)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with _admitted_send(storage, selected):
+                clear = pool.submit(other.clear_user_data, USER)
+                time.sleep(0.5)
+                # The transport hands the request to its worker only now.
+                assert not clear.done()
+                assert _user_rows(storage) == 3
+            clear.result(timeout=30)
+    finally:
+        other.conn.close()
+    assert _user_rows(storage) == 0
+    assert _tuning_rows(storage)[:2] == (0, 0)
+
+
+def test_erasure_cannot_begin_during_an_admitted_send(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    with _admitted_send(storage, selected):
+        with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+            world.erase()
+        storage.conn.rollback()
+    world.erase()
+    assert (
+        storage.load_profile_tuning_input(
+            user_id=USER, profile_id=PROFILE, now=world.now
+        )
+        is None
+    )
+
+
+def test_an_expired_send_hold_neither_admits_nor_blocks_erasure(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """A crashed sender's hold lapses; the transport deadline is inside it."""
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    with _admitted_send(storage, selected):
+        deadline = model_call_deadline.get()
+        assert deadline is not None
+        (hold,) = storage.conn.execute(
+            "SELECT send_hold_until FROM profile_tuning_attempts"
+        ).fetchone()
+        # The transport is killed before the hold lapses.
+        assert hold - time.time() > deadline - time.monotonic() > 0
+        storage.conn.execute(
+            "UPDATE profile_tuning_attempts SET send_hold_until = ?",
+            (time.time() - 1,),
+        )
+        storage.conn.commit()
+        with pytest.raises(ComputeAdmissionError):
+            admit_external_compute()
+        # Daemon, so a clear wrongly waiting out the hold cannot hang the run.
+        clear = threading.Thread(
+            target=storage.clear_user_data, args=(USER,), daemon=True
+        )
+        clear.start()
+        clear.join(timeout=10)
+        assert not clear.is_alive()
+    assert _user_rows(storage) == 0
+
+
+def test_admission_refuses_a_hold_about_to_lapse(
+    world: World, storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same hold, inside its margin: the transport could outlive it."""
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    with _admitted_send(storage, selected):
+        monkeypatch.setattr(
+            profile_tuning_module,
+            "_SEND_HOLD_MARGIN_SECONDS",
+            profile_tuning_module._SEND_HOLD_SECONDS + 1,
+        )
+        with pytest.raises(ComputeAdmissionError):
+            admit_external_compute()
+
+
+def test_send_hold_is_released_when_the_scope_exits(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    with pytest.raises(RuntimeError), _admitted_send(storage, selected):
+        raise RuntimeError("provider failed")
+    (hold,) = storage.conn.execute(
+        "SELECT send_hold_until FROM profile_tuning_attempts"
+    ).fetchone()
+    assert hold is None
+    world.erase()
+
+
+def test_profile_consolidated_across_sources_keeps_its_original_anchors(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """Anchors are bound by id, owner and provenance; fresh evidence by source."""
+    other = world.interaction("r-desktop", "user", "I also like green tea.")
+    world.request("r-desktop", session="s-desktop", admission=None, source="desktop")
+    world.add_profile(PROFILE, "Drinks tea.", [world.anchor, other])
+    (other_fresh,) = world.admitted(
+        "r-desktop-new", [("user", "Something else.")], source="desktop"
+    )
+    selected = world.load()
+    sources = {item.interaction_id for item in selected.packet.evidence}
+    assert {world.anchor, other, world.fresh_user} <= sources
+    assert other_fresh not in sources
+    assert storage.reserve_profile_tuning(selected)
+    assert _dispatch(storage, selected)
+    correction = world.correction(selected)
+    assert storage.finish_profile_tuning(
+        selected, correction, embedding=world.embedding(), served_model="m-1"
+    )
+    assert storage.get_pending_profile_tuning(
+        user_id=USER, proposal_id=correction.operation_id
+    )
+    assert len(storage.list_pending_profile_tunings(user_id=USER)) == 1
+    with storage.commit_scope():
+        assert storage.get_pending_profile_tuning(
+            user_id=USER, proposal_id=correction.operation_id, lock=True
+        )
+    # An anchor whose stored provenance changed still fails the pending read.
+    storage.conn.execute(
+        "UPDATE requests SET session_id = 's-moved' WHERE request_id = 'r-desktop'"
+    )
+    storage.conn.commit()
+    assert storage.list_pending_profile_tunings(user_id=USER) == []

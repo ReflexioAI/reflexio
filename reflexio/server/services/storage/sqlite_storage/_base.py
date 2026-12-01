@@ -151,6 +151,7 @@ class SQLiteStorageBase(
 
     # Profile tuner erasure belongs to SQLiteProfileTuningMixin.
     _erase_profile_tuning_for_user_locked: Callable[[str], int]
+    _refuse_clear_during_profile_tuning_send_locked: Callable[[str], None]
 
     # FTS/vec index helpers provided by SQLiteFtsVecMixin via the composed
     # SQLiteStorage MRO; declared here for _migrate_vec_tables's benefit.
@@ -444,7 +445,9 @@ class SQLiteStorageBase(
         Every optimizer job whose stored content names the user -- as target
         owner, as a frozen governance subject, or as the user of an evidence
         session another user's playbook was tuned on -- is deleted with all of
-        its rows: on SQLite this clear is the erasure.
+        its rows: on SQLite this clear is the erasure. It starts only once no
+        admitted profile tuner send holds the user (``SQLiteStorage``
+        waits for the hold outside the writer).
         Intentionally does NOT touch ``agent_playbooks`` — they are
         the cross-project rollup of skills and have no ``user_id`` column.
 
@@ -494,6 +497,9 @@ class SQLiteStorageBase(
             if self.in_commit_scope:
                 raise StorageError("User clear requires its own transaction")
             with self.commit_scope():
+                # Before any effect: an admitted profile tuner send is ordered
+                # before this erasure (``SQLiteStorage.clear_user_data`` waits).
+                self._refuse_clear_during_profile_tuning_send_locked(user_id)
                 with self._stream_sql() as db:
                     self._handoff_erased_output_finances(db, user_id)
                     self._handoff_erased_window_finances(db, user_id)
