@@ -87,7 +87,7 @@ def native_owner_identity() -> dict[str, str]:
 _bound_to_parent = False
 
 
-def bind_worker_to_parent() -> None:
+def bind_worker_to_parent(launcher: int | None = None) -> None:
     """Stop this completion worker and its process group when its parent dies.
 
     The worker becomes a session leader so the stop also reaches anything it
@@ -113,12 +113,16 @@ def bind_worker_to_parent() -> None:
         os._exit(1)
 
     sentinel = parent.sentinel
-    stop_with_parent(lambda timeout: bool(wait([sentinel], timeout)), stop)
+    stop_with_parent(lambda timeout: bool(wait([sentinel], timeout)), stop, launcher)
 
 
-def run_bound_to_parent(target: Any, *args: Any) -> None:
-    """Completion worker entry point: no worker outlives its launching process."""
-    bind_worker_to_parent()
+def run_bound_to_parent(launcher: int | None, target: Any, *args: Any) -> None:
+    """Completion worker entry point: no worker outlives its launching process.
+
+    ``launcher`` is the creating process when it is also the OS parent
+    (``fork``/``spawn``); a ``forkserver`` worker relies on its sentinel alone.
+    """
+    bind_worker_to_parent(launcher)
     target(*args)
 
 
@@ -367,9 +371,19 @@ class NativeCLIOwner:
         result_queue = None
         try:
             result_queue = context.Queue(maxsize=1)
+            # An unknown context relies on its sentinel alone.
+            start_method = getattr(context, "get_start_method", None)
+            direct = callable(start_method) and start_method() in ("fork", "spawn")
             process = context.Process(
                 target=run_bound_to_parent,
-                args=(target, payload, result_queue, self.deadline, *native),
+                args=(
+                    os.getpid() if direct else None,
+                    target,
+                    payload,
+                    result_queue,
+                    self.deadline,
+                    *native,
+                ),
                 daemon=True,
             )
             return process, result_queue
@@ -499,6 +513,7 @@ class NativeCLIOwner:
                 self.context.directory,
                 str(counter),
                 repr(self.deadline),
+                str(os.getpid()),
             ]
             if self.context.supervised:
                 command.append("supervised")

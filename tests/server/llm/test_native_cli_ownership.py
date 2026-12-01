@@ -1,5 +1,6 @@
 """An isolated SDK worker must not own the lifetime of a native provider CLI."""
 
+import contextlib
 import json
 import multiprocessing
 import os
@@ -1767,3 +1768,174 @@ def _physical_probe(root: Path, contract: str):
 
 if __name__ == "__main__":
     _physical_probe(Path(sys.argv[1]), sys.argv[2])
+
+
+# Invariant: no completion worker or its children outlive the launching process.
+# A launcher that dies mid-call (crash, OOM kill, SIGKILL) cannot run its
+# hard-timeout cleanup, so its completion worker, the native launch owner, the
+# CLI and everything that CLI started must stop on their own, and nothing may
+# keep sending the call's data to a provider. Collected by Windows diagnostics.
+_PARENT_DEATH_STOP_BOUND_SECONDS = 10.0
+
+
+class _FakeProvider:
+    """Record every request; ask API-key clients to retry immediately."""
+
+    def __init__(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.arrivals: list[tuple[float, str, int | None]] = []
+        self.lock = threading.Lock()
+        provider = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - http.server hook name
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                parts = self.path.strip("/").split("/")
+                role = parts[0]
+                pid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                with provider.lock:
+                    provider.arrivals.append((time.monotonic(), role, pid))
+                if role == "sdk":
+                    body = b'{"error": {"message": "busy", "type": "server_error"}}'
+                    self.send_response(503)
+                    self.send_header("retry-after-ms", "20")
+                    self.send_header("x-should-retry", "true")
+                else:
+                    body = b"ok"
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def senders(self) -> tuple[set[str], set[int]]:
+        with self.lock:
+            return (
+                {role for _, role, _ in self.arrivals},
+                {pid for _, _, pid in self.arrivals if pid is not None},
+            )
+
+    def arrivals_after(self, moment: float) -> list[tuple[float, str, int | None]]:
+        with self.lock:
+            return [arrival for arrival in self.arrivals if arrival[0] > moment]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("mode", "roles"),
+    [
+        ("sdk", {"sdk"}),
+        ("cli", {"cli", "grandchild"}),
+        ("wrapper", {"grandchild"}),
+    ],
+    ids=["api-key-provider", "host-cli-with-descendant", "host-cli-exited-first"],
+)
+def test_completion_tree_stops_when_launching_process_is_killed(tmp_path, mode, roles):
+    import psutil
+
+    def stopped(process: psutil.Process) -> bool:
+        try:
+            return process.status() == psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return True
+
+    repo_root = Path(__file__).resolve().parents[3]
+    provider = _FakeProvider()
+    log = tmp_path / "launcher.log"
+    tracked: dict[int, psutil.Process] = {}
+
+    def track(pid: int) -> None:
+        if pid not in tracked:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                tracked[pid] = psutil.Process(pid)
+
+    with log.open("wb") as output:
+        parent = subprocess.Popen(  # noqa: S603 - this test's own launching process
+            [
+                sys.executable,
+                "-c",
+                "from tests.server.llm._parent_death_helpers import main; main()",
+                mode,
+                provider.url,
+            ],
+            cwd=repo_root,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(repo_root),
+                "PYTHON_DOTENV_DISABLED": "1",
+                "LITELLM_LOCAL_MODEL_COST_MAP": "true",
+                "NO_PROXY": "127.0.0.1",
+                "no_proxy": "127.0.0.1",
+            },
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        end = time.monotonic() + 60
+        while True:
+            seen, pids = provider.senders()
+            for pid in pids:
+                track(pid)
+            with contextlib.suppress(psutil.NoSuchProcess):
+                for child in psutil.Process(parent.pid).children(recursive=True):
+                    track(child.pid)
+            if roles <= seen or time.monotonic() >= end:
+                break
+            assert parent.poll() is None, log.read_text(errors="replace")[-3000:]
+            time.sleep(0.05)
+        assert roles <= seen, "The call never reached the provider"
+        assert tracked, "The completion did not run in a worker subprocess"
+
+        parent.kill()  # SIGKILL on POSIX, TerminateProcess on Windows.
+        parent.wait(timeout=10)
+        killed_at = time.monotonic()
+        while (
+            not all(stopped(process) for process in tracked.values())
+            and time.monotonic() < killed_at + _PARENT_DEATH_STOP_BOUND_SECONDS
+        ):
+            time.sleep(0.05)
+        survivors = [pid for pid, process in tracked.items() if not stopped(process)]
+        assert not survivors, f"Outlived the launching process: {survivors}"
+        stopped_at = time.monotonic()
+        time.sleep(1.0)
+        assert provider.arrivals_after(stopped_at) == []
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=10)
+        for process in tracked.values():
+            with contextlib.suppress(psutil.NoSuchProcess):
+                process.kill()
+        provider.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX reparenting check")
+def test_watch_stops_when_launcher_died_before_it_started():
+    """A forked sibling can hold the pipe open; the launcher PID still decides."""
+    from reflexio.server.llm._native_cli_process import stop_with_parent
+
+    def never_signalled(timeout: float | None) -> bool:
+        # Like a pipe whose writer a sibling still holds: wait, see nothing.
+        time.sleep(timeout or 0.05)
+        return False
+
+    stopped = threading.Event()
+    stop_with_parent(never_signalled, stopped.set, launcher=os.getppid() + 1)
+    assert stopped.wait(2), "A reparented child kept running"
+
+    alive = threading.Event()
+    stop_with_parent(never_signalled, alive.set, launcher=os.getppid())
+    assert not alive.wait(0.5), "A child of a live launcher was stopped"

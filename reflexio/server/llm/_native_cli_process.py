@@ -42,26 +42,31 @@ _PARENT_POLL_SECONDS = 0.2
 
 
 def stop_with_parent(
-    parent_exited: Callable[[float | None], bool], stop: Callable[[], None]
+    parent_exited: Callable[[float | None], bool],
+    stop: Callable[[], None],
+    launcher: int | None = None,
 ) -> None:
     """Invariant: no completion worker or its children outlive the launching process.
 
     A launching process that dies cannot enforce its hard timeout, so each
     child it starts for a completion watches it and calls ``stop`` once it is
     gone. ``parent_exited`` waits up to its timeout for a portable signal
-    (a pipe at EOF, or the parent's process handle on Windows). POSIX also
-    checks reparenting, because a forked sibling can hold a copy of the pipe.
-    ``PR_SET_PDEATHSIG`` is not used: Linux sends it when the forking THREAD
-    exits, and workers are forked from short-lived request threads.
+    (a pipe at EOF, or the parent's process handle on Windows). On POSIX a
+    forked sibling can hold a copy of that pipe, so a child whose parent is
+    its ``launcher`` also stops once it is reparented, including when that
+    happened before this watch started. ``PR_SET_PDEATHSIG`` is not used:
+    Linux sends it when the forking THREAD exits, and workers are forked from
+    short-lived request threads.
     """
-    parent = os.getppid()
     timeout = None if os.name == "nt" else _PARENT_POLL_SECONDS
+
+    def reparented() -> bool:
+        return launcher is not None and os.name != "nt" and os.getppid() != launcher
 
     def watch() -> None:
         try:
-            while not parent_exited(timeout):
-                if os.name != "nt" and os.getppid() != parent:
-                    break
+            while not reparented() and not parent_exited(timeout):
+                pass
         except BaseException:  # noqa: BLE001, S110 - an unreadable signal means gone
             pass
         stop()
@@ -112,12 +117,48 @@ def _stdin_closed(timeout: float | None) -> bool:
 _parent_exited = threading.Event()
 _launch_lock = threading.Lock()
 _launched: list[subprocess.Popen[str]] = []
+_owner_job: int | None = None
+
+
+def _contain_owner_in_job() -> None:
+    """Windows: put this owner in a job, so every process it starts joins it.
+
+    "By default, all child processes are associated with the immediate job"
+    (AssignProcessToJobObject), so the job still reaches a CLI's descendants
+    after the CLI itself has exited, which ``taskkill /T`` cannot.
+    """
+    global _owner_job
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    job = kernel32.CreateJobObjectW(None, None)
+    if job and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+        _owner_job = job
+    else:
+        logger.warning("Native launch owner job unavailable; using taskkill /T")
 
 
 def _stop_cli_after_parent_exit() -> None:
     with _launch_lock:
         _parent_exited.set()
         launched = list(_launched)
+    if sys.platform == "win32" and _owner_job is not None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        # Ends this owner too; its launching process is already gone.
+        kernel32.TerminateJobObject(_owner_job, 1)
     for process in launched:
         kill_process_tree(process)
 
@@ -554,9 +595,10 @@ if __name__ == "__main__":
         sys.exit(_retire_current_generation(Path(sys.argv[2])))
     # The launching process holds this owner's stdin open until it collects
     # the owner. EOF means it died: stop the CLI and everything it started.
-    stop_with_parent(_stdin_closed, _stop_cli_after_parent_exit)
+    _contain_owner_in_job()
+    stop_with_parent(_stdin_closed, _stop_cli_after_parent_exit, int(sys.argv[4]))
     sys.exit(
         native_cli_main(
-            sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), len(sys.argv) == 5
+            sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), len(sys.argv) == 6
         )
     )

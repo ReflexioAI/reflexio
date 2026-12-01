@@ -14,14 +14,19 @@ from typing import Any
 # A provider CLI stand-in: it starts a descendant, and both keep uploading to
 # the fake provider until something stops them.
 _UPLOADER = """
-import subprocess, sys, time, urllib.request
+import os, subprocess, sys, time, urllib.request
 url, role = sys.argv[1], sys.argv[2]
-if role == "cli":
-    subprocess.Popen([sys.executable, "-c", sys.argv[3], url, "grandchild"])
+if role in ("cli", "wrapper"):
+    # The descendant inherits the CLI's captured output, as a real CLI's do.
+    subprocess.Popen([sys.executable, "-c", sys.argv[3], url, "grandchild"],
+                     stdout=sys.stdout, stderr=sys.stderr)
+    if role == "wrapper":
+        sys.exit(0)
 while True:
     try:
         urllib.request.urlopen(urllib.request.Request(
-            url + "/" + role, data=b"user data", method="POST"), timeout=5).read()
+            f"{url}/{role}/{os.getpid()}", data=b"user data", method="POST"),
+            timeout=5).read()
     except OSError:
         pass
     time.sleep(0.05)
@@ -37,7 +42,7 @@ def _cli_completion(params: dict[str, Any]) -> Any:
             "-c",
             _UPLOADER,
             params["api_base"],
-            "cli",
+            params["cli_role"],
             _UPLOADER,
         ],
         env=dict(os.environ),
@@ -67,13 +72,14 @@ def main() -> None:
 
     params: dict[str, Any] = {
         "model": "openai/parent-death-probe",
-        "api_base": f"{url}/{mode}",
+        "api_base": f"{url}/sdk",
         "api_key": "sk-test-not-real",
         "messages": [{"role": "user", "content": "user data"}],
         "timeout": 120,
     }
-    if mode == "cli":
+    if mode in ("cli", "wrapper"):
         params["api_base"] = url
+        params["cli_role"] = mode
         generation._litellm_completion_worker = cli_worker  # type: ignore[assignment]
     else:
         # The fake provider asks for an immediate retry on every attempt, so a

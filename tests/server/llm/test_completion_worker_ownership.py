@@ -334,6 +334,7 @@ def test_spawn_handshake_carries_only_completion_ownership_handles():
         process = context.Process.call_args.kwargs
         assert process["target"] is run_bound_to_parent
         assert process["args"] == (
+            None,  # A context that is not fork/spawn relies on its sentinel.
             run_embedded_completion,
             native.context.directory,
             context.Queue.return_value,
