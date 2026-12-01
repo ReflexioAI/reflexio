@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -24,6 +24,10 @@ import pytest
 
 from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.models.api_schema.service_schemas import DeleteUserProfileRequest
+from reflexio.server.llm._provider_concurrency import (
+    named_provider_slot,
+    retain_current_provider_slot,
+)
 from reflexio.server.llm.call_deadline import model_call_deadline
 from reflexio.server.llm.compute_admission import (
     ComputeAdmissionError,
@@ -1177,6 +1181,77 @@ def test_send_hold_is_released_when_the_scope_exits(
     )
     # Its sidecar lock file is gone with it.
     assert not list(Path(storage.db_path).parent.glob(".profile-tuning-send-*"))
+    world.erase()
+
+
+def _holds(storage: SQLiteStorage) -> int:
+    return storage.conn.execute(
+        "SELECT count(*) FROM profile_tuning_send_holds"
+    ).fetchone()[0]
+
+
+def _send_outliving_its_caller(
+    storage: SQLiteStorage, selected: ProfileTuningInput
+) -> Callable[[], None]:
+    """An admitted call whose worker is still being stopped when the scope exits.
+
+    The transport retains the call's provider permit for that worker
+    (``retain_current_provider_slot``); the returned callable is its reaper.
+    """
+    with (
+        _admitted_scope(storage, selected),
+        named_provider_slot("profile-tuner-test"),
+    ):
+        admit_external_compute()
+        return retain_current_provider_slot()
+
+
+@contextmanager
+def _admitted_scope(storage: SQLiteStorage, selected: ProfileTuningInput):
+    with (
+        user_extraction_lease(storage, USER, max_wait_seconds=0),
+        learning_work_scope(
+            storage,
+            LearningWork(storage.org_id, "", USER, "request", selected.root_request_id),
+        ),
+        storage.profile_tuning_dispatch_scope(selected),
+    ):
+        yield
+
+
+def test_send_hold_lasts_until_the_call_physically_retires(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """Erasure waits for the worker, not only for the transport to return."""
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    reap = _send_outliving_its_caller(storage, selected)
+    assert _holds(storage) == 1
+    with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+        world.erase()
+    storage.conn.rollback()
+    reap()
+    assert _holds(storage) == 0
+    assert not list(Path(storage.db_path).parent.glob(".profile-tuning-send-*"))
+    world.erase()
+
+
+def test_a_later_scope_keeps_a_running_calls_hold(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """A second scope for the packet neither replaces nor removes the first hold."""
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    reap = _send_outliving_its_caller(storage, selected)
+    with _admitted_scope(storage, selected):
+        admit_external_compute()
+        assert _holds(storage) == 2
+    assert _holds(storage) == 1
+    with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+        world.erase()
+    storage.conn.rollback()
+    reap()
+    assert _holds(storage) == 0
     world.erase()
 
 

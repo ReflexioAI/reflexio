@@ -46,7 +46,11 @@ has to differ.
   their own, and the lease covers the moment between the two. A
   wall-clock jump therefore cannot free a live sender's hold, and a dead
   sender's hold is removed by the next user clear or dispatch for that user. The
-  hold is released when the scope exits. It orders subject erasure only;
+  hold is released once the scope has exited and every call it admitted has
+  physically retired: the transport's provider permit outlives the caller
+  while a worker or native process is still being stopped, and the hold is
+  released with it. Each scope has its own row, so a later scope for the same
+  packet cannot replace a hold whose call is still running. It orders subject erasure only;
   other deletes of bound rows still invalidate the result at settlement.
 * **Pending content search.** ``pending`` proposal content is mirrored into
   ``profile_tuning_pending_fts`` and its Unicode n-gram twin by triggers, the
@@ -71,6 +75,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
+from reflexio.server.llm._provider_concurrency import (
+    on_current_provider_slot_retired,
+)
 from reflexio.server.llm.call_deadline import model_deadline
 from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.services.durable_learning.learning_admission import (
@@ -221,14 +228,18 @@ CREATE INDEX IF NOT EXISTS idx_profile_tuning_pending_user
     ON profile_tuning_attempts(user_id) WHERE status = 'pending';
 -- An admitted send holds off its subject's erasure until hold_until (Unix
 -- time). No key to the attempt: no cascade or invalidation may end a hold.
+-- One row per dispatch scope, so a later scope for the same packet never
+-- replaces a hold whose call is still running.
 CREATE TABLE IF NOT EXISTS profile_tuning_send_holds (
-    packet_id TEXT PRIMARY KEY,
+    packet_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
     governance_subject_ref TEXT NOT NULL,
     hold_until REAL NOT NULL,
     -- Names the sender's sidecar lock file: its liveness, with no clock.
-    lock_token TEXT NOT NULL
+    lock_token TEXT PRIMARY KEY
 );
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_send_holds_packet
+    ON profile_tuning_send_holds(packet_id);
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_send_holds_user
     ON profile_tuning_send_holds(user_id);
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_send_holds_subject
@@ -405,6 +416,10 @@ class _SendHold:
     path: str
     sidecar: sqlite3.Connection
     lock: threading.Lock = field(default_factory=threading.Lock)
+    #: Admitted calls whose physical retirement is still outstanding.
+    calls: int = 0
+    #: The dispatch scope has exited; the last retirement releases the hold.
+    exited: bool = False
 
 
 def _drop_sidecar(hold: _SendHold) -> None:
@@ -828,12 +843,18 @@ class SQLiteProfileTuningMixin:
                 )
             reserved = self.conn.execute(
                 "SELECT predecessor_guard, governance_subject_ref, "
-                "(SELECT lock_token FROM profile_tuning_send_holds h "
-                "WHERE h.packet_id = a.packet_id) AS lock_token "
+                "EXISTS (SELECT 1 FROM profile_tuning_send_holds h "
+                "WHERE h.packet_id = a.packet_id AND h.lock_token = ?) AS held "
                 "FROM profile_tuning_attempts a "
                 "WHERE packet_id = ? AND user_id = ? AND root_request_id = ? "
                 "AND candidate_version = ? AND status = 'reserved'",
-                (selected.packet.packet_id, user, selected.root_request_id, VERSION),
+                (
+                    hold.token,
+                    selected.packet.packet_id,
+                    user,
+                    selected.root_request_id,
+                    VERSION,
+                ),
             ).fetchone()
             if reserved is None or reserved[
                 "predecessor_guard"
@@ -844,7 +865,7 @@ class SQLiteProfileTuningMixin:
             if take:
                 self._live_send_holds_locked(user)  # sweeps dead senders' holds
                 self.conn.execute(
-                    "INSERT OR REPLACE INTO profile_tuning_send_holds "
+                    "INSERT INTO profile_tuning_send_holds "
                     "(packet_id, user_id, governance_subject_ref, hold_until, "
                     "lock_token) VALUES (?, ?, ?, ?, ?)",
                     (
@@ -855,7 +876,7 @@ class SQLiteProfileTuningMixin:
                         hold.token,
                     ),
                 )
-            elif reserved["lock_token"] != hold.token:
+            elif not reserved["held"]:
                 raise ProfileTuningDispatchUnavailableError(
                     "Profile tuner send hold is gone"
                 )
@@ -872,12 +893,6 @@ class SQLiteProfileTuningMixin:
             raise
         outer = external_compute_admission.get()
 
-        def admit() -> None:
-            if outer is not None:
-                outer()
-            with hold.lock:
-                self._check_dispatch(selected, hold, take=False)
-
         stop = threading.Event()
         renewer = threading.Thread(
             target=self._renew_send_hold,
@@ -885,6 +900,33 @@ class SQLiteProfileTuningMixin:
             name="profile-tuner-send-hold",
             daemon=True,
         )
+
+        def finish() -> None:
+            stop.set()
+            if renewer is not threading.current_thread():
+                renewer.join()
+            self._release_send_hold(hold)
+
+        def retired() -> None:
+            with hold.lock:
+                hold.calls -= 1
+                last = hold.exited and hold.calls == 0
+            if last:
+                finish()
+
+        def admit() -> None:
+            if outer is not None:
+                outer()
+            with hold.lock:
+                self._check_dispatch(selected, hold, take=False)
+                # Admitted inside the transport's provider slot: the hold
+                # lasts until this call's worker or native process has
+                # physically retired, not only until the transport returns.
+                hold.calls += 1
+            if not on_current_provider_slot_retired(retired):
+                with hold.lock:
+                    hold.calls -= 1  # uncapped route: retired with the scope
+
         token = external_compute_admission.set(admit)
         try:
             renewer.start()
@@ -892,9 +934,11 @@ class SQLiteProfileTuningMixin:
                 yield
         finally:
             external_compute_admission.reset(token)
-            stop.set()
-            renewer.join()
-            self._release_send_hold(hold)
+            with hold.lock:
+                hold.exited = True
+                last = hold.calls == 0
+            if last:
+                finish()
 
     def _renew_send_hold(self, hold: _SendHold, stop: threading.Event) -> None:
         """Keep the hold live for as long as the scope runs.
@@ -911,8 +955,8 @@ class SQLiteProfileTuningMixin:
                     with self.commit_scope():
                         renewed = self.conn.execute(
                             "UPDATE profile_tuning_send_holds SET hold_until = ? "
-                            "WHERE packet_id = ? AND hold_until = ?",
-                            (until, hold.packet_id, hold.until),
+                            "WHERE lock_token = ? AND hold_until = ?",
+                            (until, hold.token, hold.until),
                         ).rowcount
                 except Exception as exc:  # noqa: BLE001 - retried at the next beat
                     logger.warning(
@@ -928,7 +972,10 @@ class SQLiteProfileTuningMixin:
         """Create and exclusively lock this scope's sidecar file."""
         token = uuid4().hex
         path = self._sidecar_path(token)
-        sidecar = sqlite3.connect(path, timeout=0, isolation_level=None)
+        # Closed by whichever thread retires the scope's last call.
+        sidecar = sqlite3.connect(
+            path, timeout=0, isolation_level=None, check_same_thread=False
+        )
         try:
             sidecar.execute("BEGIN EXCLUSIVE")
         except BaseException:
@@ -942,9 +989,8 @@ class SQLiteProfileTuningMixin:
         try:
             with self.commit_scope():
                 self.conn.execute(
-                    "DELETE FROM profile_tuning_send_holds "
-                    "WHERE packet_id = ? AND lock_token = ?",
-                    (hold.packet_id, hold.token),
+                    "DELETE FROM profile_tuning_send_holds WHERE lock_token = ?",
+                    (hold.token,),
                 )
         except Exception as exc:  # noqa: BLE001 - a dead sender's hold is swept
             logger.warning(
@@ -984,9 +1030,8 @@ class SQLiteProfileTuningMixin:
                 live = True
             else:
                 self.conn.execute(
-                    "DELETE FROM profile_tuning_send_holds "
-                    "WHERE packet_id = ? AND lock_token = ?",
-                    (row["packet_id"], row["lock_token"]),
+                    "DELETE FROM profile_tuning_send_holds WHERE lock_token = ?",
+                    (row["lock_token"],),
                 )
         return live
 
