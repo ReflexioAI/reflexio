@@ -313,6 +313,9 @@ def test_user_setup_uses_its_own_credentials_and_saved_configuration(
     installation, monkeypatch
 ):
     monkeypatch.chdir(installation.parent)
+    # Both the parent-side bindings and the setup child select the project
+    # dotenv by address, so neither may inherit a disabled loader.
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     script = """
 from unittest.mock import patch
 from reflexio.cli.__main__ import main

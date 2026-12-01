@@ -33,7 +33,6 @@ from reflexio.models.config_schema import (
     RetrievalExperimentRecord,
     StorageConfigSQLite,
 )
-from reflexio.server.rate_limit import limiter
 from reflexio.server.services.configurator.base_configurator import BaseConfigurator
 from reflexio.server.services.configurator.config_storage import (
     ConfigWriteConflictError,
@@ -705,10 +704,6 @@ def _wire_real_configurator(
 class TestSetConfigRoute:
     """Tests for POST /api/set_config (full replacement semantics)."""
 
-    @pytest.fixture(autouse=True)
-    def _reset_rate_limit(self) -> None:
-        limiter.reset()
-
     def test_passes_exact_config_returned_by_normalizer(
         self, client, patched_reflexio, mock_reflexio
     ):
@@ -956,10 +951,6 @@ class TestUpdateConfigRoute:
     payload over it, and delegates to the active configurator before shared
     Pydantic validation. Storage validation lives in ``reflexio.set_config``.
     """
-
-    @pytest.fixture(autouse=True)
-    def _reset_rate_limit(self) -> None:
-        limiter.reset()
 
     @staticmethod
     def _existing_config() -> Config:

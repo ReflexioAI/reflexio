@@ -32,6 +32,9 @@ _ISOLATED_STARTUP_ENV = (
     "REFLEXIO_SEARCH_JUDGE_API_KEY",
     "REFLEXIO_RERANK_ENABLED",
     "REFLEXIO_RERANK_DEVICE",
+    # Route quota tests reset counters; they must own an in-memory backend
+    # rather than a developer's shared one.
+    "RATELIMIT_STORAGE_URL",
 )
 _OSS_TEST_POLLUTING_ENV_VARS = (
     "DEPLOYMENT_MODE",
@@ -387,6 +390,30 @@ def pytest_unconfigure(config):
 def _fast_discovery_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the supported process policy while keeping discovery tests fast."""
     monkeypatch.setenv("REFLEXIO_DURABLE_LEARNING_POLL_SECONDS", "0.05")
+
+
+# The local server entrypoint hands its settings source to workers by writing
+# local_worker_env() into os.environ. Tests drive that entrypoint in-process,
+# and a leaked PYTHON_DOTENV_DISABLED=1 silently changes which dotenv later
+# tests in the same worker bind. Derive the keys from the writer itself.
+_WORKER_HANDOFF_ENV = tuple(env_loader.local_worker_env())
+
+
+@pytest.fixture(autouse=True)
+def _restore_worker_handoff_env() -> Iterator[None]:
+    """Undo an in-process entrypoint's worker settings handoff after each test.
+
+    A snapshot rather than ``monkeypatch.delenv``: monkeypatch records nothing
+    for a key that is absent at the time, so it would not remove one a test
+    added later.
+    """
+    before = {name: os.environ.get(name) for name in _WORKER_HANDOFF_ENV}
+    yield
+    for name, value in before.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 @pytest.fixture(autouse=True)

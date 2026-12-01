@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from limits.storage import MemoryStorage
 
 from reflexio.models.config_schema import AgentSuccessConfig
 from reflexio.server.api import create_app
@@ -12,6 +13,25 @@ from reflexio.server.cache.reflexio_cache import (
     get_reflexio,
     invalidate_reflexio_cache,
 )
+from reflexio.server.rate_limit import limiter
+
+
+@pytest.fixture(autouse=True)
+def _reset_route_rate_limits():
+    """Give every test its own route quota.
+
+    ``limiter`` is process-global and every ``TestClient`` shares the
+    ``testclient`` key, so without this a test's 429 depends on how many
+    requests earlier tests in the same worker sent to that route.
+
+    ``reset`` clears the whole backend, so refuse anything but the in-process
+    store the root conftest selects; never clear a shared quota service.
+    """
+    if not isinstance(limiter._storage, MemoryStorage):
+        pytest.fail("endpoint tests require the in-memory rate-limit backend")
+    limiter.reset()
+    yield
+    limiter.reset()
 
 
 @pytest.fixture

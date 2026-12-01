@@ -134,10 +134,12 @@ def test_file_and_cli_propagate_new_migration_error_families(tmp_path):
         }
     )
     path.write_text(before)
+    # LocalConfigFile.read_config resolves the schema validator at call time;
+    # both the storage and CLI loaders reach it through that one seam.
     with patch(
-        "reflexio.server.services.configurator.local_file_config_storage.validate_stored_config",
+        "reflexio.models.config_schema.validate_stored_config",
         side_effect=ConfigurationMigrationError("new policy family"),
-    ):
+    ) as validate:
         for load in (
             storage.load_config,
             lambda: load_storage_from_config("future-policy", base_dir=str(tmp_path)),
@@ -145,6 +147,7 @@ def test_file_and_cli_propagate_new_migration_error_families(tmp_path):
             with pytest.raises(ConfigurationMigrationError, match="new policy family"):
                 load()
             assert path.read_text() == before
+    assert validate.call_count == 2
 
 
 @pytest.mark.parametrize("blank", ["", "  "])
