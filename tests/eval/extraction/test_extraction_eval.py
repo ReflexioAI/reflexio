@@ -225,6 +225,21 @@ _PROCEDURAL_STAGE_TOOLS = frozenset(
 )
 
 
+def _offered_procedural_stage(params: dict[str, Any]) -> str | None:
+    """Name the procedural stage a request offers, direct or batch-wrapped.
+
+    A configured single-call transport offers only ``return_procedural_batch``,
+    whose schema still names the stage's declarations, so read the whole
+    offered schema rather than the outer tool names.
+    """
+    import json
+
+    offered = json.dumps(params.get("tools") or [])
+    stages = [name for name in sorted(_PROCEDURAL_STAGE_TOOLS) if name in offered]
+    assert len(stages) <= 1, f"Ambiguous procedural stage: {stages}"
+    return stages[0] if stages else None
+
+
 def _procedural_stage_response(params: dict[str, Any]) -> Any:
     """Answer one procedural stage with the tool call it requests."""
     import json
@@ -233,8 +248,9 @@ def _procedural_stage_response(params: dict[str, Any]) -> Any:
     import yaml
 
     names = {tool["function"]["name"] for tool in params["tools"]}
+    stage = _offered_procedural_stage(params)
     body = yaml.safe_load(params["messages"][1]["content"])
-    if "record_observation" in names:
+    if stage == "record_observation":
         name, arguments = (
             "record_observation",
             {
@@ -243,7 +259,7 @@ def _procedural_stage_response(params: dict[str, Any]) -> Any:
                 "evidence": body["sources"][0]["segments"][0]["excerpts"][0]["id"],
             },
         )
-    elif "create_procedure" in names:
+    elif stage == "create_procedure":
         name, arguments = (
             "create_procedure",
             {
@@ -254,7 +270,7 @@ def _procedural_stage_response(params: dict[str, Any]) -> Any:
                 "evidence": body["source_observations"][0]["evidence"],
             },
         )
-    elif "review_result" in names:
+    elif stage == "review_result":
         name, arguments = (
             "review_result",
             {
@@ -343,17 +359,14 @@ def test_live_extraction_provider_returns_canned_items(tmp_path):
     stages: list[str] = []
 
     def completion(**params: Any) -> Any:
-        names = {tool["function"]["name"] for tool in params.get("tools") or []}
-        if names & _PROCEDURAL_STAGE_TOOLS:
+        if _offered_procedural_stage(params) is not None:
             stages.append("procedural")
             return _procedural_stage_response(params)
         stages.append("profile")
         return profile_turn
 
     ctx = RequestContext(org_id="eval-extract-prov", storage_base_dir=str(tmp_path))
-    # No fallbacks: an ambient fallback such as OpenClaw would make every
-    # procedural stage offer only the batch wrapper, hiding the stage tools.
-    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6", fallback_models=[]))
+    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6"))
     provider = make_extraction_provider(llm_client=client, request_context=ctx)
 
     case = {"id": "t", "sessions": [{"role": "user", "content": "I prefer dark mode."}]}
@@ -365,7 +378,14 @@ def test_live_extraction_provider_returns_canned_items(tmp_path):
             {"ANTHROPIC_API_KEY": "test-key", "MOCK_LLM_RESPONSE": "false"},
         ),
     ):
-        os.environ.pop("CLAUDE_SMART_USE_LOCAL_CLI", None)
+        # Keep the Claude primary on the patched LiteLLM seam: a native
+        # selector would move the request to a local CLI instead.
+        for native_selector in (
+            "CLAUDE_SMART_USE_LOCAL_CLI",
+            "REFLEXIO_NATIVE_CLI_MODEL",
+            "REFLEXIO_OPENCLAW_EXECUTABLE",
+        ):
+            os.environ.pop(native_selector, None)
         profiles, playbooks = provider(case)
 
     # Reader, compiler and reviewer run once each, then the profile extractor.
