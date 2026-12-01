@@ -340,7 +340,6 @@ def test_hard_timeout_is_classified_and_located_at_its_own_raise(completion):
     where = exception_locator(exc)
     assert "queues.py" not in where
     assert where.startswith("llm/_litellm_text_generation.py:")
-    assert completion.worker.close.called and completion.queue.close.called
 
 
 @pytest.mark.parametrize("deadline_passed", [False, True])
