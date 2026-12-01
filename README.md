@@ -332,6 +332,14 @@ playbooks left today and recent outcomes. Tuning uses the configured generation
 model (an API-key provider or a `local-cli/<host>` route) and needs a working
 embedding provider. Two runs never overlap.
 
+While the switch is on, the server also tunes on its own, within limits that
+protect your model allowance: one model call at a time, at most 10 calls per
+tuner per day on a `local-cli/<host>` subscription login (50 on an API key),
+only after 30 minutes without new sessions, a five-hour pause after the
+provider rate-limits a call, and, on `local-cli/codex`, only while at least a
+quarter of the Codex allowance is left. Run-now follows the same limits except
+the idle wait.
+
 [Read more about agent playbooks →](https://www.reflexio.ai/docs/concepts/agent-playbook)
 
 ### Expert Learning

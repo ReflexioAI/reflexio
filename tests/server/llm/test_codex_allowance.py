@@ -1,0 +1,118 @@
+"""Reading the Codex allowance through a stand-in ``codex app-server``.
+
+The stand-in speaks the app server's stdio JSON-RPC: it answers
+``account/rateLimits/read`` with a canned result, and exits when stdin closes
+(as the real app server does, which is why the reader must keep stdin open).
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from reflexio.server.llm import _codex_allowance
+from tests.server.llm.test_native_launch_identity import (
+    own_launch_environment,
+    set_home,
+)
+
+_SERVER = """#!{python}
+import json, sys
+mode = {mode!r}
+result = {result!r}
+if mode == "exit":
+    sys.exit(0)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("method") == "account/rateLimits/read":
+        if mode == "silent":
+            continue
+        print(json.dumps({{"jsonrpc": "2.0", "id": message["id"], "result": result}}), flush=True)
+    elif "id" in message:
+        print(json.dumps({{"jsonrpc": "2.0", "id": message["id"], "result": {{}}}}), flush=True)
+"""
+
+
+def _codex(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    result: Any,
+    mode: str = "answer",
+) -> None:
+    own_launch_environment(monkeypatch)
+    set_home(monkeypatch, tmp_path / "home")
+    binary = tmp_path / "bin" / "codex"
+    binary.parent.mkdir(parents=True)
+    binary.write_text(
+        _SERVER.format(python=sys.executable, mode=mode, result=result),
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(binary.parent))
+
+
+def _window(used: int) -> dict[str, Any]:
+    return {"usedPercent": used, "windowDurationMins": 300, "resetsAt": 1}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang stand-in")
+def test_the_tightest_window_decides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _codex(
+        tmp_path,
+        monkeypatch,
+        result={
+            "ordinaryUsageAllowed": True,
+            "rateLimits": {"primary": _window(40), "secondary": _window(70)},
+        },
+    )
+
+    assert _codex_allowance.read_codex_remaining_percent(timeout=10) == 30.0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang stand-in")
+@pytest.mark.parametrize("mode", ["silent", "exit"])
+def test_no_answer_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    _codex(tmp_path, monkeypatch, result={}, mode=mode)
+
+    assert _codex_allowance.read_codex_remaining_percent(timeout=1) is None
+
+
+def test_no_codex_executable_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    own_launch_environment(monkeypatch)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+
+    assert _codex_allowance.read_codex_remaining_percent(timeout=1) is None
+
+
+@pytest.mark.parametrize(
+    ("result", "remaining"),
+    [
+        ({"rateLimits": {"primary": _window(70), "secondary": None}}, 30.0),
+        ({"rateLimits": {"primary": _window(120)}}, 0.0),
+        (
+            {"ordinaryUsageAllowed": False, "rateLimits": {"primary": _window(1)}},
+            0.0,
+        ),
+        ({"rateLimits": {"primary": None, "secondary": None}}, None),
+        ({"rateLimits": {"primary": {"usedPercent": "70"}}}, None),
+        ({"rateLimits": {"primary": {"usedPercent": True}}}, None),
+        ({"rateLimits": None}, None),
+        (None, None),
+        (json.loads('{"rateLimits": {}}'), None),
+    ],
+)
+def test_remaining_percent_reads_only_well_formed_windows(
+    result: Any, remaining: float | None
+) -> None:
+    assert _codex_allowance.remaining_percent(result) == remaining

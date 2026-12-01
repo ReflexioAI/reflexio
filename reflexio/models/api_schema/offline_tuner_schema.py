@@ -52,7 +52,9 @@ class OfflineTunerRefusalDetail(BaseModel):
 
     ``code`` is one of ``offline_tuner_disabled``, ``attempt_already_running``,
     ``needs_embeddings``, ``tuner_not_composed``, ``evidence_not_eligible``,
-    ``admission_timed_out`` or ``learning_held``.
+    ``admission_timed_out``, ``learning_held``, ``daily_cap_reached``,
+    ``rate_limit_paused``, ``codex_allowance_low`` or
+    ``codex_allowance_unknown``.
     """
 
     model_config = ConfigDict(extra="allow")

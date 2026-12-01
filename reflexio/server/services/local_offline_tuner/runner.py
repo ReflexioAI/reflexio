@@ -18,8 +18,13 @@ needs around them:
   and other processes.
 * **The same bounded choice as the hosted sweep.** One playbook per tick, taken
   from the head of the queue of playbooks without a progress record today.
-* **Refusals before spending.** Disabled, already running, no embeddings and a
-  pipeline that cannot be composed are all answered before any model call.
+* **Refusals before spending.** Disabled, already running, no embeddings, a
+  pipeline that cannot be composed and a closed spending gate are all answered
+  before any model call.
+* **Spending rules.** Every physical model call goes through
+  ``gates.LocalTunerGates.dispatch``: one tuner call in flight per dataset, a
+  daily cap per tuner, an idle-user gate for scheduled runs, a five-hour pause
+  after a provider rate limit and a Codex allowance floor (``gates.py``).
 
 There is no governance, fleet or cutover step: a local install has one org and
 one project, and SQLite holds every governance subject at epoch 0.
@@ -76,6 +81,8 @@ from reflexio.server.services.offline_tuner.sweep_progress import (
     record_tick_outcome,
 )
 
+from .gates import GATE_MESSAGES, GateRefusal, LocalTunerGates
+
 logger = logging.getLogger(__name__)
 _ops = get_ops_logger("offline_tuner")
 
@@ -104,7 +111,16 @@ RefusalCode = Literal[
     "evidence_not_eligible",
     "admission_timed_out",
     "learning_held",
+    "scheduler_stopping",
+    "daily_cap_reached",
+    "user_active",
+    "rate_limit_paused",
+    "codex_allowance_low",
+    "codex_allowance_unknown",
 ]
+
+#: The tuner name this module charges its calls to.
+PLAYBOOK_TUNER = "playbook"
 
 _REFUSAL_MESSAGES: dict[str, str] = {
     "offline_tuner_disabled": "Offline tuning is switched off.",
@@ -126,6 +142,8 @@ _REFUSAL_MESSAGES: dict[str, str] = {
         "Learning is held on this dataset until its upgrade or recovery "
         "completes, so tuning cannot start."
     ),
+    "scheduler_stopping": "The tuner's scheduler is stopping, so nothing started.",
+    **GATE_MESSAGES,
 }
 
 
@@ -191,6 +209,7 @@ class LocalPlaybookAttempt:
     storage: Any
     freeze: driver.OpenWorldAttemptFreeze
     configurator: OfflineTunerSwitchConfigurator
+    gates: LocalTunerGates
 
     @property
     def job_id(self) -> int:
@@ -411,11 +430,28 @@ def _build_pipeline(
         raise LocalTunerRefusedError("tuner_not_composed") from exc
 
 
+def _refuse_if_gate_closed(
+    gates: LocalTunerGates, model: str | None, *, include_allowance: bool
+) -> None:
+    refusal: GateRefusal | None = gates.admission_refusal(
+        PLAYBOOK_TUNER, model, include_allowance=include_allowance
+    )
+    if refusal is not None:
+        raise LocalTunerRefusedError(refusal)
+
+
+def _refuse_if_stopping(stop_requested: Callable[[], bool] | None) -> None:
+    if stop_requested is not None and stop_requested():
+        raise LocalTunerRefusedError("scheduler_stopping")
+
+
 def begin_local_playbook_attempt(
     context: LocalTunerContext,
     *,
     now: int | None = None,
     admission_deadline: float | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+    gates: LocalTunerGates | None = None,
 ) -> LocalTunerStart:
     """Run the fast half of one tick: gate, queue head, embeddings, freeze.
 
@@ -430,6 +466,13 @@ def begin_local_playbook_attempt(
             after which nothing is frozen. A request passes one below its HTTP
             timeout, so a response that will never be sent cannot leave a
             frozen attempt behind; a scheduler passes none.
+        stop_requested (Callable[[], bool] | None): The caller's shutdown
+            signal, checked before the queue read, the embedding probe and
+            the durable freeze, so a stopping scheduler freezes nothing.
+        gates (LocalTunerGates | None): The spending rules the attempt's
+            calls go through. ``None`` builds the run-now gates: every rule
+            but the idle-user gate, because a run-now request is the user
+            asking.
 
     Returns:
         LocalTunerStart: ``queue_empty`` with no attempt, or ``attempt_frozen``
@@ -439,8 +482,9 @@ def begin_local_playbook_attempt(
         LocalTunerRefusedError: The tuner is switched off, an attempt is already
             running, the dataset's learning authority holds learning,
             embeddings are unavailable, the pipeline cannot be composed,
-            admission ran past its deadline, or this playbook's evidence is
-            not eligible.
+            admission ran past its deadline, the caller is stopping, a
+            spending gate is closed, or this playbook's evidence is not
+            eligible.
     """
     configurator = _switch(context)
     if not configurator.get_offline_tuner_config(read_saved=True).enabled:
@@ -450,6 +494,8 @@ def begin_local_playbook_attempt(
         raise LocalTunerRefusedError("tuner_not_composed")
     status_reads = _status_reads(storage)
     org_id = context.org_id
+    if gates is None:
+        gates = LocalTunerGates(storage, org_id=org_id, require_idle=False)
     lock = _admission_lock(org_id, storage)
     if not lock.try_acquire():
         raise LocalTunerRefusedError("attempt_already_running")
@@ -467,12 +513,20 @@ def begin_local_playbook_attempt(
                 },
             )
         pipeline = _build_pipeline(context, configurator)
+        model = driver.resolve_generation_model(pipeline)
+        # The cheap gates (pause, cap, idle) before the queue read; the Codex
+        # allowance, which launches the CLI, only once there is work to do.
+        _refuse_if_gate_closed(gates, model, include_allowance=False)
+        _refuse_if_stopping(stop_requested)
         queued = playbooks_without_progress_today(
             org_id, limit=1, storage_for_org=_progress_store(storage)
         )
         if not queued:
             return LocalTunerStart(outcome=OUTCOME_QUEUE_EMPTY)
         playbook_id = queued[0].playbook_id
+        _refuse_if_gate_closed(gates, model, include_allowance=True)
+        # Before the probe: it can call the embedding provider.
+        _refuse_if_stopping(stop_requested)
         try:
             # Publication embeds the successor, and it is the LAST step. Probe
             # first so no analyst call is paid for a run that cannot publish.
@@ -492,6 +546,8 @@ def begin_local_playbook_attempt(
         # and a seal in that window must not be followed by a new attempt.
         if not _learning_open(storage):
             raise LocalTunerRefusedError("learning_held")
+        # Last, before the durable write that spends the playbook's turn.
+        _refuse_if_stopping(stop_requested)
         try:
             freeze = driver.freeze_open_world_attempt(
                 org_id=org_id,
@@ -550,6 +606,7 @@ def begin_local_playbook_attempt(
             storage=storage,
             freeze=freeze,
             configurator=configurator,
+            gates=gates,
         )
         return LocalTunerStart(outcome=OUTCOME_FROZEN, attempt=attempt)
     finally:
@@ -559,6 +616,7 @@ def begin_local_playbook_attempt(
 def _dispatch_only_while_enabled(
     configurator: OfflineTunerSwitchConfigurator,
     storage: Any,
+    gates: LocalTunerGates,
     stop_requested: Callable[[], bool] | None = None,
 ) -> Callable[[dict[str, Any], float, Callable[[], Any]], Any]:
     """A completion hook that re-reads the switch and authority per dispatch.
@@ -566,13 +624,14 @@ def _dispatch_only_while_enabled(
     It never alters the request: it either refuses before the provider is
     reached or calls the unchanged dispatch. Refused when the caller is
     shutting down, the saved switch is off or the dataset's learning
-    authority stopped admitting learning.
+    authority stopped admitting learning; then the call goes through
+    ``gates.dispatch``, which holds the dataset's call lock and refuses it
+    when a spending gate is closed.
     """
 
     def hook(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
     ) -> Any:
-        del params, hard_timeout
         if stop_requested is not None and stop_requested():
             raise ProviderRequestGuardError(
                 "the tuner's scheduler is stopping; the model call was not made"
@@ -585,13 +644,12 @@ def _dispatch_only_while_enabled(
             raise ProviderRequestGuardError(
                 "dataset learning is held; the model call was not made"
             )
-        # Again, last: both reads above do I/O, and a stop requested while
+        # The gates re-check the stop flag last, under the call lock: both
+        # reads above and the gate reads do I/O, and a stop requested while
         # they ran must still keep this call from starting.
-        if stop_requested is not None and stop_requested():
-            raise ProviderRequestGuardError(
-                "the tuner's scheduler is stopping; the model call was not made"
-            )
-        return dispatch()
+        return gates.dispatch(
+            PLAYBOOK_TUNER, params, hard_timeout, dispatch, stop_requested
+        )
 
     return hook
 
@@ -644,7 +702,7 @@ def finish_local_playbook_attempt(
     try:
         with completion_io_scope(
             _dispatch_only_while_enabled(
-                attempt.configurator, attempt.storage, stop_requested
+                attempt.configurator, attempt.storage, attempt.gates, stop_requested
             )
         ):
             result = driver.complete_open_world_attempt(
@@ -689,28 +747,37 @@ def run_local_offline_tuner_once(
     tuner: Literal["playbook"] = "playbook",
     now: int | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    clock: Callable[[], float] = time.time,
 ) -> LocalTunerTickResult:
     """Take one playbook's turn, start to finish, on the caller's thread.
 
     The daily scheduler's entry point. A refusal is returned rather than
     raised, because a scheduler has no caller to answer. The scheduler calls
     this once per tick, so today's queue drains across ticks until the outcome
-    is ``queue_empty``.
+    is ``queue_empty``. Every spending gate applies, the idle-user gate
+    included.
 
     Args:
         context (LocalTunerContext): The org's request context.
         tuner (Literal["playbook"]): Which tuner to run.
         now (int | None): Unix-seconds clock override for the fast half.
         stop_requested (Callable[[], bool] | None): The caller's shutdown
-            signal, checked before each model dispatch.
+            signal, checked during admission and before each model dispatch.
+        clock (Callable[[], float]): The gates' Unix-seconds clock (the
+            UTC day calls are charged to, the idle window, the pause).
 
     Returns:
         LocalTunerTickResult: What this tick did.
     """
     if tuner != "playbook":
         raise ValueError(f"unknown offline tuner: {tuner!r}")
+    gates = LocalTunerGates(
+        context.storage, org_id=context.org_id, require_idle=True, clock=clock
+    )
     try:
-        start = begin_local_playbook_attempt(context, now=now)
+        start = begin_local_playbook_attempt(
+            context, now=now, stop_requested=stop_requested, gates=gates
+        )
     except LocalTunerRefusedError as exc:
         return LocalTunerTickResult(
             outcome="refused",
@@ -724,6 +791,22 @@ def run_local_offline_tuner_once(
     label = finish_local_playbook_attempt(attempt, stop_requested=stop_requested)
     return LocalTunerTickResult(
         outcome=label, playbook_id=attempt.playbook_id, job_id=attempt.job_id
+    )
+
+
+def playbook_backlog(context: LocalTunerContext) -> int:
+    """How many playbooks still have a turn today (the scheduler's ordering).
+
+    Args:
+        context (LocalTunerContext): The org's request context.
+
+    Returns:
+        int: Playbooks in today's queue.
+    """
+    return len(
+        playbooks_without_progress_today(
+            context.org_id, storage_for_org=_progress_store(context.storage)
+        )
     )
 
 
@@ -779,6 +862,7 @@ def local_offline_tuner_status(
 __all__ = [
     "OUTCOME_FROZEN",
     "OUTCOME_QUEUE_EMPTY",
+    "PLAYBOOK_TUNER",
     "LocalPlaybookAttempt",
     "AdmissionLock",
     "LocalTunerContext",
@@ -793,5 +877,6 @@ __all__ = [
     "local_offline_tuner_status",
     "offline_tuner_enabled",
     "outcome_label",
+    "playbook_backlog",
     "run_local_offline_tuner_once",
 ]

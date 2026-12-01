@@ -1,0 +1,212 @@
+"""The spending gates' own rules, with fakes: route classification, the ledger."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import litellm
+import pytest
+
+from reflexio.server.services.local_offline_tuner import gates
+
+NOW = 1_800_000_000.0
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "cap", "host"),
+    [
+        ("local-cli/claude-code", None, gates.SUBSCRIPTION_DAILY_CALLS, "claude-code"),
+        ("local-cli/codex/some-model", None, gates.SUBSCRIPTION_DAILY_CALLS, "codex"),
+        ("local-cli/opencode", None, gates.SUBSCRIPTION_DAILY_CALLS, "opencode"),
+        ("codex", "local-cli", gates.SUBSCRIPTION_DAILY_CALLS, "codex"),
+        ("provider/any-model", None, gates.API_KEY_DAILY_CALLS, None),
+        ("any-model", "some-provider", gates.API_KEY_DAILY_CALLS, None),
+        (None, None, gates.SUBSCRIPTION_DAILY_CALLS, None),
+    ],
+)
+def test_the_cap_and_host_come_from_the_route_prefix_alone(
+    model: str | None, provider: str | None, cap: int, host: str | None
+) -> None:
+    assert gates.daily_call_cap(model, provider) == cap
+    assert gates.native_host(model, provider) == host
+
+
+def _storage(tmp_path: Path, *, requests: list[Any] | None = None) -> Any:
+    seen = [] if requests is None else requests
+
+    def get_session_ids_in_window(start: int, end: int) -> list[Any]:
+        return [r for r in seen if start <= r <= end]
+
+    return SimpleNamespace(
+        db_path=str(tmp_path / f"{uuid4().hex}.db"),
+        get_session_ids_in_window=get_session_ids_in_window,
+    )
+
+
+def _gates(storage: Any, *, clock: float = NOW, idle: bool = False) -> Any:
+    return gates.LocalTunerGates(
+        storage,
+        org_id="local",
+        require_idle=idle,
+        clock=lambda: clock,
+        codex_allowance=lambda: 90.0,
+    )
+
+
+def test_the_ledger_survives_a_restart_and_resets_at_the_utc_day(
+    tmp_path: Path,
+) -> None:
+    storage = _storage(tmp_path)
+    first = _gates(storage)
+    for _ in range(gates.SUBSCRIPTION_DAILY_CALLS):
+        first.dispatch("playbook", {"model": "local-cli/codex"}, 1.0, lambda: None)
+
+    # A new process reads the same file.
+    gates._stores.clear()  # noqa: SLF001
+    restarted = _gates(storage)
+    assert restarted.admission_refusal("playbook", "local-cli/codex") == (
+        "daily_cap_reached"
+    )
+    tomorrow = _gates(storage, clock=NOW + 24 * 60 * 60)
+    assert tomorrow.admission_refusal("playbook", "local-cli/codex") is None
+
+
+def test_an_unreadable_ledger_is_a_spent_day(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    ledger = Path(f"{Path(storage.db_path).resolve()}.offline_tuner.calls.json")
+    ledger.write_text("{not json", encoding="utf-8")
+
+    gate = _gates(storage)
+
+    assert gate.admission_refusal("profile", "provider/model") == "daily_cap_reached"
+    sent: list[int] = []
+    with pytest.raises(gates.LocalTunerGateClosedError):
+        gate.dispatch(
+            "profile", {"model": "provider/model"}, 1.0, lambda: sent.append(1)
+        )
+    assert sent == []
+    # Rewritten as a valid ledger, so the next UTC day starts clean.
+    json.loads(ledger.read_text(encoding="utf-8"))
+    assert (
+        _gates(storage, clock=NOW + 24 * 60 * 60).admission_refusal(
+            "profile", "provider/model"
+        )
+        is None
+    )
+
+
+def test_a_failure_without_rate_limit_evidence_does_not_pause(tmp_path: Path) -> None:
+    gate = _gates(_storage(tmp_path))
+
+    def fails() -> None:
+        raise ValueError("bad reply")
+
+    with pytest.raises(ValueError, match="bad reply"):
+        gate.dispatch("playbook", {"model": "provider/model"}, 1.0, fails)
+
+    assert gate.ledger().paused_until == 0
+    assert gate.ledger().calls_today("playbook", gate.ledger().day) == 1
+
+
+def test_a_rate_limit_pause_runs_five_hours_from_the_failure(tmp_path: Path) -> None:
+    storage = _storage(tmp_path)
+    gate = _gates(storage)
+
+    def limited() -> None:
+        raise litellm.exceptions.RateLimitError(
+            message="slow down", llm_provider="test", model="provider/model"
+        )
+
+    with pytest.raises(litellm.exceptions.RateLimitError):
+        gate.dispatch("playbook", {"model": "provider/model"}, 1.0, limited)
+
+    assert gate.ledger().paused_until == NOW + gates.RATE_LIMIT_PAUSE_SECONDS
+    just_before = _gates(storage, clock=NOW + gates.RATE_LIMIT_PAUSE_SECONDS - 1)
+    assert just_before.admission_refusal("profile", "x/y") == "rate_limit_paused"
+    after = _gates(storage, clock=NOW + gates.RATE_LIMIT_PAUSE_SECONDS)
+    assert after.admission_refusal("profile", "x/y") is None
+
+
+def test_the_idle_window_is_thirty_minutes(tmp_path: Path) -> None:
+    requests: list[Any] = []
+    storage = _storage(tmp_path, requests=requests)
+    requests.append(int(NOW) - gates.IDLE_SECONDS)
+
+    assert _gates(storage, idle=True).admission_refusal("p", "x/y") == "user_active"
+    assert _gates(storage, idle=False).admission_refusal("p", "x/y") is None
+    later = _gates(storage, clock=NOW + 1, idle=True)
+    assert later.admission_refusal("p", "x/y") is None
+
+
+def test_storage_without_an_activity_record_is_never_idle(tmp_path: Path) -> None:
+    del tmp_path
+    gate = gates.LocalTunerGates(
+        object(), org_id=f"local-{uuid4().hex}", require_idle=True, clock=lambda: NOW
+    )
+
+    assert gate.admission_refusal("p", "x/y") == "user_active"
+
+
+def test_a_failing_allowance_read_is_unknown_and_refuses(tmp_path: Path) -> None:
+    def broken() -> float | None:
+        raise OSError("no codex")
+
+    gate = gates.LocalTunerGates(
+        _storage(tmp_path),
+        org_id="local",
+        require_idle=False,
+        clock=lambda: NOW,
+        codex_allowance=broken,
+    )
+
+    assert gate.admission_refusal("p", "local-cli/codex") == "codex_allowance_unknown"
+    assert (
+        gate.admission_refusal("p", "local-cli/codex", include_allowance=False) is None
+    )
+
+
+def test_a_call_lock_held_past_the_allowance_refuses_without_sending(
+    tmp_path: Path,
+) -> None:
+    storage = _storage(tmp_path)
+    holder = _gates(storage)
+    waiter = _gates(storage)
+    sent: list[int] = []
+
+    def nested() -> None:
+        with pytest.raises(gates.ProviderRequestGuardError, match="in flight"):
+            waiter.dispatch("profile", {"model": "x/y"}, 0.05, lambda: sent.append(1))
+
+    holder.dispatch("playbook", {"model": "x/y"}, 1.0, nested)
+
+    assert sent == []
+    assert waiter.ledger().calls_today("profile", waiter.ledger().day) == 0
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "claude -p stream failed; stderr='You\u2019ve hit your session limit'",
+        "claude -p stream failed; stderr='You've hit your weekly limit'",
+        "codex exec failed: You\u2019ve hit your usage limit. Try again later.",
+    ],
+)
+def test_a_host_cli_usage_limit_pauses_like_a_rate_limit(
+    tmp_path: Path, message: str
+) -> None:
+    gate = _gates(_storage(tmp_path))
+
+    def spent() -> None:
+        try:
+            raise RuntimeError(message)
+        except RuntimeError as exc:
+            raise ValueError("completion failed") from exc
+
+    with pytest.raises(ValueError, match="completion failed"):
+        gate.dispatch("playbook", {"model": "local-cli/codex"}, 1.0, spent)
+
+    assert gate.ledger().paused_until == NOW + gates.RATE_LIMIT_PAUSE_SECONDS

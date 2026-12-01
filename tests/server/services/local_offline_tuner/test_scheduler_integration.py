@@ -10,19 +10,15 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import pytest
 
-from reflexio.models.config_schema import APIKeyConfig, OpenAIConfig
 from reflexio.server.services.local_offline_tuner import runner, scheduler
 from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
 from tests.server.services.local_offline_tuner.support import (
-    PROVIDER_KEYS,
-    fake_dispatch,
-    host_cli,
-    local_context,
-    refuse_network,
+    ROUTES,
+    idle_clock,
+    route_context,
     seed_served_playbook,
 )
 
@@ -43,45 +39,23 @@ def _context(
     *,
     enabled: bool = True,
 ) -> tuple[Any, list[str]]:
-    """A local org on ``route``: a host CLI on a subscription login, or an API key."""
-    refuse_network(monkeypatch)
-    if route.startswith("local-cli/"):
-        model = host_cli(monkeypatch, tmp_path, route.removeprefix("local-cli/"))
-        api_keys, provider = None, "local-cli"
-    else:
-        for name in PROVIDER_KEYS:
-            monkeypatch.delenv(name, raising=False)
-        model = route
-        api_keys = APIKeyConfig(openai=OpenAIConfig(api_key="test-key"))
-        provider = "openai"
-    context = local_context(
+    return route_context(
         tmp_path,
         monkeypatch,
-        f"local-scheduler-{uuid4().hex}",
-        generation_model=model,
-        api_key_config=api_keys,
+        contexts,
+        route,
+        prefix="local-scheduler",
         enabled=enabled,
     )
-    contexts.append(context)
-    dispatched = fake_dispatch(monkeypatch, model=model, provider=provider, now=0)
-    return context, dispatched
 
 
 def _scheduler(context: Any) -> scheduler.LocalOfflineTunerScheduler:
     return scheduler.LocalOfflineTunerScheduler(
-        org_id=context.org_id, context_provider=lambda: context
+        org_id=context.org_id, context_provider=lambda: context, clock=idle_clock
     )
 
 
-@pytest.mark.parametrize(
-    "route",
-    [
-        "local-cli/claude-code",
-        "local-cli/codex",
-        "local-cli/opencode",
-        "gpt-4o-2024-08-06",
-    ],
-)
+@pytest.mark.parametrize("route", ROUTES)
 def test_the_daily_turn_publishes_on_the_configured_model_then_rests(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

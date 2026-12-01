@@ -24,6 +24,7 @@ from reflexio.server.services.offline_tuner.open_world_records import SweepQueue
 from tests.server.services.local_offline_tuner.support import (
     fake_dispatch,
     host_cli,
+    idle_clock,
     local_context,
     refuse_network,
     seed_served_playbook,
@@ -65,7 +66,7 @@ def test_a_switched_off_tuner_refuses_before_reading_anything(
 
     assert refused.value.code == "offline_tuner_disabled"
     assert _progress(context) == []
-    assert runner.run_local_offline_tuner_once(context).refused == (
+    assert runner.run_local_offline_tuner_once(context, clock=idle_clock).refused == (
         "offline_tuner_disabled"
     )
     context.storage.conn.close()
@@ -223,7 +224,7 @@ def test_one_tick_freezes_runs_and_publishes_through_a_host_cli(
         monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
     )
 
-    tick = runner.run_local_offline_tuner_once(cli_context)
+    tick = runner.run_local_offline_tuner_once(cli_context, clock=idle_clock)
 
     assert (tick.outcome, tick.playbook_id, tick.refused) == (
         "published",
@@ -235,7 +236,10 @@ def test_one_tick_freezes_runs_and_publishes_through_a_host_cli(
     assert (job.status, job.terminal_outcome) == ("completed", "applied")
     assert _progress(cli_context)[0] == (playbook_id, "published")
     # The day is spent: the next tick finds nothing to do.
-    assert runner.run_local_offline_tuner_once(cli_context).outcome == "queue_empty"
+    assert (
+        runner.run_local_offline_tuner_once(cli_context, clock=idle_clock).outcome
+        == "queue_empty"
+    )
 
 
 def test_switching_off_mid_run_stops_the_next_model_call(
@@ -260,7 +264,7 @@ def test_switching_off_mid_run_stops_the_next_model_call(
         dispatch_then_switch_off,
     )
 
-    tick = runner.run_local_offline_tuner_once(cli_context)
+    tick = runner.run_local_offline_tuner_once(cli_context, clock=idle_clock)
 
     assert len(dispatched) == 1, "no model call after the switch went off"
     assert tick.outcome.startswith("terminal_failure_"), tick
@@ -489,7 +493,7 @@ def test_a_seal_after_the_last_model_call_publishes_nothing(
     )
 
     with pytest.raises(LearningTransitionBlockedError):
-        runner.run_local_offline_tuner_once(cli_context)
+        runner.run_local_offline_tuner_once(cli_context, clock=idle_clock)
 
     assert dispatched, "the analysts ran before the seal"
     assert _progress(cli_context)[0] == (playbook_id, "attempt_error")
@@ -503,3 +507,61 @@ def test_a_seal_after_the_last_model_call_publishes_nothing(
         storage.list_playbook_deployment_lifecycles(user_playbook_ids=(playbook_id,))
         == ()
     )
+
+
+def test_a_stop_during_the_queue_read_skips_the_embedding_probe(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    storage = cli_context.storage
+    stopping = False
+    probes: list[Any] = []
+    real_queue_read = storage.list_open_world_playbooks_without_progress
+
+    def queue_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal stopping
+        stopping = True  # Shutdown arrives while the tick reads its queue.
+        return real_queue_read(*args, **kwargs)
+
+    monkeypatch.setattr(
+        storage, "list_open_world_playbooks_without_progress", queue_read
+    )
+    monkeypatch.setattr(
+        storage.llm_client, "get_embedding", lambda *a, **_k: probes.append(a) or []
+    )
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(
+            cli_context, stop_requested=lambda: stopping
+        )
+
+    assert refused.value.code == "scheduler_stopping"
+    assert probes == [], "the embedding provider was called after the stop"
+    assert _progress(cli_context) == [], "a stopping scheduler spent a turn"
+    assert storage.load_in_flight_open_world_attempt(now=int(time.time())) is None
+
+
+def test_a_stop_during_the_embedding_probe_freezes_nothing(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_served_playbook(cli_context.storage)
+    storage = cli_context.storage
+    stopping = False
+    real_embedding = storage.llm_client.get_embedding
+
+    def probe(*args: Any, **kwargs: Any) -> Any:
+        nonlocal stopping
+        stopping = True  # Shutdown arrives while the probe is in flight.
+        return real_embedding(*args, **kwargs)
+
+    monkeypatch.setattr(storage.llm_client, "get_embedding", probe)
+
+    with pytest.raises(runner.LocalTunerRefusedError) as refused:
+        runner.begin_local_playbook_attempt(
+            cli_context, stop_requested=lambda: stopping
+        )
+
+    assert refused.value.code == "scheduler_stopping"
+    assert stopping, "the probe never ran"
+    assert _progress(cli_context) == []
+    assert storage.load_in_flight_open_world_attempt(now=int(time.time())) is None
