@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -799,8 +800,11 @@ def test_uncapped_client_durable_admission_suspends_and_resumes_once_per_call(
             current.saved_run = parent
             return current
 
-        first = coordinator(1)
+        first = coordinator(300)
         with first.provider_scope():
+            # The turn runs out after the scope admitted it, so the first
+            # dispatch is refused before any durable admission is recorded.
+            first._deadline = time.monotonic() + 1
             engine = Reconciler(client, "gpt-4o", max_calls=allowance)
             with pytest.raises(OverflowSuspendedError):
                 engine.run(reconciliation_payload(), {("request", 17): object()})
