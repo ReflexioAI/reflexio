@@ -63,11 +63,19 @@ def stop_with_parent(
     def reparented() -> bool:
         return launcher is not None and os.name != "nt" and os.getppid() != launcher
 
-    def watch() -> None:
+    def gone(wait_for: float | None) -> bool:
         try:
-            while not reparented() and not parent_exited(timeout):
-                pass
-        except BaseException:  # noqa: BLE001, S110 - an unreadable signal means gone
+            return reparented() or parent_exited(wait_for)
+        except BaseException:  # noqa: BLE001 - an unreadable signal means gone
+            return True
+
+    # Decide synchronously first, so no work starts after the launcher died.
+    if gone(0):
+        stop()
+        return
+
+    def watch() -> None:
+        while not gone(timeout):
             pass
         stop()
 
@@ -110,13 +118,37 @@ def bind_worker_to_parent(launcher: int | None = None) -> None:
     stop_with_parent(lambda timeout: bool(wait([sentinel], timeout)), stop, launcher)
 
 
+def importable_reference(target: Any) -> Any:
+    """Name a module-level worker target so a spawned worker imports it late."""
+    import importlib
+
+    module, name = (
+        getattr(target, "__module__", None),
+        getattr(target, "__qualname__", ""),
+    )
+    if module is None or "." in name or "<" in name:
+        return target
+    try:
+        resolved = getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError):
+        return target
+    return f"{module}:{name}" if resolved is target else target
+
+
 def run_bound_to_parent(launcher: int | None, target: Any, *args: Any) -> None:
     """Completion worker entry point: no worker outlives its launching process.
 
     ``launcher`` is the creating process when it is also the OS parent
     (``fork``/``spawn``); a ``forkserver`` worker relies on its sentinel alone.
+    A ``module:name`` target is imported only after binding, so a provider
+    SDK's import-time work cannot run before the parent watch exists.
     """
     bind_worker_to_parent(launcher)
+    if isinstance(target, str):
+        import importlib
+
+        module, name = target.split(":", 1)
+        target = getattr(importlib.import_module(module), name)
     target(*args)
 
 
@@ -156,6 +188,15 @@ def _stdin_closed(timeout: float | None) -> bool:
 
         if not select.select([descriptor], [], [], timeout)[0]:
             return False
+    elif timeout == 0:
+        import _winapi
+        import msvcrt
+
+        try:
+            _winapi.PeekNamedPipe(msvcrt.get_osfhandle(descriptor), 0)
+        except OSError:
+            return True  # ERROR_BROKEN_PIPE: every write handle is closed.
+        return False
     # Windows pipes are not selectable; a blocking read returns on EOF.
     return not os.read(descriptor, 1)
 
@@ -192,11 +233,12 @@ def _contain_owner_in_job() -> None:
         logger.warning("Native launch owner job unavailable; using taskkill /T")
 
 
-def _terminate_other_job_members(job: int) -> None:
+def _terminate_other_job_members(job: int, *, last_resort: bool) -> None:
     """Windows: end every process in the owner's job except the owner itself.
 
     The owner then sees its CLI exit, publishes the retirement receipt and
     marks its lease retired, so scratch cleanup is not fenced forever.
+    Membership is checked on each opened handle, so a reused PID is spared.
     """
     if sys.platform != "win32":
         return
@@ -224,7 +266,13 @@ def _terminate_other_job_members(job: int) -> None:
     kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
     kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
-    process_terminate, basic_process_id_list = 0x0001, 3
+    kernel32.IsProcessInJob.argtypes = (
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.BOOL),
+    )
+    kernel32.IsProcessInJob.restype = wintypes.BOOL
+    access, basic_process_id_list = 0x0001 | 0x1000, 3  # TERMINATE | QUERY_LIMITED
     end = time.monotonic() + 10
     while time.monotonic() < end:
         members = ProcessIdList()
@@ -240,14 +288,40 @@ def _terminate_other_job_members(job: int) -> None:
         if not others and members.assigned <= 1:
             return
         for pid in others:
-            handle = kernel32.OpenProcess(process_terminate, False, pid)
-            if handle:
+            handle = kernel32.OpenProcess(access, False, pid)
+            if not handle:
+                continue
+            member = wintypes.BOOL()
+            if kernel32.IsProcessInJob(handle, job, ctypes.byref(member)) and member:
                 kernel32.TerminateProcess(handle, 1)
-                kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(handle)
         time.sleep(0.05)
-    # Last resort: end the whole job, this owner included. Its scratch then
-    # stays fenced, which is safer than a CLI that keeps sending.
-    kernel32.TerminateJobObject(job, 1)
+    if last_resort:
+        # End the whole job, this owner included. Its scratch then stays
+        # fenced, which is safer than a CLI that keeps sending.
+        kernel32.TerminateJobObject(job, 1)
+
+
+def _retire_cli_tree(process: subprocess.Popen[str]) -> None:
+    """After the CLI exits, stop anything it left running in its containment.
+
+    A helper that redirected its output does not hold the CLI's pipes, so the
+    CLI's exit does not prove the call's processes are gone. The leader's
+    process-group id stays reserved while any member is alive.
+    """
+    if os.name == "nt":
+        if _owner_job is not None:
+            _terminate_other_job_members(_owner_job, last_resort=False)
+        return
+    with suppress(OSError):
+        os.killpg(process.pid, signal.SIGKILL)
+    end = time.monotonic() + 1.0
+    while time.monotonic() < end:
+        try:
+            os.killpg(process.pid, 0)
+        except OSError:
+            return
+        time.sleep(0.01)
 
 
 def _stop_cli_after_parent_exit() -> None:
@@ -255,7 +329,7 @@ def _stop_cli_after_parent_exit() -> None:
         _parent_exited.set()
         launched = list(_launched)
     if _owner_job is not None:
-        _terminate_other_job_members(_owner_job)
+        _terminate_other_job_members(_owner_job, last_resort=True)
     for process in launched:
         kill_process_tree(process)
 
@@ -613,6 +687,7 @@ def _run(
         if (directory / "cancelled").exists():
             raise RuntimeError("Native CLI launch completed after cancellation")
         stdout, stderr = process.communicate(input_text, timeout=_remaining(request))
+        _retire_cli_tree(process)
         execution.exit_confirmed = True
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
     except BaseException as exc:

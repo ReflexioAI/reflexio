@@ -1833,43 +1833,16 @@ class _FakeProvider:
         self.server.server_close()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("mode", "roles"),
-    [
-        ("sdk", {"sdk"}),
-        ("cli", {"cli", "grandchild"}),
-        ("wrapper", {"grandchild"}),
-    ],
-    ids=["api-key-provider", "host-cli-with-descendant", "host-cli-exited-first"],
-)
-def test_completion_tree_stops_when_launching_process_is_killed(tmp_path, mode, roles):
-    import psutil
-
-    def stopped(process: psutil.Process) -> bool:
-        try:
-            return process.status() == psutil.STATUS_ZOMBIE
-        except psutil.NoSuchProcess:
-            return True
-
+def _start_launcher(mode: str, url: str, log: Path) -> subprocess.Popen[bytes]:
     repo_root = Path(__file__).resolve().parents[3]
-    provider = _FakeProvider()
-    log = tmp_path / "launcher.log"
-    tracked: dict[int, psutil.Process] = {}
-
-    def track(pid: int) -> None:
-        if pid not in tracked:
-            with contextlib.suppress(psutil.NoSuchProcess):
-                tracked[pid] = psutil.Process(pid)
-
     with log.open("wb") as output:
-        parent = subprocess.Popen(  # noqa: S603 - this test's own launching process
+        return subprocess.Popen(  # noqa: S603 - this test's own launching process
             [
                 sys.executable,
                 "-c",
                 "from tests.server.llm._parent_death_helpers import main; main()",
                 mode,
-                provider.url,
+                url,
             ],
             cwd=repo_root,
             env={
@@ -1883,6 +1856,74 @@ def test_completion_tree_stops_when_launching_process_is_killed(tmp_path, mode, 
             stdout=output,
             stderr=subprocess.STDOUT,
         )
+
+
+def _stopped(process: Any) -> bool:
+    import psutil
+
+    try:
+        return process.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+@pytest.mark.integration
+def test_cli_helper_with_redirected_output_stops_when_the_call_retires(tmp_path):
+    """The CLI's exit alone does not retire a helper that left its pipes."""
+    import psutil
+
+    provider = _FakeProvider()
+    parent = _start_launcher("detached", provider.url, tmp_path / "launcher.log")
+    helpers: list[psutil.Process] = []
+    try:
+        parent.wait(timeout=60)  # The call completes; nothing is killed.
+        done_at = time.monotonic()
+        for pid in provider.senders()[1]:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                helpers.append(psutil.Process(pid))
+        assert provider.senders()[0] == {"grandchild"}, "Helper never sent"
+        while not all(_stopped(helper) for helper in helpers) and (
+            time.monotonic() < done_at + _PARENT_DEATH_STOP_BOUND_SECONDS
+        ):
+            time.sleep(0.05)
+        assert all(_stopped(helper) for helper in helpers), "Helper outlived its call"
+        stopped_at = time.monotonic()
+        time.sleep(1.0)
+        assert provider.arrivals_after(stopped_at) == []
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=10)
+        for helper in helpers:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                helper.kill()
+        provider.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("mode", "roles"),
+    [
+        ("sdk", {"sdk"}),
+        ("cli", {"cli", "grandchild"}),
+        ("wrapper", {"grandchild"}),
+    ],
+    ids=["api-key-provider", "host-cli-with-descendant", "host-cli-exited-first"],
+)
+def test_completion_tree_stops_when_launching_process_is_killed(tmp_path, mode, roles):
+    import psutil
+
+    stopped = _stopped
+    provider = _FakeProvider()
+    log = tmp_path / "launcher.log"
+    tracked: dict[int, psutil.Process] = {}
+
+    def track(pid: int) -> None:
+        if pid not in tracked:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                tracked[pid] = psutil.Process(pid)
+
+    parent = _start_launcher(mode, provider.url, log)
     try:
         end = time.monotonic() + 60
         while True:
@@ -1932,9 +1973,18 @@ def test_watch_stops_when_launcher_died_before_it_started():
         time.sleep(timeout or 0.05)
         return False
 
-    stopped = threading.Event()
-    stop_with_parent(never_signalled, stopped.set, launcher=os.getppid() + 1)
-    assert stopped.wait(2), "A reparented child kept running"
+    # Decided on the caller's thread before returning, so no work can start.
+    stopped_on: list[threading.Thread] = []
+
+    def stop() -> None:
+        stopped_on.append(threading.current_thread())
+
+    stop_with_parent(never_signalled, stop, launcher=os.getppid() + 1)
+    assert stopped_on == [threading.current_thread()], "A reparented child ran on"
+
+    stopped_on.clear()
+    stop_with_parent(lambda _timeout: True, stop)
+    assert stopped_on == [threading.current_thread()], "A closed pipe did not stop"
 
     alive = threading.Event()
     stop_with_parent(never_signalled, alive.set, launcher=os.getppid())

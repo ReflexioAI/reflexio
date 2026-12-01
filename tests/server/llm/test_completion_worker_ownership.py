@@ -336,7 +336,7 @@ def test_spawn_handshake_carries_only_completion_ownership_handles():
         assert process["target"] is run_bound_to_parent
         assert process["args"] == (
             None,  # A context that is not fork/spawn relies on its sentinel.
-            run_embedded_completion,
+            f"{run_embedded_completion.__module__}:run_embedded_completion",
             native.context.directory,
             context.Queue.return_value,
             native.deadline,
@@ -357,7 +357,7 @@ def test_embedded_worker_entry_imports_no_provider_sdk():
     try:
         native.create_embedded_worker(context)
         process = context.Process.call_args.kwargs
-        modules = [process["target"].__module__, process["args"][1].__module__]
+        modules = [process["target"].__module__, process["args"][1].split(":")[0]]
     finally:
         native.close()
         native.worker_exited()

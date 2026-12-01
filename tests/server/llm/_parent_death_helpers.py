@@ -16,11 +16,17 @@ from typing import Any
 _UPLOADER = """
 import os, subprocess, sys, time, urllib.request
 url, role = sys.argv[1], sys.argv[2]
-if role in ("cli", "wrapper"):
-    # The descendant inherits the CLI's captured output, as a real CLI's do.
+if role in ("cli", "wrapper", "detached"):
+    # The descendant inherits the CLI's captured output, as a real CLI's do,
+    # except a detached helper, which redirects it and does not hold the pipes.
+    detached = role == "detached"
     subprocess.Popen([sys.executable, "-c", sys.argv[3], url, "grandchild"],
-                     stdout=sys.stdout, stderr=sys.stderr)
-    if role == "wrapper":
+                     stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL if detached else sys.stdout,
+                     stderr=subprocess.DEVNULL if detached else sys.stderr)
+    if detached:
+        time.sleep(1.0)  # Let the helper reach the provider first.
+    if role != "cli":
         sys.exit(0)
 while True:
     try:
@@ -77,7 +83,7 @@ def main() -> None:
         "messages": [{"role": "user", "content": "user data"}],
         "timeout": 120,
     }
-    if mode in ("cli", "wrapper"):
+    if mode in ("cli", "wrapper", "detached"):
         params["api_base"] = url
         params["cli_role"] = mode
         generation._litellm_completion_worker = cli_worker  # type: ignore[assignment]

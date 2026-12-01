@@ -31,6 +31,7 @@ from reflexio.server.llm._native_cli_process import (
     PRELAUNCH_REJECTED,
     _publish,
     ensure_scratch_generation,
+    importable_reference,
     prepare_embedded_scratch,
     private_scratch_root,
     reject_invalid_launch_strings,
@@ -333,7 +334,7 @@ class NativeCLIOwner:
                 target=run_bound_to_parent,
                 args=(
                     os.getpid() if direct else None,
-                    target,
+                    importable_reference(target),
                     payload,
                     result_queue,
                     self.deadline,
