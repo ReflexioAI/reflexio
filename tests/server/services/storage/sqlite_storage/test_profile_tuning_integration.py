@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 import litellm
@@ -1042,58 +1043,69 @@ def test_erasure_cannot_begin_during_an_admitted_send(
     )
 
 
-def test_an_expired_send_hold_neither_admits_nor_blocks_erasure(
-    world: World, storage: SQLiteStorage
+def test_a_live_sender_survives_a_wall_clock_jump(
+    world: World, storage: SQLiteStorage, clear_waiting: threading.Event
 ) -> None:
-    """A crashed sender's hold lapses; the transport deadline is inside it."""
+    """The lease looks expired, but its sender is alive: erasure still waits."""
     selected = world.load()
     assert storage.reserve_profile_tuning(selected)
-    with _admitted_send(storage, selected):
-        deadline = model_call_deadline.get()
-        assert deadline is not None
-        (hold,) = storage.conn.execute(
-            "SELECT hold_until FROM profile_tuning_send_holds"
-        ).fetchone()
-        # The transport is killed before the hold lapses.
-        assert hold - time.time() > deadline - time.monotonic() > 0
-        storage.conn.execute(
-            "UPDATE profile_tuning_send_holds SET hold_until = ?",
-            (time.time() - 1,),
-        )
-        storage.conn.commit()
-        with pytest.raises(ComputeAdmissionError):
-            admit_external_compute()
-        # Daemon, so a clear wrongly waiting out the hold cannot hang the run.
-        clear = threading.Thread(
-            target=storage.clear_user_data, args=(USER,), daemon=True
-        )
-        clear.start()
-        clear.join(timeout=10)
-        assert not clear.is_alive()
+    other = SQLiteStorage(org_id=storage.org_id, db_path=storage.db_path)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with _admitted_send(storage, selected):
+                deadline = model_call_deadline.get()
+                (hold,) = storage.conn.execute(
+                    "SELECT hold_until FROM profile_tuning_send_holds"
+                ).fetchone()
+                # The transport is stopped before the lease lapses.
+                assert deadline is not None
+                assert hold - time.time() > deadline - time.monotonic() > 0
+                # The wall clock steps past the lease while the upload runs.
+                storage.conn.execute(
+                    "UPDATE profile_tuning_send_holds SET hold_until = ?",
+                    (time.time() - 1,),
+                )
+                storage.conn.commit()
+                with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+                    world.erase()
+                storage.conn.rollback()
+                clear = pool.submit(other.clear_user_data, USER)
+                assert clear_waiting.wait(timeout=30)
+                assert not clear.done()
+            clear.result(timeout=30)
+    finally:
+        other.conn.close()
     assert _user_rows(storage) == 0
-    # The clear also erases the lapsed hold naming the user.
+
+
+def test_a_dead_senders_lapsed_hold_does_not_block_erasure(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """No live lock and a lapsed lease: the clear removes the hold and runs."""
+    storage.conn.execute(
+        "INSERT INTO profile_tuning_send_holds VALUES (?, ?, ?, ?, ?)",
+        (
+            "packet-of-a-crashed-sender",
+            USER,
+            storage.governance_subject_ref_for_user(USER),
+            time.time() - 1,
+            "gone",
+        ),
+    )
+    storage.conn.commit()
+    # Daemon, so a clear wrongly waiting on the dead hold cannot hang the run.
+    clear = threading.Thread(target=storage.clear_user_data, args=(USER,), daemon=True)
+    clear.start()
+    clear.join(timeout=10)
+    assert not clear.is_alive()
+    assert _user_rows(storage) == 0
     assert (
         storage.conn.execute(
             "SELECT count(*) FROM profile_tuning_send_holds"
         ).fetchone()[0]
         == 0
     )
-
-
-def test_admission_refuses_a_hold_about_to_lapse(
-    world: World, storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The same hold, inside its margin: the transport could outlive it."""
-    selected = world.load()
-    assert storage.reserve_profile_tuning(selected)
-    with _admitted_send(storage, selected):
-        monkeypatch.setattr(
-            profile_tuning_module,
-            "_SEND_HOLD_MARGIN_SECONDS",
-            profile_tuning_module._SEND_HOLD_SECONDS + 1,
-        )
-        with pytest.raises(ComputeAdmissionError):
-            admit_external_compute()
+    world.erase()
 
 
 def test_send_hold_is_released_when_the_scope_exits(
@@ -1109,6 +1121,8 @@ def test_send_hold_is_released_when_the_scope_exits(
         ).fetchone()[0]
         == 0
     )
+    # Its sidecar lock file is gone with it.
+    assert not list(Path(storage.db_path).parent.glob(".profile-tuning-send-*"))
     world.erase()
 
 
@@ -1240,3 +1254,34 @@ def test_pending_content_read_honors_an_erasure_that_lands_mid_read(
         )
         is None
     )
+
+
+def test_a_dispatch_sweeps_a_dead_senders_hold(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """A dead hold refuses barrier erasure only until the next dispatch."""
+    storage.conn.execute(
+        "INSERT INTO profile_tuning_send_holds VALUES (?, ?, ?, ?, ?)",
+        (
+            "packet-of-a-crashed-sender",
+            USER,
+            storage.governance_subject_ref_for_user(USER),
+            time.time() - 1,
+            "gone",
+        ),
+    )
+    storage.conn.commit()
+    with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+        world.erase()
+    storage.conn.rollback()
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    with _admitted_send(storage, selected):
+        pass
+    assert (
+        storage.conn.execute(
+            "SELECT count(*) FROM profile_tuning_send_holds"
+        ).fetchone()[0]
+        == 0
+    )
+    world.erase()

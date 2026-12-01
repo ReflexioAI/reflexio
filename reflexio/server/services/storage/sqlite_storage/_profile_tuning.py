@@ -36,10 +36,13 @@ has to differ.
   ordered after the hold instead of racing the transport: the user clear (the
   SQLite erasure) waits for it outside the writer, and a trigger refuses to
   begin a ``subject_write_barriers`` erasure while it is live. The scope also
-  installs a model-call deadline inside the hold, and renews the hold while
-  it runs, so a synchronous upload the deadline cannot interrupt still holds
-  erasure off until the transport returns; a crashed sender's hold lapses by
-  itself. The
+  installs a model-call deadline inside the hold. A hold is live while its
+  sender holds an OS file lock on its own sidecar file (a SQLite lock, so
+  it is portable and released when the process dies, never by a clock), or
+  while its renewed lease has not lapsed: the lease covers a completion
+  worker that outlives a crashed sender, which its deadline stops first. A
+  wall-clock jump therefore cannot free a live sender's hold, and a dead
+  sender's hold is removed by the next user clear or dispatch for that user. The
   hold is released when the scope exits. It orders subject erasure only;
   other deletes of bound rows still invalidate the result at settlement.
 * **Pending content search.** ``pending`` proposal content is mirrored into
@@ -53,6 +56,7 @@ import json
 import logging
 import math
 import sqlite3
+import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -60,8 +64,9 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from hashlib import sha256
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from reflexio.server.llm.call_deadline import model_deadline
 from reflexio.server.llm.compute_admission import external_compute_admission
@@ -217,7 +222,9 @@ CREATE TABLE IF NOT EXISTS profile_tuning_send_holds (
     packet_id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     governance_subject_ref TEXT NOT NULL,
-    hold_until REAL NOT NULL
+    hold_until REAL NOT NULL,
+    -- Names the sender's sidecar lock file: its liveness, with no clock.
+    lock_token TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_send_holds_user
     ON profile_tuning_send_holds(user_id);
@@ -247,13 +254,13 @@ AFTER DELETE ON profiles BEGIN
     DELETE FROM profile_tuning_attempts WHERE profile_id = OLD.profile_id;
 END;
 
--- Erasure cannot begin while an admitted send holds its subject.
+-- Erasure cannot begin while an admitted send holds its subject. Any hold
+-- row refuses (no clock in SQL); a dead sender's row is swept by Python.
 CREATE TRIGGER IF NOT EXISTS profile_tuning_send_orders_erasure
 BEFORE INSERT ON subject_write_barriers
 WHEN NEW.status IN ('erasing', 'erased') AND EXISTS (
     SELECT 1 FROM profile_tuning_send_holds
      WHERE governance_subject_ref = NEW.subject_ref
-       AND hold_until > ((julianday('now') - 2440587.5) * 86400.0)
 ) BEGIN
     SELECT RAISE(ABORT, 'profile tuner send in flight');
 END;
@@ -262,7 +269,6 @@ BEFORE UPDATE OF status, subject_ref ON subject_write_barriers
 WHEN NEW.status IN ('erasing', 'erased') AND EXISTS (
     SELECT 1 FROM profile_tuning_send_holds
      WHERE governance_subject_ref = NEW.subject_ref
-       AND hold_until > ((julianday('now') - 2440587.5) * 86400.0)
 ) BEGIN
     SELECT RAISE(ABORT, 'profile tuner send in flight');
 END;
@@ -388,11 +394,43 @@ def _source_sha256(text: str) -> str:
 
 @dataclass
 class _SendHold:
-    """One dispatch scope's hold: its packet and current expiry."""
+    """One dispatch scope's hold: its packet, lease and sidecar lock."""
 
     packet_id: str
     until: float
+    token: str
+    path: str
+    sidecar: sqlite3.Connection
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _drop_sidecar(hold: _SendHold) -> None:
+    """Release the sidecar lock and remove its file."""
+    try:
+        hold.sidecar.close()
+    finally:
+        Path(hold.path).unlink(missing_ok=True)
+
+
+def _sender_alive(path: str) -> bool:
+    """Whether a live process holds the sidecar lock at ``path``."""
+    try:
+        probe = sqlite3.connect(
+            f"{Path(path).as_uri()}?mode=rw", uri=True, timeout=0, isolation_level=None
+        )
+    except sqlite3.OperationalError:
+        return False  # no file: its sender released it or never took it
+    try:
+        probe.execute("BEGIN EXCLUSIVE")
+    except sqlite3.OperationalError as exc:
+        if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+            return True
+        raise
+    else:
+        probe.execute("ROLLBACK")
+        return False
+    finally:
+        probe.close()
 
 
 class ProfileTuningSendInFlightError(Exception):
@@ -419,6 +457,7 @@ class SQLiteProfileTuningMixin:
     conn: sqlite3.Connection
     _lock: threading.RLock
     org_id: str
+    db_path: str
     embedding_dimensions: int
     in_commit_scope: bool
     commit_scope: Any
@@ -748,12 +787,13 @@ class SQLiteProfileTuningMixin:
             )
 
     def _check_dispatch(
-        self, selected: ProfileTuningInput, hold_until: float, *, take: bool
+        self, selected: ProfileTuningInput, hold: _SendHold, *, take: bool
     ) -> None:
         """One short writer transaction proving the packet may still be sent.
 
-        With ``take``, records the send hold in the same transaction; without,
-        requires that hold to still be the packet's and not about to lapse.
+        With ``take``, records the send hold in the same transaction (its
+        sidecar lock is already held); without, requires that hold to still
+        be the packet's.
         """
         user = self._user_in_scope(selected)
         work = LearningWork(
@@ -781,8 +821,8 @@ class SQLiteProfileTuningMixin:
                 )
             reserved = self.conn.execute(
                 "SELECT predecessor_guard, governance_subject_ref, "
-                "(SELECT hold_until FROM profile_tuning_send_holds h "
-                "WHERE h.packet_id = a.packet_id) AS hold_until "
+                "(SELECT lock_token FROM profile_tuning_send_holds h "
+                "WHERE h.packet_id = a.packet_id) AS lock_token "
                 "FROM profile_tuning_attempts a "
                 "WHERE packet_id = ? AND user_id = ? AND root_request_id = ? "
                 "AND candidate_version = ? AND status = 'reserved'",
@@ -795,38 +835,41 @@ class SQLiteProfileTuningMixin:
                     "Profile tuner reservation is unavailable"
                 )
             if take:
+                self._live_send_holds_locked(user)  # sweeps dead senders' holds
                 self.conn.execute(
                     "INSERT OR REPLACE INTO profile_tuning_send_holds "
-                    "(packet_id, user_id, governance_subject_ref, hold_until) "
-                    "VALUES (?, ?, ?, ?)",
+                    "(packet_id, user_id, governance_subject_ref, hold_until, "
+                    "lock_token) VALUES (?, ?, ?, ?, ?)",
                     (
                         selected.packet.packet_id,
                         user,
                         reserved["governance_subject_ref"],
-                        hold_until,
+                        hold.until,
+                        hold.token,
                     ),
                 )
-            elif (
-                reserved["hold_until"] != hold_until
-                or time.time() >= hold_until - _SEND_HOLD_MARGIN_SECONDS
-            ):
+            elif reserved["lock_token"] != hold.token:
                 raise ProfileTuningDispatchUnavailableError(
-                    "Profile tuner send hold lapsed"
+                    "Profile tuner send hold is gone"
                 )
 
     @contextmanager
     def _dispatch_scope(self, selected: ProfileTuningInput) -> Iterator[None]:
         # Wall clock first: the monotonic deadline below then ends earlier.
-        hold = _SendHold(selected.packet.packet_id, time.time() + _SEND_HOLD_SECONDS)
+        hold = self._take_sidecar(selected.packet.packet_id)
         deadline = time.monotonic() + _SEND_HOLD_SECONDS - _SEND_HOLD_MARGIN_SECONDS
-        self._check_dispatch(selected, hold.until, take=True)
+        try:
+            self._check_dispatch(selected, hold, take=True)
+        except BaseException:
+            _drop_sidecar(hold)
+            raise
         outer = external_compute_admission.get()
 
         def admit() -> None:
             if outer is not None:
                 outer()
             with hold.lock:
-                self._check_dispatch(selected, hold.until, take=False)
+                self._check_dispatch(selected, hold, take=False)
 
         stop = threading.Event()
         renewer = threading.Thread(
@@ -874,29 +917,76 @@ class SQLiteProfileTuningMixin:
                     return
                 hold.until = until
 
+    def _take_sidecar(self, packet_id: str) -> _SendHold:
+        """Create and exclusively lock this scope's sidecar file."""
+        token = uuid4().hex
+        path = self._sidecar_path(token)
+        sidecar = sqlite3.connect(path, timeout=0, isolation_level=None)
+        try:
+            sidecar.execute("BEGIN EXCLUSIVE")
+        except BaseException:
+            sidecar.close()
+            raise
+        return _SendHold(
+            packet_id, time.time() + _SEND_HOLD_SECONDS, token, path, sidecar
+        )
+
     def _release_send_hold(self, hold: _SendHold) -> None:
         try:
             with self.commit_scope():
                 self.conn.execute(
                     "DELETE FROM profile_tuning_send_holds "
-                    "WHERE packet_id = ? AND hold_until = ?",
-                    (hold.packet_id, hold.until),
+                    "WHERE packet_id = ? AND lock_token = ?",
+                    (hold.packet_id, hold.token),
                 )
-        except Exception as exc:  # noqa: BLE001 - the hold still lapses on its own
+        except Exception as exc:  # noqa: BLE001 - a dead sender's hold is swept
             logger.warning(
                 "event=profile_tuner_send_hold_release_failed error_class=%s",
                 type(exc).__name__,
             )
+        # Only after the row is gone: a row never outlives a live lock unseen.
+        _drop_sidecar(hold)
+
+    def _sidecar_path(self, token: str) -> str:
+        """Next to the database, so every process that opens it finds it."""
+        directory = (
+            Path(tempfile.gettempdir())
+            if self.db_path == ":memory:"
+            else Path(self.db_path).resolve().parent
+        )
+        return str(directory / f".profile-tuning-send-{token}.lock")
+
+    def _live_send_holds_locked(self, user_id: str) -> bool:
+        """Inside a writer: whether a live send holds the user; drops dead holds.
+
+        Live means its lease has not lapsed or its sender still holds the
+        sidecar lock. Neither alone is trusted: a wall-clock jump can lapse a
+        live sender's lease, and a crashed sender's completion worker may still
+        be sending inside its lease.
+        """
+        live = False
+        now = time.time()
+        for row in self.conn.execute(
+            "SELECT packet_id, hold_until, lock_token FROM profile_tuning_send_holds "
+            "WHERE user_id = ?",
+            (user_id,),
+        ).fetchall():
+            if row["hold_until"] > now or _sender_alive(
+                self._sidecar_path(row["lock_token"])
+            ):
+                live = True
+            else:
+                self.conn.execute(
+                    "DELETE FROM profile_tuning_send_holds "
+                    "WHERE packet_id = ? AND lock_token = ?",
+                    (row["packet_id"], row["lock_token"]),
+                )
+        return live
 
     def _refuse_clear_during_profile_tuning_send_locked(self, user_id: str) -> None:
-        """Inside the user clear's writer: refuse while a send holds the user."""
-        row = self.conn.execute(
-            "SELECT max(hold_until) AS until FROM profile_tuning_send_holds "
-            "WHERE user_id = ? AND hold_until > ?",
-            (user_id, time.time()),
-        ).fetchone()
-        if row["until"] is not None:
-            raise ProfileTuningSendInFlightError(row["until"])
+        """Inside the user clear's writer: refuse while a live send holds the user."""
+        if self._live_send_holds_locked(user_id):
+            raise ProfileTuningSendInFlightError(time.time() + _SEND_HOLD_POLL_SECONDS)
 
     def profile_tuning_dispatch_scope(
         self, selected: ProfileTuningInput

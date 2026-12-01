@@ -604,7 +604,7 @@ def test_existing_incompatible_authority_is_never_repaired_or_reopened(tmp_path,
         "INSERT INTO profile_tuning_pending_fts(rowid, content) VALUES (1, 'x')",
         "INSERT INTO profile_tuning_pending_unicode_fts(rowid, search_ngrams) "
         "VALUES (1, 'x')",
-        "INSERT INTO profile_tuning_send_holds VALUES ('p', 'u', 's', 1.0)",
+        "INSERT INTO profile_tuning_send_holds VALUES ('p', 'u', 's', 1.0, 't')",
     ],
 )
 def test_orphaned_profile_tuner_data_is_refused(tmp_path, orphan):
