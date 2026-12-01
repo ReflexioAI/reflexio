@@ -55,7 +55,11 @@ class ProviderOrder(importlib.abc.MetaPathFinder):
             assert calls, "Provider imported before explicit runtime startup"
 
 
-if mode not in {"provider_capacity", "provider_capacity_standalone"}:
+if mode not in {
+    "provider_capacity",
+    "provider_capacity_standalone",
+    "provider_capacity_uncapped",
+}:
     sys.meta_path.insert(0, ProviderOrder())
 expected_calls = 1
 expected_key = "sk-owned-startup"
@@ -209,6 +213,13 @@ elif mode == "provider_capacity":
     assert _provider_concurrency._get_semaphore("openai")._value == 2
     assert _provider_concurrency._get_semaphore("zai")._value == 16
     importlib.reload(runtime)
+    try:
+        runtime.initialize_server_runtime()
+    except ValueError as error:
+        assert "differs from the active process policy" in str(error)
+    else:
+        raise AssertionError("A runtime reload cannot change active limits")
+    os.environ["REFLEXIO_LLM_PROVIDER_CAPACITY"] = "16,openai=2"
     runtime.initialize_server_runtime()
     assert _provider_concurrency._max_concurrency_for_provider("openai") == 2
     assert _provider_concurrency._get_semaphore("anthropic")._value == 16
@@ -222,8 +233,25 @@ elif mode == "provider_capacity_standalone":
         assert _provider_concurrency._get_semaphore("openai")._value == 1
     assert not calls
     assert runtime._runtime_state is None
+    os.environ["REFLEXIO_LOG_PROFILE"] = "production"
+    os.environ["REFLEXIO_LLM_PROVIDER_CAPACITY"] = "32,openai=2"
+    try:
+        runtime.initialize_server_runtime()
+    except ValueError as error:
+        assert "differs from the active process policy" in str(error)
+    else:
+        raise AssertionError("Serving must validate policy after standalone use")
     print("PASS provider_capacity_standalone")
     raise SystemExit(0)
+elif mode == "provider_capacity_uncapped":
+    import reflexio.server as runtime
+    from reflexio.server.llm import _provider_concurrency
+
+    with _provider_concurrency._provider_slot(None, max_wait=None):
+        assert not _provider_concurrency._semaphores
+    assert not calls
+    runtime.initialize_server_runtime()
+    assert _provider_concurrency._get_semaphore("openai")._value == 2
 elif mode == "provider_capacity_invalid":
     import reflexio.server as runtime
 
