@@ -211,6 +211,19 @@ def test_confirm_is_idempotent_even_with_the_switch_off(
     assert _profiles(storage) == profiles
 
 
+def test_confirm_replays_its_receipt_after_the_predecessor_is_deleted(
+    world: World, storage: SQLiteStorage
+) -> None:
+    correction = world.pending(world.load())
+    first = _confirm(storage, correction.operation_id)
+    # Lineage reclamation hard-deletes the superseded row; its attempt goes too.
+    storage.conn.execute("DELETE FROM profiles WHERE profile_id = ?", (PROFILE,))
+    storage.conn.commit()
+    assert _status(storage) == []
+
+    assert _confirm(storage, correction.operation_id) == first
+
+
 def test_confirm_refuses_while_the_switch_is_off(
     world: World, storage: SQLiteStorage
 ) -> None:

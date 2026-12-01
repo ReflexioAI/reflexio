@@ -34,7 +34,8 @@ storage writer scope, so every check holds until its write commits:
   the predecessor with a forward link to it (``superseded_by``), moves the
   proposal to ``confirmed`` and records a receipt under
   :func:`profile_repair_receipt_prefix`. A repeated confirmation reads the
-  receipt and returns the same successor. Subject erasure removes the
+  receipt and returns the same successor, also after the superseded
+  predecessor and its attempt were deleted. Subject erasure removes the
   receipts with the proposals.
 * Rejection moves the proposal to ``rejected``. Its packet stays recorded, so
   the same profile version and evidence are never reserved or proposed again;
@@ -252,9 +253,10 @@ def confirm_profile_tuning(
         ``not_found``, or ``conflict`` with its code.
     """
     operation_id = UUID(str(proposal_id))
-    at = int(time.time()) if now is None else now
     try:
         with storage.commit_scope():
+            # Read inside the writer: admission may have waited.
+            at = int(time.time()) if now is None else now
             return _confirm_in_scope(storage, user_id, operation_id, configurator, at)
     except SubjectWriteBarrierError:
         return _conflict("subject_erasing")
@@ -270,16 +272,16 @@ def _confirm_in_scope(
     status = storage.get_profile_tuning_status(
         user_id=user_id, proposal_id=operation_id
     )
-    if status is None or status in _NOT_PROPOSALS:
-        return ProfileTuningReview("not_found")
+    # The receipt outlives the attempt: deleting the superseded predecessor
+    # (lineage reclamation) removes the attempt, never the subject's receipt.
     key = _receipt_key(storage, user_id, operation_id)
-    if status == "confirmed":
-        receipt = storage.get_operation_state(key)
-        if receipt is None:
-            return _conflict("proposal_closed")
+    receipt = storage.get_operation_state(key)
+    if receipt is not None:
         return ProfileTuningReview(
             "confirmed", profile_id=str(receipt["operation_state"]["profile_id"])
         )
+    if status is None or status in _NOT_PROPOSALS:
+        return ProfileTuningReview("not_found")
     if status != "pending":
         return _conflict("proposal_closed")
     if not configurator.get_offline_tuner_config(read_saved=True).enabled:
