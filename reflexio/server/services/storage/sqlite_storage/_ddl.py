@@ -111,6 +111,20 @@ PUBLICATION_RESULTS_DDL = """CREATE TABLE IF NOT EXISTS user_playbook_publicatio
 );"""
 
 
+#: Job-id indexes ``(name, table)`` for the publication tables whose keys lead
+#: with ``optimizer_kind``: the job-graph cascade looks rows up by ``job_id``.
+PUBLICATION_JOB_ID_INDEXES: tuple[tuple[str, str], ...] = (
+    ("idx_upp_claims_job", "user_playbook_publication_claims"),
+    ("idx_upp_staging_job", "user_playbook_publication_staging"),
+    ("idx_upp_results_job", "user_playbook_publication_results"),
+)
+
+
+def publication_job_id_index_ddl(name: str, table: str) -> str:
+    """The statement creating one publication job-id index."""
+    return f"CREATE INDEX IF NOT EXISTS {name} ON {table}(job_id)"
+
+
 # ---------------------------------------------------------------------------
 # DDL — table and FTS definitions
 # ---------------------------------------------------------------------------
