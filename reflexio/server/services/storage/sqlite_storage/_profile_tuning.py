@@ -531,6 +531,10 @@ class SQLiteProfileTuningMixin:
                 now=now,
             )
             predecessor_version = profile_version(rows[0])
+            # After the last read: another connection may have begun the
+            # subject's erasure since the first check.
+            if self._subject_erasing(user_id):
+                return None
         if evidence is None:
             return None
         return build_profile_tuning_input(

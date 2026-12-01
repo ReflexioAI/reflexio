@@ -1285,3 +1285,27 @@ def test_a_dispatch_sweeps_a_dead_senders_hold(
         == 0
     )
     world.erase()
+
+
+def test_input_load_honors_an_erasure_that_lands_mid_read(
+    world: World, storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A barrier committed after the first check still withholds the packet."""
+    checks = iter([None])
+
+    def barrier_after_the_check(subject_ref: str) -> Any:
+        result = next(checks, "erasing")
+        if result is None:
+            world.erase()
+            return None
+        return result
+
+    monkeypatch.setattr(
+        storage, "_active_subject_barrier_locked", barrier_after_the_check
+    )
+    assert (
+        storage.load_profile_tuning_input(
+            user_id=USER, profile_id=PROFILE, now=world.now
+        )
+        is None
+    )
