@@ -15,6 +15,17 @@ from reflexio.server.services.offline_tuner.profile.method import (
     SourcePosition,
 )
 
+#: ``custom_features`` key that marks a profile search result as a pending,
+#: unconfirmed correction served in place of its predecessor. Its value is
+#: :func:`provisional_profile_marker`; a confirmed or canonical profile never
+#: carries it.
+PROVISIONAL_PROFILE_FEATURE = "_profile_tuning"
+
+
+def provisional_profile_marker(proposal_id: str | UUID) -> dict[str, str]:
+    """Return the marker value a provisional search result carries."""
+    return {"status": "provisional", "proposal_id": str(proposal_id)}
+
 
 def profile_tuning_operation_id(packet_id: str) -> UUID:
     """Return the publication operation ID that one decision packet owns."""

@@ -54,7 +54,9 @@ has to differ.
   other deletes of bound rows still invalidate the result at settlement.
 * **Pending content search.** ``pending`` proposal content is mirrored into
   ``profile_tuning_pending_fts`` and its Unicode n-gram twin by triggers, the
-  same pattern ``profiles`` uses, for the provisional search overlay.
+  same pattern ``profiles`` uses, for the provisional search overlay
+  (``profiles._search``); ``_servable_profile_tunings`` decides which pending
+  proposals that overlay may serve.
 """
 
 from __future__ import annotations
@@ -404,6 +406,17 @@ def _decoded(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _source_sha256(text: str) -> str:
     return sha256(text.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class ServableProfileTuning:
+    """A pending correction that profile search serves in place of its predecessor."""
+
+    proposal_id: str
+    content: str
+    #: The stored JSON vector text, in the ``profiles.embedding`` encoding.
+    embedding: str
+    root_request_id: str
 
 
 @dataclass
@@ -1328,6 +1341,44 @@ class SQLiteProfileTuningMixin:
             ]
             pending = [self._pending(user_id, item, lock=False) for item in ids]
         return [item for item in pending if item is not None]
+
+    def _servable_profile_tunings(
+        self, user_id: str, *, now: int
+    ) -> dict[str, ServableProfileTuning]:
+        """Pending corrections of ``user_id`` that search may serve, by profile.
+
+        The checks of a locked ``get_pending_profile_tuning`` without taking
+        the writer: the subject is not under erasure, the predecessor is
+        active, unexpired at ``now`` and unchanged since reservation, and every
+        reserved evidence row still matches its recorded hash and provenance.
+        Rejected, confirmed and invalidated proposals hold no content and are
+        never returned.
+        """
+        with self._lock:
+            if self._subject_erasing(user_id):
+                return {}
+            rows = self.conn.execute(
+                "SELECT a.operation_id, a.profile_id, a.predecessor_guard, "
+                "a.root_request_id, a.content, a.embedding "
+                "FROM profile_tuning_attempts a JOIN profiles p "
+                "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
+                "WHERE a.user_id = ? AND a.status = 'pending' "
+                "AND p.status IS NULL AND p.expiration_timestamp >= ? "
+                "ORDER BY a.attempt_id",
+                (user_id, now),
+            ).fetchall()
+            return {
+                row["profile_id"]: ServableProfileTuning(
+                    proposal_id=row["operation_id"],
+                    content=row["content"],
+                    embedding=row["embedding"],
+                    root_request_id=row["root_request_id"],
+                )
+                for row in rows
+                if self._predecessor_guard(row["profile_id"], user_id)
+                == row["predecessor_guard"]
+                and self._pending(user_id, row["operation_id"], lock=False) is not None
+            }
 
     def mark_profile_tuning_confirmed(
         self, *, user_id: str, proposal_id: str | UUID

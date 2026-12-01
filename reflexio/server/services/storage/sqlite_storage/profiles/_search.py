@@ -6,7 +6,10 @@ The shared ``_build_tags_sql`` helper stays module-level in ``_profiles`` (it is
 used by both this bucket and ProfileStore) and is imported here.
 """
 
+import json
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from reflexio.models.api_schema.retriever_schema import (
@@ -19,13 +22,19 @@ from reflexio.models.api_schema.service_schemas import (
     UserProfile,
 )
 from reflexio.models.config_schema import SearchMode
+from reflexio.server import search_runtime
 from reflexio.server.services.embedding_text import resolve_retrieval_threshold
+from reflexio.server.services.offline_tuner.profile.records import (
+    PROVISIONAL_PROFILE_FEATURE,
+    provisional_profile_marker,
+)
 
 from .._base import (
     SQLiteStorageBase,
     _build_status_sql,
     _effective_search_mode,
     _epoch_now,
+    _json_loads,
     _rank_unicode_lexical_rows,
     _row_to_interaction,
     _row_to_profile,
@@ -36,9 +45,23 @@ from .._base import (
     _uses_unicode_lexical_fallback,
     _vector_rank_rows,
 )
+from .._profile_tuning import ServableProfileTuning
 from .._profiles import _build_tags_sql
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ProfileSearch:
+    """One profile search's resolved request, mode and canonical filters."""
+
+    req: SearchUserProfileRequest
+    mode: SearchMode
+    query_embedding: list[float] | None
+    threshold: float
+    match_count: int
+    conditions: list[str]
+    params: list[object]
 
 
 class ProfileSearchMixin:
@@ -46,7 +69,12 @@ class ProfileSearchMixin:
 
     # Type hints for instance attributes/methods provided by SQLiteStorageBase via MRO
     _fetchall: Any
+    _lock: Any
+    _servable_profile_tunings: Any
     embedding_model_name: str
+    #: The offline-tuner switch, installed by the configurator that built this
+    #: storage. None (no configurator switch) never serves a provisional profile.
+    profile_tuning_enabled: Callable[[], bool] | None = None
 
     # ------------------------------------------------------------------
     # Search — Interactions & Profiles
@@ -181,7 +209,7 @@ class ProfileSearchMixin:
         return interactions
 
     @SQLiteStorageBase.handle_exceptions
-    def search_user_profile(  # noqa: C901
+    def search_user_profile(
         self,
         search_user_profile_request: SearchUserProfileRequest,
         status_filter: list[Status | None] | None = None,
@@ -225,7 +253,7 @@ class ProfileSearchMixin:
             conditions.append("p.source = ?")
             params.append(req.source)
         if status_filter is not None:
-            frag, sparams = _build_status_sql(status_filter)
+            frag, sparams = _build_status_sql(status_filter, col="p.status")
             conditions.append(frag)
             params.extend(sparams)
         tag_frag, tag_params = _build_tags_sql("p", req.tags)
@@ -233,8 +261,111 @@ class ProfileSearchMixin:
             conditions.append(tag_frag)
             params.extend(tag_params)
 
+        search = _ProfileSearch(
+            req=req,
+            mode=mode,
+            query_embedding=query_embedding,
+            threshold=threshold,
+            match_count=match_count,
+            conditions=conditions,
+            params=params,
+        )
+        if not self._provisional_profile_overlays(req, current_ts):
+            rows = self._ranked_profile_rows(search, {})
+        else:
+            # Re-read the overlay under the connection lock and keep it until
+            # every candidate is read, so a rejection, profile change or
+            # erasure commits wholly before or wholly after this search.
+            with self._lock:
+                overlays = self._provisional_profile_overlays(req, current_ts)
+                rows = self._ranked_profile_rows(search, overlays)
+
+        profiles = [_row_to_profile(r) for r in rows]
+        logger.info("Profile search: %d profiles before post-filtering", len(profiles))
+
+        # Apply filters that can't easily go into SQL
+        filtered: list[UserProfile] = []
+        for profile in profiles:
+            if req.custom_feature and (
+                req.custom_feature.lower() not in str(profile.custom_features).lower()
+            ):
+                continue
+            filtered.append(profile)
+            if len(filtered) >= match_count:
+                break
+        return filtered
+
+    def _provisional_profile_overlays(
+        self, req: SearchUserProfileRequest, now: int
+    ) -> dict[str, ServableProfileTuning]:
+        """Pending tuner corrections this search serves, keyed by profile ID.
+
+        Only customer retrieval for one explicit user serves a provisional
+        correction: a search inside an HTTP search request, while the
+        offline-tuner switch is on. Internal reads (extraction, consolidation)
+        and provenance lookups by ``generated_from_request_id`` see canonical
+        profiles only. A switched-off or unreadable switch hides every
+        unconfirmed correction without deleting it.
+        """
+        enabled = self.profile_tuning_enabled
+        if not req.user_id or req.generated_from_request_id or enabled is None:
+            return {}
+        scope = search_runtime.current()
+        while scope is not None and not scope.http_owned:
+            scope = scope.parent_scope
+        if scope is None:
+            return {}
+        try:
+            switched_on = enabled()
+        except Exception:  # noqa: BLE001 - an unknown switch serves canonical only
+            logger.warning(
+                "Offline tuner switch unavailable; serving canonical profiles only",
+                exc_info=True,
+            )
+            return {}
+        if not switched_on:
+            return {}
+        return self._servable_profile_tunings(req.user_id, now=now)
+
+    def _ranked_profile_rows(  # noqa: C901
+        self,
+        search: _ProfileSearch,
+        overlays: dict[str, ServableProfileTuning],
+    ) -> list[Any]:
+        """Rank candidate rows, serving each overlay in place of its predecessor.
+
+        An overlaid profile is ranked on its corrected content and embedding
+        only: its predecessor's text is excluded from the lexical legs and its
+        vector is replaced before cosine ranking. The pending content index is
+        a separate FTS table, so its lexical hits are fused with the profile
+        hits by rank (RRF), the same way the Unicode fallback leg is.
+        """
+        req = search.req
+        mode = search.mode
+        query_embedding = search.query_embedding
+        threshold = search.threshold
+        match_count = search.match_count
+        conditions = list(search.conditions)
+        params = list(search.params)
         where_clause = " AND ".join(conditions)
         overfetch = match_count * 5 if mode != SearchMode.FTS else match_count
+
+        def overlay(rows: list[Any]) -> list[Any]:
+            return [_serve_overlay(row, overlays) for row in rows]
+
+        # The predecessor's own text must not match while its correction is served.
+        lexical_where = where_clause
+        lexical_params: list[object] = list(params)
+        if overlays:
+            lexical_where += (
+                f" AND p.profile_id NOT IN ({','.join('?' for _ in overlays)})"
+            )
+            lexical_params.extend(overlays)
+        pending_ids = [item.proposal_id for item in overlays.values()]
+        pending_where = (
+            f"a.status = 'pending' AND a.operation_id IN "
+            f"({','.join('?' for _ in pending_ids)}) AND {where_clause}"
+        )
 
         # Pure vector search: fetch all candidates, rank by cosine similarity
         if mode == SearchMode.VECTOR and query_embedding:
@@ -245,7 +376,7 @@ class ProfileSearchMixin:
             sql = f"""SELECT p.* FROM profiles p
                       WHERE {where_clause}
                       ORDER BY p.last_modified_timestamp DESC"""
-            rows = self._fetchall(sql, tuple(params))
+            rows = overlay(self._fetchall(sql, tuple(params)))
             logger.info(
                 "VECTOR search: %d candidates fetched, ranking by embedding", len(rows)
             )
@@ -255,32 +386,61 @@ class ProfileSearchMixin:
                 match_count,
                 threshold=threshold,
             )
-        elif has_query:
-            query = req.query or ""
+        elif req.query:
+            query = req.query
             fts_query = _sanitize_fts_query(query)
             sql = f"""SELECT p.* FROM profiles p
                       JOIN profiles_fts f ON p.profile_id = f.profile_id
                       WHERE profiles_fts MATCH ?
-                      AND {where_clause}
+                      AND {lexical_where}
                       ORDER BY bm25(profiles_fts, 0.0, 1.0)
                       LIMIT ?"""
-            params_list: list[object] = [fts_query, *params, overfetch]
+            params_list: list[object] = [fts_query, *lexical_params, overfetch]
             fts_rows = self._fetchall(sql, tuple(params_list))
+            if overlays:
+                pending_sql = f"""SELECT p.* FROM profile_tuning_pending_fts f
+                              JOIN profile_tuning_attempts a ON a.attempt_id = f.rowid
+                              JOIN profiles p ON p.profile_id = a.profile_id
+                              AND p.user_id = a.user_id
+                              WHERE profile_tuning_pending_fts MATCH ?
+                              AND {pending_where}
+                              ORDER BY bm25(profile_tuning_pending_fts)
+                              LIMIT ?"""
+                pending_rows = self._fetchall(
+                    pending_sql, (fts_query, *pending_ids, *params, overfetch)
+                )
+                fts_rows = _true_rrf_merge(
+                    fts_rows, overlay(pending_rows), "profile_id", overfetch
+                )
             if _uses_unicode_lexical_fallback(query):
                 unicode_sql = f"""SELECT p.* FROM profiles_unicode_fts uf
                               JOIN profiles p ON p.rowid = uf.rowid
                               WHERE profiles_unicode_fts MATCH ?
-                              AND {where_clause}
+                              AND {lexical_where}
                               ORDER BY bm25(profiles_unicode_fts)
                               LIMIT ?"""
-                unicode_candidates = self._fetchall(
-                    unicode_sql,
-                    (
-                        _unicode_lexical_fts_query(query),
-                        *params,
-                        _unicode_lexical_candidate_limit(overfetch),
-                    ),
+                unicode_limit = _unicode_lexical_candidate_limit(overfetch)
+                unicode_query = _unicode_lexical_fts_query(query)
+                unicode_candidates = list(
+                    self._fetchall(
+                        unicode_sql, (unicode_query, *lexical_params, unicode_limit)
+                    )
                 )
+                if overlays:
+                    pending_unicode_sql = f"""SELECT p.* FROM profile_tuning_pending_unicode_fts uf
+                              JOIN profile_tuning_attempts a ON a.attempt_id = uf.rowid
+                              JOIN profiles p ON p.profile_id = a.profile_id
+                              AND p.user_id = a.user_id
+                              WHERE profile_tuning_pending_unicode_fts MATCH ?
+                              AND {pending_where}
+                              ORDER BY bm25(profile_tuning_pending_unicode_fts)
+                              LIMIT ?"""
+                    unicode_candidates += overlay(
+                        self._fetchall(
+                            pending_unicode_sql,
+                            (unicode_query, *pending_ids, *params, unicode_limit),
+                        )
+                    )
                 unicode_rows = _rank_unicode_lexical_rows(
                     unicode_candidates,
                     query,
@@ -302,7 +462,7 @@ class ProfileSearchMixin:
                               WHERE {where_clause}
                               ORDER BY p.last_modified_timestamp DESC
                               LIMIT ?"""
-                vec_candidates = self._fetchall(vec_sql, (*params, vec_limit))
+                vec_candidates = overlay(self._fetchall(vec_sql, (*params, vec_limit)))
                 vec_rows = _vector_rank_rows(
                     vec_candidates,
                     query_embedding,
@@ -326,7 +486,7 @@ class ProfileSearchMixin:
             sql = f"""SELECT p.* FROM profiles p
                       WHERE {where_clause}
                       ORDER BY p.last_modified_timestamp DESC"""
-            rows = self._fetchall(sql, tuple(params))
+            rows = overlay(self._fetchall(sql, tuple(params)))
             logger.info(
                 "HYBRID (no query text) search: %d candidates, ranking by embedding",
                 len(rows),
@@ -348,18 +508,35 @@ class ProfileSearchMixin:
                       LIMIT ?"""
             params_list = [*params, overfetch]
             rows = self._fetchall(sql, tuple(params_list))
+        return overlay(rows)
 
-        profiles = [_row_to_profile(r) for r in rows]
-        logger.info("Profile search: %d profiles before post-filtering", len(profiles))
 
-        # Apply filters that can't easily go into SQL
-        filtered: list[UserProfile] = []
-        for profile in profiles:
-            if req.custom_feature and (
-                req.custom_feature.lower() not in str(profile.custom_features).lower()
-            ):
-                continue
-            filtered.append(profile)
-            if len(filtered) >= match_count:
-                break
-        return filtered
+def _serve_overlay(row: Any, overlays: dict[str, ServableProfileTuning]) -> Any:
+    """Return ``row``, or its pending correction served in its place.
+
+    The correction keeps the predecessor's identity, filters, lifecycle and
+    access state, and replaces the content, embedding and lineage root. The
+    predecessor's span and expansion describe the old text, so they are not
+    served. ``custom_features`` gains the provisional marker. Idempotent.
+    """
+    served = overlays.get(row["profile_id"])
+    if served is None:
+        return row
+    values = dict(row)
+    features = _json_loads(values.get("custom_features"))
+    values.update(
+        content=served.content,
+        embedding=served.embedding,
+        generated_from_request_id=served.root_request_id,
+        source_span=None,
+        expanded_terms=None,
+        custom_features=json.dumps(
+            {
+                **(features if isinstance(features, dict) else {}),
+                PROVISIONAL_PROFILE_FEATURE: provisional_profile_marker(
+                    served.proposal_id
+                ),
+            }
+        ),
+    )
+    return values
