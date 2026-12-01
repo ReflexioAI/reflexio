@@ -351,7 +351,9 @@ def test_live_extraction_provider_returns_canned_items(tmp_path):
         return profile_turn
 
     ctx = RequestContext(org_id="eval-extract-prov", storage_base_dir=str(tmp_path))
-    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6"))
+    # No fallbacks: an ambient fallback such as OpenClaw would make every
+    # procedural stage offer only the batch wrapper, hiding the stage tools.
+    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6", fallback_models=[]))
     provider = make_extraction_provider(llm_client=client, request_context=ctx)
 
     case = {"id": "t", "sessions": [{"role": "user", "content": "I prefer dark mode."}]}
