@@ -28,7 +28,8 @@ Decision lifecycle, keyed by ``packet_id`` (unique per project)::
 ``confirmed``
     The correction was published as the profile's successor. Terminal.
 ``rejected``
-    The owner withdrew the proposal. Terminal.
+    The owner withdrew the proposal. Terminal. The packet stays recorded, so
+    the same profile version and evidence are never proposed again.
 
 Because ``packet_id`` holds no wall-clock value (see ``inputs``), a reserved
 packet is never dispatched again, on any later day, unless its reservation
@@ -77,6 +78,30 @@ class ProfileTuningOutcome:
     status: ProfileTuningStatus
     served_model: str | None
     reserved_at: datetime
+
+
+@dataclass(frozen=True)
+class PendingProfileTuningReview:
+    """One intact ``pending`` correction, as a reviewer sees it."""
+
+    user_id: str
+    predecessor_content: str
+    proposal: PendingProfileTuning
+    served_model: str | None
+    reserved_at: datetime
+
+
+@dataclass(frozen=True)
+class PendingProfileTuningPage:
+    """One keyset page of pending corrections.
+
+    ``next_cursor`` resumes the scan after this page, or is None once the scan
+    reached the end. A page can hold fewer items than its limit, even none,
+    while ``next_cursor`` is set: proposals that no longer hold are skipped.
+    """
+
+    items: list[PendingProfileTuningReview]
+    next_cursor: int | None
 
 
 class ProfileTuningStore(Protocol):
@@ -214,6 +239,29 @@ class ProfileTuningStore(Protocol):
         """Move a ``pending`` proposal bound to the current profile to ``rejected``.
 
         Discards its proposed content. Returns False if nothing changed.
+        """
+        ...
+
+    def get_profile_tuning_status(
+        self, *, user_id: str, proposal_id: str | UUID
+    ) -> ProfileTuningStatus | None:
+        """Return the status of the owner's decision with this ``operation_id``.
+
+        Returns None when the owner has no such decision. Raises
+        ``SubjectWriteBarrierError`` once erasure of the subject has begun.
+        Inside the writer scope the answer holds until the scope commits.
+        """
+        ...
+
+    def page_pending_profile_tunings(
+        self, *, after: int = 0, limit: int
+    ) -> PendingProfileTuningPage:
+        """Return every owner's intact ``pending`` corrections, in reservation order.
+
+        Scans at most ``limit`` pending rows strictly after the ``after``
+        cursor (0 starts the scan), and returns those that
+        ``get_pending_profile_tuning`` would return, skipping subjects whose
+        erasure has begun.
         """
         ...
 

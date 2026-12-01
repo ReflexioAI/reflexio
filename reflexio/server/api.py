@@ -752,9 +752,10 @@ def create_app(  # noqa: C901
         # paths behind its own gate, so they mount only without capabilities,
         # and are imported here so such an app never loads the tuner for them.
         if capabilities is None:
-            from reflexio.server.routes import offline_tuner
+            from reflexio.server.routes import offline_tuner, offline_tuner_profiles
 
             app.include_router(offline_tuner.router)
+            app.include_router(offline_tuner_profiles.router)
             # Receipt every local search so a publish can record what it
             # served; that exposure is the tuner's evidence. Every local
             # caller is "internal", so the issuer receipts every caller, and

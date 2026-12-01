@@ -54,7 +54,9 @@ class OfflineTunerRefusalDetail(BaseModel):
     ``needs_embeddings``, ``tuner_not_composed``, ``evidence_not_eligible``,
     ``admission_timed_out``, ``learning_held``, ``daily_cap_reached``,
     ``rate_limit_paused``, ``codex_allowance_low`` or
-    ``codex_allowance_unknown``.
+    ``codex_allowance_unknown``; for a profile correction review,
+    ``proposal_not_found`` (404), ``subject_erasing``, ``proposal_closed`` or
+    ``proposal_changed``.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -106,3 +108,52 @@ class OfflineTunerStatusResponse(BaseModel):
 
     enabled: bool
     playbook: PlaybookTunerStatus
+
+
+class ProfileCorrectionCitation(BaseModel):
+    """One user message a profile correction cites."""
+
+    interaction_id: int
+    request_id: str
+    quote: str
+
+
+class PendingProfileCorrection(BaseModel):
+    """A provisional profile correction awaiting review."""
+
+    proposal_id: str
+    user_id: str
+    profile_id: str = Field(description="The profile the correction replaces.")
+    current_content: str
+    proposed_content: str
+    evidence: list[ProfileCorrectionCitation]
+    served_model: str | None = None
+    reserved_at: int = Field(description="Unix seconds the decision was reserved.")
+
+
+class PendingProfileCorrectionPage(BaseModel):
+    """Answer to ``GET /api/offline_tuner/profiles``.
+
+    Pass ``next_cursor`` back as ``after`` for the next page; it is null once
+    the scan reached the end. A page may hold fewer items than its limit
+    while ``next_cursor`` is set.
+    """
+
+    items: list[PendingProfileCorrection]
+    next_cursor: int | None = None
+
+
+class ProfileCorrectionReviewRequest(BaseModel):
+    """The owner of the proposal being confirmed or rejected."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str = Field(min_length=1, max_length=1024)
+
+
+class ProfileCorrectionReviewResponse(BaseModel):
+    """Answer to a confirm or reject. ``profile_id`` names a confirmed successor."""
+
+    status: Literal["confirmed", "rejected"]
+    proposal_id: str
+    profile_id: str | None = None
