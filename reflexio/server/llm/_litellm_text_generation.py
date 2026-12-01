@@ -826,7 +826,12 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
             remaining = deadline - time.monotonic()
             try:
                 result = result_queue.get(timeout=max(0.0, min(0.1, remaining)))
-            except queue.Empty as exc:
+            except queue.Empty:
+                # ``queue.Empty`` is only how this poll notices the deadline or
+                # a dead child; it is never the cause. Each raise below severs
+                # it (``from None``) so callers that locate a failure by its
+                # root cause (the durable worker's ``cause=``/``at=``) report
+                # the timeout or the exit here, not ``multiprocessing/queues.py``.
                 if remaining <= 0:
                     # True wall-clock timeout: the child ran past the hard
                     # bound without producing a result. Kill it (if still
@@ -836,11 +841,11 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
                         raise LLMHardTimeoutError(
                             f"LLM request exceeded hard timeout of {hard_timeout:.3f}s "
                             f"(provider timeout={provider_timeout!r})"
-                        ) from exc
+                        ) from None
                     raise LiteLLMClientError(
                         "LLM request process exited without returning a result "
                         f"(exitcode={process.exitcode})"
-                    ) from exc
+                    ) from None
                 if not process.is_alive():
                     # The child exited before the deadline. Give the queue one
                     # last read in case the feeder flushed the payload just
@@ -848,11 +853,11 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
                     try:
                         queue_timeout = max(0.0, min(1.0, deadline - time.monotonic()))
                         result = result_queue.get(timeout=queue_timeout)
-                    except queue.Empty as exc2:
+                    except queue.Empty:
                         raise LiteLLMClientError(
                             "LLM request process exited without returning a result "
                             f"(exitcode={process.exitcode})"
-                        ) from exc2
+                        ) from None
 
             if result is not None and result[0] == NATIVE_CLI_REQUEST:
                 native_owner.dispatch(result[1])
