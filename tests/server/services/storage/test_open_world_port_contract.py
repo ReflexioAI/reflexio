@@ -417,7 +417,17 @@ class _SQLitePortHarness:
 
 
 @pytest.fixture
-def port_harness(tmp_path: Path) -> Iterator[_SQLitePortHarness]:
+def port_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_SQLitePortHarness]:
+    from reflexio.server.services.agent_success_evaluation import scheduler
+    from reflexio.server.services.offline_tuner.open_world_records import (
+        EVIDENCE_REATTEMPT_LOOKBACK_SECONDS,
+    )
+
+    monkeypatch.setattr(
+        scheduler, "GROUP_EVALUATION_DELAY_SECONDS", EVIDENCE_REATTEMPT_LOOKBACK_SECONDS
+    )
     with patch.object(SQLiteStorage, "_get_embedding", return_value=[0.0] * 512):
         storage = SQLiteStorage(org_id="contract_test", db_path=str(tmp_path / "r.db"))
         try:
@@ -428,6 +438,69 @@ def port_harness(tmp_path: Path) -> Iterator[_SQLitePortHarness]:
 
 class TestSQLiteOpenWorldPort(OpenWorldPortContract):
     pass
+
+
+@pytest.mark.parametrize(
+    ("evaluation_delay", "request_age", "readmitted"),
+    [(900, 750, True), (120, 300, False)],
+)
+def test_evidence_queue_uses_configured_evaluation_delay(
+    port_harness, monkeypatch, evaluation_delay, request_age, readmitted
+):
+    from reflexio.server.services.agent_success_evaluation import scheduler
+    from reflexio.test_support.open_world_port_contract import (
+        _USER,
+        _attempted_at,
+        _queued,
+        _spent,
+    )
+
+    monkeypatch.setattr(scheduler, "GROUP_EVALUATION_DELAY_SECONDS", evaluation_delay)
+    playbook_id, session = _spent(port_harness, session_only=True)
+    port_harness.seed_request(
+        session_id=session,
+        user_id=_USER,
+        at_epoch=_attempted_at(port_harness, playbook_id) - request_age,
+    )
+    assert (playbook_id in _queued(port_harness)) is readmitted
+
+
+def test_unevaluated_activity_cannot_spend_a_retry_early(port_harness, monkeypatch):
+    from reflexio.server.services.agent_success_evaluation import scheduler
+    from reflexio.test_support.open_world_port_contract import (
+        _INELIGIBLE,
+        _USER,
+        _attempted_at,
+        _queued,
+    )
+
+    delay = 3600
+    monkeypatch.setattr(scheduler, "GROUP_EVALUATION_DELAY_SECONDS", delay)
+    playbook_id = port_harness.seed_playbook()
+    session = "pending"
+    now = port_harness.now()
+    port_harness.seed_exposure(
+        user_playbook_id=playbook_id,
+        request_id=None,
+        session_id=session,
+        user_id=_USER,
+        exposed_at=now - delay * 2,
+        ingested_at=now - delay * 2,
+    )
+    port_harness.storage.record_open_world_sweep_progress(
+        user_playbook_id=playbook_id, outcome=_INELIGIBLE, job_id=None
+    )
+    port_harness.age_progress(playbook_id, seconds=400)
+    created = _attempted_at(port_harness, playbook_id) - 1
+    port_harness.seed_request(
+        session_id=session, user_id=_USER, at_epoch=created - 1000
+    )
+    port_harness.seed_request(session_id=session, user_id=_USER, at_epoch=created)
+
+    port_harness.clock_value = float(created + delay - 1)
+    assert playbook_id not in _queued(port_harness)
+    port_harness.clock_value += 1
+    assert playbook_id in _queued(port_harness)
 
 
 @pytest.mark.parametrize("introduce_bundle", [False, True])

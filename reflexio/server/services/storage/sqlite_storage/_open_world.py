@@ -51,7 +51,6 @@ from reflexio.server.services.offline_tuner.exposure_receipts import (
 )
 from reflexio.server.services.offline_tuner.open_world_records import (
     EVIDENCE_REATTEMPT_COOLDOWN_SECONDS,
-    EVIDENCE_REATTEMPT_LOOKBACK_SECONDS,
     EVIDENCE_REATTEMPT_PREFIX,
     MAX_SAME_DAY_SWEEP_ATTEMPTS,
     NEVER_ATTEMPTED_EPOCH,
@@ -477,18 +476,25 @@ spent AS MATERIALIZED (
       AND substr(progress.outcome, 1, length(:evidence_prefix)) = :evidence_prefix
       AND progress.attempt_count < :attempt_cap
 ),
--- Sessions with activity since the earliest such attempt. A request counts as
--- of created_at + lookback: until then its session may still have been
--- waiting on the judge when the attempt ran.
+-- Inactivity starts at the last request for the user/session. Restrict the
+-- scan to requests that can affect an attempt under this delay.
+latest_requests AS MATERIALIZED (
+    SELECT later.session_id, later.user_id, max(unixepoch(later.created_at)) AS last_request_at
+    FROM requests AS later
+    WHERE unixepoch(later.created_at)
+          > (SELECT min(spent.attempted_at) FROM spent) - :lookback
+    GROUP BY later.session_id, later.user_id
+),
 active AS MATERIALIZED (
     SELECT activity.session_id, activity.user_id,
            max(activity.at_epoch) AS last_epoch
     FROM (
-        SELECT later.session_id, later.user_id,
-               unixepoch(later.created_at) + :lookback AS at_epoch
-        FROM requests AS later
-        WHERE unixepoch(later.created_at)
-              > (SELECT min(spent.attempted_at) FROM spent) - :lookback
+        SELECT latest.session_id, latest.user_id,
+               CASE WHEN latest.last_request_at + :lookback <= :now
+                    THEN latest.last_request_at + :lookback
+                    ELSE latest.last_request_at
+               END AS at_epoch
+        FROM latest_requests AS latest
         UNION ALL
         SELECT outcome.session_id, outcome.user_id, outcome.created_at
         FROM session_outcomes AS outcome
@@ -741,6 +747,10 @@ class SQLiteOpenWorldMixin:
             ``NEVER_ATTEMPTED_EPOCH``), then oldest last attempt first, ties by
             id.
         """
+        from reflexio.server.services.agent_success_evaluation.scheduler import (
+            GROUP_EVALUATION_DELAY_SECONDS,
+        )
+
         now, today = _clock_reading(self._sweep_progress_clock)
         params = {
             "now": now,
@@ -754,7 +764,7 @@ class SQLiteOpenWorldMixin:
             "attempt_cap": MAX_SAME_DAY_SWEEP_ATTEMPTS,
             "rate_limit_cooldown": RATE_LIMIT_RETRY_COOLDOWN_SECONDS,
             "evidence_cooldown": EVIDENCE_REATTEMPT_COOLDOWN_SECONDS,
-            "lookback": EVIDENCE_REATTEMPT_LOOKBACK_SECONDS,
+            "lookback": GROUP_EVALUATION_DELAY_SECONDS,
         }
         with self._lock:
             rows = self.conn.execute(_QUEUE_SQL, params).fetchall()
