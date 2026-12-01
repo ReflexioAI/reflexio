@@ -10,7 +10,7 @@ from reflexio.server.llm._litellm_types import (
     ProviderRequestGuardError,
 )
 from reflexio.server.llm.token_accounting import sum_trace_tokens
-from reflexio.server.llm.tools import ToolLoopResult
+from reflexio.server.llm.tools import ToolLoopResult, describe_tool_loop_error
 from reflexio.server.services.deferred_learning_plan import (
     ExtractorBookmarkPosition,
     PlaybookWritePlan,
@@ -352,13 +352,16 @@ def run_inline(extractor: Any, groups: list[Any]) -> AgentRunResult:
                 error_detail="procedural_provider_interrupted",
             )
         except Exception as error:
+            # Same type-only classification as the tool loop, so the failure
+            # label names the cause (class and kind) without tenant text.
+            error_type, error_detail = describe_tool_loop_error(error)
             return ToolLoopResult(
                 ctx=None,
                 trace=stage_client.trace,
                 finished_reason="error",
                 error=error,
-                error_type=type(error).__name__,
-                error_detail="procedural_workflow_failed",
+                error_type=error_type,
+                error_detail=error_detail,
             )
 
     return ResumableExtractionAgent(client=extractor.client, storage=storage).start(
@@ -390,8 +393,9 @@ def extract_inline(extractor: Any, groups: list[Any]) -> list[Any]:
     extractor._last_resumable_token_totals = sum_trace_tokens(result.trace)
     extractor._last_model_provenance = result.model_provenance
     if result.output is None or result.execution_run is None:
+        # Error trackers group by message: name the cause, never tenant text.
         raise RuntimeError(
-            "Procedural playbook extraction did not complete"
+            f"Procedural playbook extraction did not complete: {result.failure_label}"
         ) from result.error
     plan = retained_plan(result.execution_run)
     return plan.new_playbooks if plan is not None else []
