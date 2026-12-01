@@ -1188,3 +1188,55 @@ def test_send_hold_outlives_its_attempt(
         ).fetchone()[0]
         == 0
     )
+
+
+def test_a_live_send_keeps_its_hold_past_the_bound(
+    world: World,
+    storage: SQLiteStorage,
+    clear_waiting: threading.Event,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An upload still running when the bound passes keeps erasure waiting."""
+    monkeypatch.setattr(profile_tuning_module, "_SEND_HOLD_SECONDS", 1.5)
+    monkeypatch.setattr(profile_tuning_module, "_SEND_HOLD_MARGIN_SECONDS", 0.3)
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    other = SQLiteStorage(org_id=storage.org_id, db_path=storage.db_path)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with _admitted_send(storage, selected):
+                clear = pool.submit(other.clear_user_data, USER)
+                assert clear_waiting.wait(timeout=30)
+                # A synchronous upload the deadline cannot interrupt.
+                time.sleep(3.0)
+                assert not clear.done()
+                assert _user_rows(storage) == 3
+            clear.result(timeout=30)
+    finally:
+        other.conn.close()
+    assert _user_rows(storage) == 0
+
+
+def test_pending_content_read_honors_an_erasure_that_lands_mid_read(
+    world: World, storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A barrier committed after the standalone check still hides the content."""
+    correction = world.pending(world.load())
+    checks = iter([None])
+
+    def barrier_after_the_check(subject_ref: str) -> Any:
+        result = next(checks, "erasing")
+        if result is None:
+            world.erase()
+            return None
+        return result
+
+    monkeypatch.setattr(
+        storage, "_active_subject_barrier_locked", barrier_after_the_check
+    )
+    assert (
+        storage.get_pending_profile_tuning(
+            user_id=USER, proposal_id=correction.operation_id
+        )
+        is None
+    )

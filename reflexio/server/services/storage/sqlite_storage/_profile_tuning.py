@@ -36,8 +36,10 @@ has to differ.
   ordered after the hold instead of racing the transport: the user clear (the
   SQLite erasure) waits for it outside the writer, and a trigger refuses to
   begin a ``subject_write_barriers`` erasure while it is live. The scope also
-  installs a model-call deadline inside the hold, so the transport kills a
-  call before the hold lapses; a crashed sender's hold lapses by itself. The
+  installs a model-call deadline inside the hold, and renews the hold while
+  it runs, so a synchronous upload the deadline cannot interrupt still holds
+  erasure off until the transport returns; a crashed sender's hold lapses by
+  itself. The
   hold is released when the scope exits. It orders subject erasure only;
   other deletes of bound rows still invalidate the result at settlement.
 * **Pending content search.** ``pending`` proposal content is mirrored into
@@ -55,6 +57,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -381,6 +384,15 @@ def _decoded(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _source_sha256(text: str) -> str:
     return sha256(text.encode()).hexdigest()
+
+
+@dataclass
+class _SendHold:
+    """One dispatch scope's hold: its packet and current expiry."""
+
+    packet_id: str
+    until: float
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class ProfileTuningSendInFlightError(Exception):
@@ -805,31 +817,70 @@ class SQLiteProfileTuningMixin:
     @contextmanager
     def _dispatch_scope(self, selected: ProfileTuningInput) -> Iterator[None]:
         # Wall clock first: the monotonic deadline below then ends earlier.
-        hold_until = time.time() + _SEND_HOLD_SECONDS
+        hold = _SendHold(selected.packet.packet_id, time.time() + _SEND_HOLD_SECONDS)
         deadline = time.monotonic() + _SEND_HOLD_SECONDS - _SEND_HOLD_MARGIN_SECONDS
-        self._check_dispatch(selected, hold_until, take=True)
+        self._check_dispatch(selected, hold.until, take=True)
         outer = external_compute_admission.get()
 
         def admit() -> None:
             if outer is not None:
                 outer()
-            self._check_dispatch(selected, hold_until, take=False)
+            with hold.lock:
+                self._check_dispatch(selected, hold.until, take=False)
 
+        stop = threading.Event()
+        renewer = threading.Thread(
+            target=self._renew_send_hold,
+            args=(hold, stop),
+            name="profile-tuner-send-hold",
+            daemon=True,
+        )
         token = external_compute_admission.set(admit)
         try:
+            renewer.start()
             with model_deadline(deadline):
                 yield
         finally:
             external_compute_admission.reset(token)
-            self._release_send_hold(selected.packet.packet_id, hold_until)
+            stop.set()
+            renewer.join()
+            self._release_send_hold(hold)
 
-    def _release_send_hold(self, packet_id: str, hold_until: float) -> None:
+    def _renew_send_hold(self, hold: _SendHold, stop: threading.Event) -> None:
+        """Keep the hold live for as long as the scope runs.
+
+        The scope exits only once the transport returned, so a synchronous
+        upload that its deadline cannot interrupt still holds erasure off. A
+        hold lapses by time only when its process is gone, and with it any
+        in-process upload.
+        """
+        while not stop.wait(_SEND_HOLD_SECONDS / 4):
+            with hold.lock:
+                until = time.time() + _SEND_HOLD_SECONDS
+                try:
+                    with self.commit_scope():
+                        renewed = self.conn.execute(
+                            "UPDATE profile_tuning_send_holds SET hold_until = ? "
+                            "WHERE packet_id = ? AND hold_until = ?",
+                            (until, hold.packet_id, hold.until),
+                        ).rowcount
+                except Exception as exc:  # noqa: BLE001 - retried at the next beat
+                    logger.warning(
+                        "event=profile_tuner_send_hold_renew_failed error_class=%s",
+                        type(exc).__name__,
+                    )
+                    continue
+                if renewed != 1:
+                    return
+                hold.until = until
+
+    def _release_send_hold(self, hold: _SendHold) -> None:
         try:
             with self.commit_scope():
                 self.conn.execute(
                     "DELETE FROM profile_tuning_send_holds "
                     "WHERE packet_id = ? AND hold_until = ?",
-                    (packet_id, hold_until),
+                    (hold.packet_id, hold.until),
                 )
         except Exception as exc:  # noqa: BLE001 - the hold still lapses on its own
             logger.warning(
@@ -1020,8 +1071,19 @@ class SQLiteProfileTuningMixin:
             "AND i.request_id = e.request_id AND i.user_id = ? AND lower(i.role) = e.role "
             "JOIN requests r ON r.request_id = i.request_id AND r.user_id = i.user_id "
             "AND r.evaluation_only = 0 "
-            "WHERE e.packet_id = ? ORDER BY e.citation_order IS NULL, e.citation_order",
-            (user_id, attempt["packet_id"]),
+            "WHERE e.packet_id = ? "
+            # The last read: an erasure another connection began after the
+            # caller's barrier check still hides everything this returns.
+            "AND NOT EXISTS (SELECT 1 FROM subject_write_barriers b "
+            "WHERE b.org_id = ? AND b.subject_ref = ? "
+            "AND b.status IN ('erasing', 'erased')) "
+            "ORDER BY e.citation_order IS NULL, e.citation_order",
+            (
+                user_id,
+                attempt["packet_id"],
+                self.org_id,
+                self.governance_subject_ref_for_user(user_id),
+            ),
         ).fetchall()
         if len(rows) != attempt["evidence_count"]:
             return None
