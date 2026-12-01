@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -207,14 +208,31 @@ _SPENT = -1  # An unreadable ledger: every tuner is at its cap today.
 
 
 def _parse_ledger(raw: str) -> GateLedger:
+    """Parse a ledger, refusing anything that could loosen a limit.
+
+    Counts must be nonnegative integers (the spent-day sentinel excepted) and
+    the pause a finite, nonnegative number; anything else raises, and the
+    caller treats the day as spent.
+    """
     data = json.loads(raw)
     calls = data["calls"]
+    paused_until = data["paused_until"]
     if not isinstance(data["day"], str) or not isinstance(calls, dict):
         raise ValueError("malformed tuner call ledger")
-    parsed = {str(name): int(count) for name, count in calls.items()}
-    return GateLedger(
-        day=data["day"], calls=parsed, paused_until=float(data["paused_until"])
-    )
+    if (
+        isinstance(paused_until, bool)
+        or not isinstance(paused_until, int | float)
+        or not math.isfinite(paused_until)
+        or paused_until < 0
+    ):
+        raise ValueError("malformed tuner call ledger pause")
+    parsed: dict[str, int] = {}
+    for name, count in calls.items():
+        valid = isinstance(count, int) and not isinstance(count, bool)
+        if not valid or (count < 0 and not (name == "*" and count == _SPENT)):
+            raise ValueError("malformed tuner call ledger count")
+        parsed[str(name)] = count
+    return GateLedger(day=data["day"], calls=parsed, paused_until=float(paused_until))
 
 
 class _Store:
@@ -310,6 +328,25 @@ def _shared_call_lock(key: str) -> threading.Lock:
         return _call_locks.setdefault(key, threading.Lock())
 
 
+def _reply_carries_rate_limit(response: Any) -> bool:
+    """Whether a returned completion is a provider rate-limit envelope.
+
+    Some providers (MiniMax's ``base_resp``) answer a rate limit inside an
+    otherwise successful body, which only the parser notices, after this
+    call has released its lock. Read with the analyst's own narrow pattern;
+    the body is never logged or kept.
+    """
+    from reflexio.server.services.offline_tuner.open_world.analyst import (
+        text_carries_rate_limit_envelope,
+    )
+
+    try:
+        content = response.choices[0].message.content
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return False
+    return isinstance(content, str) and text_carries_rate_limit_envelope(content)
+
+
 def _user_active(storage: Any, now: float) -> bool:
     reader = getattr(storage, "get_session_ids_in_window", None)
     if not callable(reader):
@@ -330,8 +367,8 @@ class LocalTunerGates:
         require_idle (bool): Apply the idle-user gate (scheduled runs). A
             run-now request passes False.
         clock (Callable[[], float]): Unix-seconds clock.
-        codex_allowance (Callable[[], float | None]): Reads the Codex
-            allowance left, in percent; ``None`` means unknown.
+        codex_allowance (Callable[[str], float | None]): Reads the Codex
+            allowance left for a route, in percent; ``None`` means unknown.
     """
 
     def __init__(
@@ -341,7 +378,7 @@ class LocalTunerGates:
         org_id: str,
         require_idle: bool,
         clock: Callable[[], float] = time.time,
-        codex_allowance: Callable[[], float | None] | None = None,
+        codex_allowance: Callable[[str], float | None] | None = None,
     ) -> None:
         key, prefix = _dataset_key(storage, org_id)
         self._storage = storage
@@ -356,10 +393,10 @@ class LocalTunerGates:
             else FileLock(f"{prefix}.call.lock", thread_local=False)
         )
 
-    def _read_allowance(self) -> float | None:
+    def _read_allowance(self, model: str) -> float | None:
         reader = self._codex_allowance or read_codex_remaining_percent
         try:
-            return reader()
+            return reader(model)
         except Exception as exc:  # noqa: BLE001 - unknown is a refusal, not a crash
             logger.warning(
                 "event=local_tuner_codex_allowance_failed error_class=%s",
@@ -379,14 +416,10 @@ class LocalTunerGates:
             return "daily_cap_reached"
         return None
 
-    def _refusal(
-        self,
-        tuner: str,
-        model: str | None,
-        custom_llm_provider: Any,
-        *,
-        include_allowance: bool,
+    def _fast_refusal(
+        self, tuner: str, model: str | None, custom_llm_provider: Any
     ) -> GateRefusal | None:
+        """The ledger and activity gates: cheap reads, current to this instant."""
         now = self._clock()
         cap = daily_call_cap(model, custom_llm_provider)
         ledger = self._store.update(_utc_day(now), lambda _current: None)
@@ -395,14 +428,20 @@ class LocalTunerGates:
             return refusal
         if self._require_idle and _user_active(self._storage, now):
             return "user_active"
-        if include_allowance and native_host(model, custom_llm_provider) == (
-            _CODEX_HOST
-        ):
-            remaining = self._read_allowance()
-            if remaining is None:
-                return "codex_allowance_unknown"
-            if remaining < CODEX_MIN_REMAINING_PERCENT:
-                return "codex_allowance_low"
+        return None
+
+    def _allowance_refusal(
+        self, model: str | None, custom_llm_provider: Any
+    ) -> GateRefusal | None:
+        """The Codex allowance gate; launches the Codex CLI on that route only."""
+        if model is None or native_host(model, custom_llm_provider) != _CODEX_HOST:
+            return None
+        route = model if model.startswith(MODEL_PREFIX) else MODEL_PREFIX + model
+        remaining = self._read_allowance(route)
+        if remaining is None:
+            return "codex_allowance_unknown"
+        if remaining < CODEX_MIN_REMAINING_PERCENT:
+            return "codex_allowance_low"
         return None
 
     def admission_refusal(
@@ -422,7 +461,10 @@ class LocalTunerGates:
         Returns:
             GateRefusal | None: The first closed gate, or ``None``.
         """
-        return self._refusal(tuner, model, None, include_allowance=include_allowance)
+        refusal = self._fast_refusal(tuner, model, None)
+        if refusal is None and include_allowance:
+            refusal = self._allowance_refusal(model, None)
+        return refusal
 
     def _acquire(self, timeout: float) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
@@ -454,12 +496,17 @@ class LocalTunerGates:
         hard_timeout: float,
         send: Callable[[], Any],
         stop_requested: Callable[[], bool] | None = None,
+        still_admitted: Callable[[], None] | None = None,
     ) -> Any:
         """Send one tuner model call, alone and inside every gate, or refuse.
 
         Holds the dataset's call lock from the first gate read until the call
-        returns, so no other tuner call is in flight meanwhile. Waits for the
-        lock at most ``hard_timeout`` seconds.
+        returns, so no other tuner call is in flight meanwhile. The slow gate
+        (the Codex allowance, which launches the CLI) is read first; every
+        fast gate, ``still_admitted`` and ``stop_requested`` are read after
+        it, so nothing that changed during the probe is missed. The lock wait
+        and the gates spend the call's ``hard_timeout``: a call whose
+        allowance ran out before it was sent is refused, never sent late.
 
         Args:
             tuner (str): The tuner's stable name.
@@ -468,6 +515,9 @@ class LocalTunerGates:
             send (Callable[[], Any]): The unchanged physical dispatch.
             stop_requested (Callable[[], bool] | None): Checked last, after
                 every gate read, right before the provider is reached.
+            still_admitted (Callable[[], None] | None): The caller's own live
+                checks (its switch, its dataset authority), re-run after the
+                slow gate; raises to refuse.
 
         Returns:
             Any: What ``send`` returned.
@@ -475,8 +525,10 @@ class LocalTunerGates:
         Raises:
             LocalTunerGateClosedError: A gate is closed; nothing was sent.
             ProviderRequestGuardError: Another call held the lock past the
-                allowance, or the caller is stopping; nothing was sent.
+                allowance, the allowance ran out, the caller is stopping or
+                ``still_admitted`` refused; nothing was sent.
         """
+        deadline = time.monotonic() + max(0.0, hard_timeout)
         model = params.get("model")
         model = model if isinstance(model, str) else None
         provider = params.get("custom_llm_provider")
@@ -485,19 +537,32 @@ class LocalTunerGates:
                 "another tuner model call is in flight; the model call was not made"
             )
         try:
-            refusal = self._refusal(tuner, model, provider, include_allowance=True)
+            refusal = self._allowance_refusal(model, provider)
+            if refusal is not None:
+                raise LocalTunerGateClosedError(refusal)
+            if still_admitted is not None:
+                still_admitted()
+            refusal = self._fast_refusal(tuner, model, provider)
             if refusal is not None:
                 raise LocalTunerGateClosedError(refusal)
             if stop_requested is not None and stop_requested():
                 raise ProviderRequestGuardError(
                     "the tuner's caller is stopping; the model call was not made"
                 )
+            if time.monotonic() >= deadline:
+                raise ProviderRequestGuardError(
+                    "the call's allowance ran out before it was sent; "
+                    "the model call was not made"
+                )
             self._charge(tuner, model, provider)
             try:
-                return send()
+                response = send()
             except Exception as exc:
                 self._pause_on_rate_limit(exc)
                 raise
+            if _reply_carries_rate_limit(response):
+                self._pause("reply_envelope")
+            return response
         finally:
             self._release()
 
@@ -532,6 +597,9 @@ class LocalTunerGates:
             shape = "usage_limit"
         if shape is None:
             return
+        self._pause(shape)
+
+    def _pause(self, shape: str) -> None:
         now = self._clock()
         until = now + RATE_LIMIT_PAUSE_SECONDS
 

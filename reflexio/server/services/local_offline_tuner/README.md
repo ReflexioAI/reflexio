@@ -23,7 +23,10 @@ exposure the tuner's queue and evidence read.
 model call is dispatched outside the caps, idle, pause and quota gates.** Every
 physical call a local tuner makes goes through `LocalTunerGates.dispatch`, which
 holds the dataset's call lock for the whole call and re-checks each gate under
-it right before the provider is reached. `tests/server/services/local_offline_tuner/test_gates_integration.py`
+it right before the provider is reached: the slow Codex allowance read first,
+then the caller's own live checks (switch, dataset authority), the ledger and
+idle gates, the stop flag, and the call's own allowance (a call whose
+`hard_timeout` ran out waiting is refused, not sent late). `tests/server/services/local_offline_tuner/test_gates_integration.py`
 holds it on real SQLite for each host CLI and an API-key route.
 
 | Rule | Value | Where it is enforced |
@@ -31,8 +34,8 @@ holds it on real SQLite for each host CLI and an API-key route.
 | One call in flight; tuners alternate | one call lock per dataset (in-process lock + `<db>.offline_tuner.call.lock`); the scheduler offers the tuner that started the last attempt its turn last, and otherwise the bigger backlog first | `gates.LocalTunerGates.dispatch`, `scheduler.turn_order` |
 | Daily cap per tuner | 10 calls/UTC day on a `local-cli/<host>` route (a host CLI on its subscription login: Claude Code, Codex, OpenCode); 50 on any other route (an API key). Read from the call's own route; nothing else is named | `gates.daily_call_cap`, charged in `dispatch` before the call is sent |
 | Idle user (scheduled runs) | no call while the dataset has a request created in the last 30 minutes (`requests.created_at`, the record every published claude-smart turn writes). Run-now skips this gate | `gates._user_active` |
-| Rate-limit pause | a call failing with provider rate-limit evidence (`rate_limit_evidence`) pauses every tuner for 5 hours from that failure | `gates.LocalTunerGates._pause_on_rate_limit` |
-| Codex allowance | on `local-cli/codex`, at least 25% left per `codex app-server`'s `account/rateLimits/read` (the tightest of its windows). Unreadable means refuse (fail closed) | `llm/_codex_allowance.py`, checked in `dispatch` and at admission |
+| Rate-limit pause | a call failing with provider rate-limit evidence (`rate_limit_evidence`, or a host CLI's usage-limit message in `USAGE_LIMIT_PHRASES`), or returning a rate-limit envelope in its body, pauses every tuner for 5 hours from that call | `gates.LocalTunerGates._pause_on_rate_limit` |
+| Codex allowance | on `local-cli/codex`, at least 25% left per `codex app-server`'s `account/rateLimits/read` (the tightest of its windows). Read only for the operator-configured native target, after the native selection checks, from the executable a completion would launch. Unreadable means refuse (fail closed) | `llm/_codex_allowance.py`, checked in `dispatch` and at admission |
 
 The ledger (today's charged calls per tuner and the pause) is
 `<db>.offline_tuner.calls.json`, written atomically under its own file lock;

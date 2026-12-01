@@ -15,10 +15,13 @@ from typing import Any
 import pytest
 
 from reflexio.server.llm import _codex_allowance
+from reflexio.server.llm._native_model_ref import ENV_NATIVE_MODEL
 from tests.server.llm.test_native_launch_identity import (
     own_launch_environment,
     set_home,
 )
+
+ROUTE = "local-cli/codex"
 
 _SERVER = """#!{python}
 import json, sys
@@ -45,6 +48,7 @@ def _codex(
     mode: str = "answer",
 ) -> None:
     own_launch_environment(monkeypatch)
+    monkeypatch.setenv(ENV_NATIVE_MODEL, ROUTE)
     set_home(monkeypatch, tmp_path / "home")
     binary = tmp_path / "bin" / "codex"
     binary.parent.mkdir(parents=True)
@@ -73,7 +77,7 @@ def test_the_tightest_window_decides(
         },
     )
 
-    assert _codex_allowance.read_codex_remaining_percent(timeout=10) == 30.0
+    assert _codex_allowance.read_codex_remaining_percent(ROUTE, timeout=10) == 30.0
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang stand-in")
@@ -83,7 +87,7 @@ def test_no_answer_is_unknown(
 ) -> None:
     _codex(tmp_path, monkeypatch, result={}, mode=mode)
 
-    assert _codex_allowance.read_codex_remaining_percent(timeout=1) is None
+    assert _codex_allowance.read_codex_remaining_percent(ROUTE, timeout=1) is None
 
 
 def test_no_codex_executable_is_unknown(
@@ -92,7 +96,7 @@ def test_no_codex_executable_is_unknown(
     own_launch_environment(monkeypatch)
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
 
-    assert _codex_allowance.read_codex_remaining_percent(timeout=1) is None
+    assert _codex_allowance.read_codex_remaining_percent(ROUTE, timeout=1) is None
 
 
 @pytest.mark.parametrize(
@@ -116,3 +120,39 @@ def test_remaining_percent_reads_only_well_formed_windows(
     result: Any, remaining: float | None
 ) -> None:
     assert _codex_allowance.remaining_percent(result) == remaining
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang stand-in")
+@pytest.mark.parametrize(
+    ("configured", "requested"),
+    [
+        (None, ROUTE),  # No native target configured.
+        ("local-cli/claude-code", ROUTE),  # Another target configured.
+        (ROUTE, "local-cli/codex/other-model"),  # Not the configured target.
+        ("local-cli/opencode", "local-cli/opencode"),  # Not the Codex host.
+    ],
+)
+def test_an_unauthorized_route_launches_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured: str | None,
+    requested: str,
+) -> None:
+    _codex(
+        tmp_path,
+        monkeypatch,
+        result={"rateLimits": {"primary": _window(0)}},
+    )
+    if configured is None:
+        monkeypatch.delenv(ENV_NATIVE_MODEL, raising=False)
+    else:
+        monkeypatch.setenv(ENV_NATIVE_MODEL, configured)
+    launched: list[Any] = []
+    monkeypatch.setattr(
+        _codex_allowance.subprocess,
+        "Popen",
+        lambda *a, **_k: launched.append(a) or (_ for _ in ()).throw(OSError()),
+    )
+
+    assert _codex_allowance.read_codex_remaining_percent(requested, timeout=1) is None
+    assert launched == [], "the Codex CLI was launched for an unauthorized route"

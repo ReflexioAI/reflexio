@@ -53,7 +53,7 @@ def _gates(storage: Any, *, clock: float = NOW, idle: bool = False) -> Any:
         org_id="local",
         require_idle=idle,
         clock=lambda: clock,
-        codex_allowance=lambda: 90.0,
+        codex_allowance=lambda _route: 90.0,
     )
 
 
@@ -152,7 +152,7 @@ def test_storage_without_an_activity_record_is_never_idle(tmp_path: Path) -> Non
 
 
 def test_a_failing_allowance_read_is_unknown_and_refuses(tmp_path: Path) -> None:
-    def broken() -> float | None:
+    def broken(_route: str) -> float | None:
         raise OSError("no codex")
 
     gate = gates.LocalTunerGates(
@@ -210,3 +210,99 @@ def test_a_host_cli_usage_limit_pauses_like_a_rate_limit(
         gate.dispatch("playbook", {"model": "local-cli/codex"}, 1.0, spent)
 
     assert gate.ledger().paused_until == NOW + gates.RATE_LIMIT_PAUSE_SECONDS
+
+
+@pytest.mark.parametrize(
+    "ledger",
+    [
+        {"day": "2027-01-15", "calls": {"playbook": -5}, "paused_until": 0},
+        {"day": "2027-01-15", "calls": {"playbook": True}, "paused_until": 0},
+        {"day": "2027-01-15", "calls": {"playbook": 1.5}, "paused_until": 0},
+        {"day": "2027-01-15", "calls": {}, "paused_until": float("nan")},
+        {"day": "2027-01-15", "calls": {}, "paused_until": -1},
+        {"day": "2027-01-15", "calls": {}, "paused_until": "soon"},
+    ],
+)
+def test_a_ledger_that_would_loosen_a_limit_is_a_spent_day(
+    tmp_path: Path, ledger: dict[str, Any]
+) -> None:
+    storage = _storage(tmp_path)
+    path = Path(f"{Path(storage.db_path).resolve()}.offline_tuner.calls.json")
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+
+    assert _gates(storage).admission_refusal("playbook", "x/y") == "daily_cap_reached"
+
+
+def test_a_rate_limit_envelope_in_a_reply_pauses(tmp_path: Path) -> None:
+    gate = _gates(_storage(tmp_path))
+    reply = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content='{"base_resp": {"status_code": 1002, "status_msg": "x"}}'
+                )
+            )
+        ]
+    )
+
+    assert gate.dispatch("playbook", {"model": "minimax/m"}, 1.0, lambda: reply) is (
+        reply
+    )
+
+    assert gate.ledger().paused_until == NOW + gates.RATE_LIMIT_PAUSE_SECONDS
+
+
+def test_an_ordinary_reply_does_not_pause(tmp_path: Path) -> None:
+    gate = _gates(_storage(tmp_path))
+    reply = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="1002 is fine"))]
+    )
+
+    gate.dispatch("playbook", {"model": "minimax/m"}, 1.0, lambda: reply)
+
+    assert gate.ledger().paused_until == 0
+
+
+def test_a_spent_allowance_is_refused_before_it_is_charged(tmp_path: Path) -> None:
+    gate = _gates(_storage(tmp_path))
+    sent: list[int] = []
+
+    with pytest.raises(gates.ProviderRequestGuardError, match="allowance ran out"):
+        gate.dispatch("playbook", {"model": "x/y"}, 0.0, lambda: sent.append(1))
+
+    assert sent == []
+    assert gate.ledger().calls == {}
+
+
+def test_the_live_gates_are_reread_after_the_slow_allowance_probe(
+    tmp_path: Path,
+) -> None:
+    requests: list[Any] = []
+    order: list[str] = []
+
+    def probe(_route: str) -> float | None:
+        order.append("probe")
+        requests.append(int(NOW))  # The user comes back during the probe.
+        return 90.0
+
+    gate = gates.LocalTunerGates(
+        _storage(tmp_path, requests=requests),
+        org_id="local",
+        require_idle=True,
+        clock=lambda: NOW,
+        codex_allowance=probe,
+    )
+    sent: list[int] = []
+
+    with pytest.raises(gates.LocalTunerGateClosedError) as closed:
+        gate.dispatch(
+            "playbook",
+            {"model": "local-cli/codex"},
+            5.0,
+            lambda: sent.append(1),
+            still_admitted=lambda: order.append("still_admitted"),
+        )
+
+    assert closed.value.code == "user_active"
+    assert order == ["probe", "still_admitted"]
+    assert sent == []

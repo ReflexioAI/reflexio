@@ -629,9 +629,7 @@ def _dispatch_only_while_enabled(
     when a spending gate is closed.
     """
 
-    def hook(
-        params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
-    ) -> Any:
+    def admitted() -> None:
         if stop_requested is not None and stop_requested():
             raise ProviderRequestGuardError(
                 "the tuner's scheduler is stopping; the model call was not made"
@@ -644,11 +642,22 @@ def _dispatch_only_while_enabled(
             raise ProviderRequestGuardError(
                 "dataset learning is held; the model call was not made"
             )
-        # The gates re-check the stop flag last, under the call lock: both
-        # reads above and the gate reads do I/O, and a stop requested while
-        # they ran must still keep this call from starting.
+
+    def hook(
+        params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
+    ) -> Any:
+        admitted()
+        # Again inside the gates, after their slow allowance read; and the
+        # stop flag last, under the call lock: every read above and in the
+        # gates does I/O, and a change while they ran must still keep this
+        # call from starting.
         return gates.dispatch(
-            PLAYBOOK_TUNER, params, hard_timeout, dispatch, stop_requested
+            PLAYBOOK_TUNER,
+            params,
+            hard_timeout,
+            dispatch,
+            stop_requested,
+            still_admitted=admitted,
         )
 
     return hook

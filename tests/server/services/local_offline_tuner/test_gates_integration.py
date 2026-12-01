@@ -86,7 +86,8 @@ class _Audit:
             clock=self.clock,
         )
 
-    def read_allowance(self) -> float | None:
+    def read_allowance(self, route: str) -> float | None:
+        assert route == self.route, "the allowance was read for another route"
         self.allowance_reads += 1
         return self.allowance
 

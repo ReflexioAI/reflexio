@@ -9,10 +9,14 @@ for ordinary included usage. That schema is what
 ``codex app-server generate-json-schema`` emits (``GetAccountRateLimitsResponse``)
 for the CLI this was written against (codex-cli 0.170.0).
 
-The read sends no prompt and spends no allowance. It launches the same
-executable the native ``local-cli/codex`` route dispatches to, with the same
-account-directory environment, from a private empty working directory, so the
-account it reads is the account the tuner's calls would be billed to.
+The read sends no prompt and spends no allowance. It launches nothing unless
+the route is the operator-configured native target
+(``authorize_native_model``) on the Codex host and passes the native
+provider's own selection checks (``validate_native_selection``), exactly as a
+completion on that route would. It then launches the same executable the
+native route dispatches to, with the same account-directory environment, from
+a private empty working directory, so the account it reads is the account the
+tuner's calls would be billed to.
 
 The app server exits as soon as its stdin closes, before answering an
 asynchronous read, so the probe keeps stdin open until the response arrives
@@ -35,6 +39,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_CODEX_HOST = "codex"
 #: How long one read may take, start to finish.
 CODEX_ALLOWANCE_READ_TIMEOUT_SECONDS = 20.0
 
@@ -119,26 +124,47 @@ def _await_result(lines: queue.Queue[str | None], deadline: float) -> Any:
             return message.get("result")
 
 
+def _authorized_codex_executable(route: str) -> str | None:
+    """The executable a completion on ``route`` would launch, or ``None``.
+
+    ``None`` unless the route is the operator-configured native target, on the
+    Codex host, and passes the native provider's selection checks.
+    """
+    from reflexio.server.llm._native_model_ref import authorize_native_model
+    from reflexio.server.llm.providers.native_cli_provider import (
+        _resolve_cli_path,  # noqa: PLC2701 - the resolver dispatch launches with
+        validate_native_selection,
+    )
+
+    try:
+        target = authorize_native_model(route)
+        if target is None or target.host != _CODEX_HOST:
+            return None
+        validate_native_selection(target.host)
+    except Exception:  # noqa: BLE001 - any refusal means no launch
+        return None
+    return _resolve_cli_path(target.host)
+
+
 def read_codex_remaining_percent(
-    *, timeout: float = CODEX_ALLOWANCE_READ_TIMEOUT_SECONDS
+    route: str, *, timeout: float = CODEX_ALLOWANCE_READ_TIMEOUT_SECONDS
 ) -> float | None:
-    """Ask the configured Codex CLI how much of its allowance is left.
+    """Ask the Codex CLI behind ``route`` how much of its allowance is left.
 
     Args:
+        route (str): The ``local-cli/codex[/model]`` route the call would use.
         timeout (float): Seconds the whole read may take.
 
     Returns:
         float | None: Percent remaining, or ``None`` when it cannot be read
-        (no Codex executable, an older CLI without the read, an API-key login
-        without a subscription window, a timeout or any other failure).
+        (the route is not the configured native Codex target, no Codex
+        executable, an older CLI without the read, an API-key login without a
+        subscription window, a timeout or any other failure).
     """
     from reflexio.server.llm._native_cli import private_cli_directory
     from reflexio.server.llm._native_model_ref import native_child_path_environment
-    from reflexio.server.llm.providers.native_cli_provider import (
-        _resolve_cli_path,  # noqa: PLC2701 - the resolver dispatch launches with
-    )
 
-    executable = _resolve_cli_path("codex")
+    executable = _authorized_codex_executable(route)
     if executable is None:
         return None
     deadline = time.monotonic() + timeout

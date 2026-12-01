@@ -1516,6 +1516,21 @@ def _names_a_rate_limit(link: BaseException) -> bool:
     )
 
 
+def text_carries_rate_limit_envelope(text: str) -> bool:
+    """Whether a reply body is a provider rate-limit envelope (``base_resp``).
+
+    The same narrow pattern ``rate_limit_evidence`` reads from a failure, for
+    a caller that sees the body before the parser does. Nothing is kept.
+
+    Args:
+        text (str): The reply body.
+
+    Returns:
+        bool: True when the body carries a ``base_resp`` rate-limit code.
+    """
+    return bool(_MINIMAX_BASE_RESP_RATE_LIMIT_PATTERN.search(text))
+
+
 def _carries_base_resp_limit(link: BaseException) -> bool:
     raw = getattr(link, "raw_content", None)
     return bool(_MINIMAX_BASE_RESP_RATE_LIMIT_PATTERN.search(str(link))) or (
