@@ -527,6 +527,7 @@ def initialize_server_runtime() -> LoggingReport:
         _runtime_initializing = True
         try:
             load_local_launch_env(provision=False)
+            from reflexio.server._provider_capacity import provider_capacity_policy
             from reflexio.server.llm._openclaw_config import (
                 openclaw_executable,
             )
@@ -541,6 +542,7 @@ def initialize_server_runtime() -> LoggingReport:
             )
             report = configure_logging(**resolve_logging_env())  # type: ignore[arg-type]
             warn_retired_cache_capacity(os.environ)
+            provider_capacity_policy()
             _runtime_state = _ServerRuntime(api_key, storage_path, report)
             return report
         finally:

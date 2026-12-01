@@ -12,7 +12,6 @@ import reflexio.provider_bootstrap  # noqa: F401
 # isort: split
 
 import logging
-import os
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -22,10 +21,10 @@ from typing import TYPE_CHECKING
 
 import litellm
 
-from reflexio.removed_env import reject_removed_env
-from reflexio.server.env_utils import env_str
+from reflexio.server._provider_capacity import (
+    provider_capacity_policy as _provider_capacity_policy,
+)
 from reflexio.server.llm.call_deadline import remaining_call_time
-from reflexio.server.llm.llm_utils import positive_int_env
 from reflexio.server.operational_metrics import record_health
 
 if TYPE_CHECKING:
@@ -33,12 +32,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-reject_removed_env(os.environ, canonical="REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY")
-
-_DEFAULT_MAX_CONCURRENCY = 8
-REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY = positive_int_env(
-    "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY, logger
-)
 # Admission wait is also clamped by the caller's remaining deadline.
 _ACQUIRE_TIMEOUT_SECONDS = 30.0
 
@@ -62,28 +55,9 @@ class ProviderCapSaturatedError(Exception):
         self.circuit_route: str | None = None
 
 
-def _parse_per_provider_cap() -> dict[str, int]:
-    # Format: "zai=2,openai=16"
-    raw = env_str("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", "")
-    out: dict[str, int] = {}
-    for pair in raw.split(","):
-        if "=" not in pair:
-            continue
-        provider, _, value = pair.partition("=")
-        try:
-            n = int(value.strip())
-        except ValueError:
-            continue
-        if provider.strip() and n > 0:
-            out[provider.strip()] = n
-    return out
-
-
-_per_provider_cap: dict[str, int] = _parse_per_provider_cap()
-
-
 def _max_concurrency_for_provider(provider: str) -> int:
-    return _per_provider_cap.get(provider, REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY)
+    default_capacity, provider_capacities = _provider_capacity_policy()
+    return provider_capacities.get(provider, default_capacity)
 
 
 _semaphores: dict[str, threading.BoundedSemaphore] = {}
@@ -228,10 +202,11 @@ def _provider_key(model: str) -> str | None:
 
 
 def _get_semaphore(provider: str) -> threading.BoundedSemaphore:
+    capacity = _max_concurrency_for_provider(provider)
     with _registry_lock:
         sem = _semaphores.get(provider)
         if sem is None:
-            sem = threading.BoundedSemaphore(_max_concurrency_for_provider(provider))
+            sem = threading.BoundedSemaphore(capacity)
             _semaphores[provider] = sem
         return sem
 

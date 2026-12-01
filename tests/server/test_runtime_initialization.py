@@ -22,6 +22,9 @@ import pytest
         "reentrant",
         "logging_retry",
         "legacy_attributes",
+        "provider_capacity",
+        "provider_capacity_standalone",
+        "provider_capacity_invalid",
         "reload",
     ],
 )
@@ -32,6 +35,7 @@ def test_runtime_startup_in_fresh_owned_process(tmp_path, mode):
         "OPENAI_API_KEY=sk-owned-startup\n"
         f"LOCAL_STORAGE_PATH={tmp_path / 'data'}\n"
         "REFLEXIO_LOG_PROFILE=production\n"
+        "REFLEXIO_LLM_PROVIDER_CAPACITY=16,openai=2\n"
     )
     environment = {
         key: value
