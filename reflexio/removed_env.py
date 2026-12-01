@@ -125,9 +125,9 @@ _OPTIMIZATION_GUIDANCE = (
 )
 
 _PROVIDER_CAPACITY_GUIDANCE = (
-    "; put the existing default capacity first, then append the named provider "
-    "capacities, for example 16,openai=4,zai=2. If the default was unset use 8. "
-    "Remove the old assignments after migrating the limits"
+    "; keep REFLEXIO_LLM_PROVIDER_CAPACITY if already configured. Otherwise, put "
+    "the legacy default first (8 if unset), then append the named provider capacities, "
+    "for example 16,openai=4,zai=2. Remove the old assignments after migrating the limits"
 )
 
 # Registry order is the order of appended guidance; keep new guidance-bearing

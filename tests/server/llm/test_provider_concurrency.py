@@ -421,6 +421,9 @@ def test_live_holders_keep_capacity_until_their_work_finishes(monkeypatch):
 
 @pytest.mark.parametrize("legacy", ["", "openai", "private-provider-list"])
 def test_direct_provider_policy_rejects_the_retired_selector(monkeypatch, legacy):
+    from reflexio.server import _provider_capacity
+
+    monkeypatch.setattr(_provider_capacity, "_policy", None)
     monkeypatch.setenv("REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS", legacy)
     monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", "16")
     with (
@@ -433,6 +436,17 @@ def test_direct_provider_policy_rejects_the_retired_selector(monkeypatch, legacy
     assert "every resolved provider" in str(failure.value)
     assert "REFLEXIO_LLM_PROVIDER_CAPACITY" in str(failure.value)
     assert "private-provider-list" not in str(failure.value)
+
+
+def test_uncapped_route_keeps_running_with_bound_capacity(monkeypatch):
+    from reflexio.server import _provider_capacity
+
+    monkeypatch.setattr(_provider_capacity, "_policy", None)
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", "16")
+    assert _provider_capacity.provider_capacity_policy() == (16, {})
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", "invalid")
+    with pc._provider_slot(None, max_wait=None):
+        assert _provider_capacity.provider_capacity_policy() == (16, {})
 
 
 @pytest.mark.parametrize("fails", [False, True])

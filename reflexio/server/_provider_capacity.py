@@ -33,6 +33,14 @@ def provider_capacity_policy(
     return _policy
 
 
+def validate_unbound_provider_capacity() -> None:
+    """Validate standalone calls without changing the process's capacity policy."""
+    if _policy is None:
+        with _policy_lock:
+            if _policy is None:
+                resolve_provider_capacity_policy()
+
+
 def resolve_provider_capacity_policy() -> tuple[int, dict[str, int]]:
     """Resolve the loaded settings without constructing provider clients."""
     reject_removed_env(os.environ, canonical="REFLEXIO_LLM_PROVIDER_CAPACITY")
