@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import cache
 from typing import TYPE_CHECKING
 
 import litellm
@@ -32,8 +33,6 @@ if TYPE_CHECKING:
     from reflexio.server.llm._litellm_types import ModelProvenance
 
 logger = logging.getLogger(__name__)
-
-reject_removed_env(os.environ, canonical="REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY")
 
 _DEFAULT_MAX_CONCURRENCY = 8
 # Admission wait is also clamped by the caller's remaining deadline.
@@ -81,7 +80,10 @@ def _parse_per_provider_cap(raw: str, *, strict: bool) -> dict[str, int]:
     return out
 
 
+@cache
 def _provider_capacity_policy() -> tuple[int, dict[str, int]]:
+    """Capture the policy on first admission, after normal runtime env loading."""
+    reject_removed_env(os.environ, canonical="REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY")
     policy = env_str("REFLEXIO_LLM_PROVIDER_CAPACITY")
     legacy_default = positive_int_env(
         "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY, logger
@@ -114,11 +116,9 @@ def _provider_capacity_policy() -> tuple[int, dict[str, int]]:
     return capacity, overrides
 
 
-REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY, _per_provider_cap = _provider_capacity_policy()
-
-
 def _max_concurrency_for_provider(provider: str) -> int:
-    return _per_provider_cap.get(provider, REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY)
+    default_capacity, provider_capacities = _provider_capacity_policy()
+    return provider_capacities.get(provider, default_capacity)
 
 
 _semaphores: dict[str, threading.BoundedSemaphore] = {}

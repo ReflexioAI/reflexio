@@ -55,7 +55,8 @@ class ProviderOrder(importlib.abc.MetaPathFinder):
             assert calls, "Provider imported before explicit runtime startup"
 
 
-sys.meta_path.insert(0, ProviderOrder())
+if mode != "provider_capacity":
+    sys.meta_path.insert(0, ProviderOrder())
 expected_calls = 1
 expected_key = "sk-owned-startup"
 expected_storage = str(Path.home() / "data")
@@ -193,6 +194,18 @@ elif mode == "logging_retry":
     assert roles["console"] == roles["devlog"] == roles["llmio"] == 1
     assert attempts == 3
     expected_calls = 1  # Runtime retries keep the already loaded launch source.
+elif mode == "provider_capacity":
+    import reflexio.server as runtime
+    from reflexio.server.llm import LiteLLMClient, _provider_concurrency
+
+    assert LiteLLMClient is not None
+    assert "REFLEXIO_LLM_PROVIDER_CAPACITY" not in os.environ
+    assert not calls
+    runtime.initialize_server_runtime()
+    assert _provider_concurrency._get_semaphore("openai")._value == 2
+    os.environ["REFLEXIO_LLM_PROVIDER_CAPACITY"] = "32,zai=4"
+    # New providers keep the policy captured for the first semaphore.
+    assert _provider_concurrency._get_semaphore("zai")._value == 16
 elif mode == "reload":
     import importlib
 
