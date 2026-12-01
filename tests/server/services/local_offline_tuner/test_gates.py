@@ -403,3 +403,55 @@ def test_the_provider_gets_only_the_allowance_left_after_the_gates(
 
     assert len(seen) == 1
     assert seen[0] <= 5.0 - 0.3
+
+
+def test_activity_while_waiting_for_the_ledger_refuses_the_charge(
+    tmp_path: Path,
+) -> None:
+    requests: list[Any] = []
+    storage = _storage(tmp_path, requests=requests)
+    gate = _gates(storage, idle=True)
+    real_update = gate._store.update  # noqa: SLF001
+    updates = 0
+
+    def update(day: str, change: Any) -> Any:
+        nonlocal updates
+        updates += 1
+        if updates == 2:  # The charge: the user publishes meanwhile.
+            requests.append(int(NOW))
+        return real_update(day, change)
+
+    gate._store.update = update  # noqa: SLF001
+    sent: list[int] = []
+
+    with pytest.raises(gates.LocalTunerGateClosedError) as closed:
+        gate.dispatch("playbook", {"model": "x/y"}, 1.0, lambda: sent.append(1))
+
+    assert closed.value.code == "user_active"
+    assert sent == []
+    assert real_update("x", lambda _c: None).calls == {}
+
+
+def test_a_ledger_write_that_outlasts_the_allowance_is_refunded(
+    tmp_path: Path,
+) -> None:
+    gate = _gates(_storage(tmp_path))
+    real_update = gate._store.update  # noqa: SLF001
+    calls = 0
+
+    def slow_update(day: str, change: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        result = real_update(day, change)
+        if calls == 2:  # The charge's write outlasts the call's allowance.
+            time.sleep(0.4)
+        return result
+
+    gate._store.update = slow_update  # noqa: SLF001
+    sent: list[int] = []
+
+    with pytest.raises(gates.ProviderRequestGuardError, match="allowance ran out"):
+        gate.dispatch("playbook", {"model": "x/y"}, 0.3, lambda: sent.append(1))
+
+    assert sent == []
+    assert real_update("x", lambda _c: None).calls == {"playbook": 0}

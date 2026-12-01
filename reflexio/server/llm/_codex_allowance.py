@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import queue
 import signal
@@ -89,7 +90,12 @@ def remaining_percent(result: Any) -> float | None:
         if window is None:
             continue
         value = window.get("usedPercent") if isinstance(window, dict) else None
-        if isinstance(value, bool) or not isinstance(value, int | float):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or value < 0
+        ):
             return None
         used.append(float(value))
     if not used:

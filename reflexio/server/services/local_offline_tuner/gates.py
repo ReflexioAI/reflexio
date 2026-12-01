@@ -591,13 +591,21 @@ class LocalTunerGates:
             # From here the lock is released with the call's provider permit:
             # when an isolated worker or native process outlives a timeout,
             # the permit (and this lock) are held until it actually exits.
-            handed_off = on_current_provider_slot_retired(release)
             remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # The ledger write itself outlasted the allowance: not sent,
+                # so not counted.
+                self._refund(tuner)
+                raise ProviderRequestGuardError(
+                    "the call's allowance ran out before it was sent; "
+                    "the model call was not made"
+                )
+            handed_off = on_current_provider_slot_retired(release)
             # The physical dispatch takes the remainder when it can, so the
             # time spent waiting here is not given to the provider again.
             within = getattr(send, "within", None)
             try:
-                response = within(max(remaining, 0.001)) if callable(within) else send()
+                response = within(remaining) if callable(within) else send()
             except Exception as exc:
                 self._pause_on_rate_limit(exc)
                 raise
@@ -625,12 +633,29 @@ class LocalTunerGates:
             refusal = self._ledger_refusal(current, tuner, cap, now)
             if refusal is not None:
                 raise LocalTunerGateClosedError(refusal)
+            # The ledger lock can take a while: activity is read again here.
+            if self._require_idle and _user_active(self._storage, self._clock()):
+                raise LocalTunerGateClosedError("user_active")
             sendable()
             calls = dict(current.calls) if current.day == day else {}
             calls[tuner] = calls.get(tuner, 0) + 1
             return GateLedger(day=day, calls=calls, paused_until=current.paused_until)
 
         self._store.update(day, charge)
+
+    def _refund(self, tuner: str) -> None:
+        day = _utc_day(self._clock())
+
+        def refund(current: GateLedger) -> GateLedger | None:
+            count = current.calls.get(tuner, 0)
+            if current.day != day or count <= 0:
+                return None
+            calls = {**current.calls, tuner: count - 1}
+            return GateLedger(
+                day=current.day, calls=calls, paused_until=current.paused_until
+            )
+
+        self._store.update(day, refund)
 
     def _pause_on_rate_limit(self, exc: BaseException) -> None:
         from reflexio.server.services.offline_tuner.open_world.analyst import (
