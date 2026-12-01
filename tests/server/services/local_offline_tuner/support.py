@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import litellm
 import pytest
@@ -42,12 +43,14 @@ from reflexio.models.config_schema import (
     EMBEDDING_DIMENSIONS,
     APIKeyConfig,
     LLMConfig,
+    OpenAIConfig,
     SearchMode,
 )
 from reflexio.server.api_endpoints.request_context import RequestContext
 from reflexio.server.llm._native_model_ref import ENV_NATIVE_MODEL
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.services.configurator.configurator import DefaultConfigurator
+from reflexio.server.services.local_offline_tuner import gates
 from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
 from reflexio.server.services.offline_tuner.exposure_receipts import (
     ExposureReceiptIssuer,
@@ -78,6 +81,29 @@ PROVIDER_KEYS = (
 )
 
 
+#: Codex allowance a host-CLI test reports unless it sets its own.
+CODEX_ALLOWANCE_LEFT = 80.0
+
+
+def idle_clock() -> float:
+    """A clock past the idle window of every request a test just seeded.
+
+    Scheduled turns run only after ``gates.IDLE_SECONDS`` without a request,
+    and seeding writes requests stamped "now". The gates read this clock; the
+    freeze keeps the real one, so the evidence is unchanged.
+    """
+    return time.time() + gates.IDLE_SECONDS + 60
+
+
+def report_codex_allowance(
+    monkeypatch: pytest.MonkeyPatch, remaining: float | None
+) -> None:
+    """Answer the gates' Codex allowance read without launching a CLI."""
+    monkeypatch.setattr(
+        gates, "read_codex_remaining_percent", lambda _route, **_kwargs: remaining
+    )
+
+
 def refuse_network(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("the local tuner opened a network connection")
@@ -92,6 +118,7 @@ def host_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, host: str) -> str:
     for name in PROVIDER_KEYS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(ENV_NATIVE_MODEL, model)
+    report_codex_allowance(monkeypatch, CODEX_ALLOWANCE_LEFT)
     set_home(monkeypatch, tmp_path / "home")
     for binary in ("claude", "codex", "opencode"):
         stub_executable(tmp_path / "bin", binary)
@@ -215,6 +242,54 @@ def local_context(
         storage.llm_client, "get_embedding", lambda *_a, **_k: list(EMBEDDING)
     )
     return context
+
+
+#: The routes every local-tuner property is held on: each host CLI on its
+#: subscription login, and an API-key provider.
+ROUTES = (
+    "local-cli/claude-code",
+    "local-cli/codex",
+    "local-cli/opencode",
+    "gpt-4o-2024-08-06",
+)
+
+
+def route_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    contexts: list[Any],
+    route: str,
+    *,
+    prefix: str,
+    enabled: bool = True,
+) -> tuple[Any, list[str]]:
+    """A local org on ``route``: a host CLI on a subscription login, or an API key.
+
+    Returns:
+        tuple[Any, list[str]]: The context and the list every faked physical
+        dispatch appends its model to.
+    """
+    refuse_network(monkeypatch)
+    if route.startswith("local-cli/"):
+        model = host_cli(monkeypatch, tmp_path, route.removeprefix("local-cli/"))
+        api_keys, provider = None, "local-cli"
+    else:
+        for name in PROVIDER_KEYS:
+            monkeypatch.delenv(name, raising=False)
+        model = route
+        api_keys = APIKeyConfig(openai=OpenAIConfig(api_key="test-key"))
+        provider = "openai"
+    context = local_context(
+        tmp_path,
+        monkeypatch,
+        f"{prefix}-{uuid4().hex}",
+        generation_model=model,
+        api_key_config=api_keys,
+        enabled=enabled,
+    )
+    contexts.append(context)
+    dispatched = fake_dispatch(monkeypatch, model=model, provider=provider, now=0)
+    return context, dispatched
 
 
 def _served(storage: SQLiteStorage, query: str) -> list[UserPlaybook]:

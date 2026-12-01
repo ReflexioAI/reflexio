@@ -11,11 +11,17 @@ Each tick, in order:
 
 1. **The switch.** The saved switch is read first; when it is off, or cannot
    be read, no tuner step runs -- no queue read, no model call.
-2. **Tuner steps.** ``LOCAL_TUNER_STEPS`` is an ordered list. Each step is
+2. **Tuner steps, in turn order.** Each step in ``LOCAL_TUNER_STEPS`` is
    offered its turn until one starts an attempt, so a tick admits at most one
-   model-calling attempt. Steps run through the runner, whose admission lock
-   and attempt lease also keep out the run-now route and other processes; the
-   scheduler adds no lock of its own and bypasses none.
+   model-calling attempt. The tuners alternate: the step that started the
+   previous attempt goes last, and among the rest the one with the bigger
+   backlog goes first (``turn_order``). Steps run through the runner, whose
+   admission lock and attempt lease also keep out the run-now route and other
+   processes, and whose calls go through the spending gates
+   (``gates.LocalTunerGates``: one tuner model call in flight per dataset,
+   a daily cap per tuner, no call until claude-smart has been idle 30
+   minutes, a five-hour pause after a provider rate limit, a Codex allowance
+   floor). The scheduler adds no lock of its own and bypasses none.
 3. **History retention.** Runs every tick, switch on or off, because it
    makes no model call. Terminal open-world job graphs older than
    ``LOCAL_TUNER_HISTORY_RETENTION_SECONDS`` are deleted unless something
@@ -65,34 +71,72 @@ class LocalTunerStep:
     """One tuner the scheduler offers a turn.
 
     Attributes:
-        name (str): Stable label for logs and tick results.
-        run (Callable[[Any, Callable[[], bool]], runner.LocalTunerTickResult]):
-            Takes one turn for ``(context, stop_requested)`` through the
-            runner's admission, and returns what it did; a refusal is a
-            result, not an exception. The runner reads its own clock at
-            freeze time, so the frozen instant and the UTC day its progress
-            record is charged to agree. ``stop_requested`` must reach the
-            runner's pre-dispatch check, so a stopping scheduler starts no
-            further model call.
+        name (str): Stable label for logs and tick results; also the name the
+            gates charge this tuner's calls to.
+        run (Callable[[Any, Callable[[], bool], Callable[[], float]], runner.LocalTunerTickResult]):
+            Takes one turn for ``(context, stop_requested, clock)`` through
+            the runner's admission, and returns what it did; a refusal is a
+            result, not an exception. Every model call it makes must go
+            through ``gates.LocalTunerGates.dispatch`` with
+            ``require_idle=True`` and ``clock``. The runner reads its own
+            clock at freeze time, so the frozen instant and the UTC day its
+            progress record is charged to agree. ``stop_requested`` must reach
+            the runner's admission and pre-dispatch checks, so a stopping
+            scheduler freezes nothing and starts no further model call.
+        backlog (Callable[[Any], int]): How much work the tuner has left
+            today for ``context``; orders the turns.
     """
 
     name: str
-    run: Callable[[Any, Callable[[], bool]], runner.LocalTunerTickResult]
+    run: Callable[
+        [Any, Callable[[], bool], Callable[[], float]], runner.LocalTunerTickResult
+    ]
+    backlog: Callable[[Any], int]
 
 
 def _playbook_turn(
-    context: Any, stop_requested: Callable[[], bool]
+    context: Any, stop_requested: Callable[[], bool], clock: Callable[[], float]
 ) -> runner.LocalTunerTickResult:
     return runner.run_local_offline_tuner_once(
-        context, tuner="playbook", stop_requested=stop_requested
+        context, tuner="playbook", stop_requested=stop_requested, clock=clock
     )
 
 
-#: The tuners in the order a tick offers them a turn. A new tuner (the profile
-#: tuner) is appended here.
+#: The tuners a tick offers a turn, in declaration order for ties. A new tuner
+#: (the profile tuner) is appended here.
 LOCAL_TUNER_STEPS: tuple[LocalTunerStep, ...] = (
-    LocalTunerStep(name="playbook", run=_playbook_turn),
+    LocalTunerStep(
+        name=runner.PLAYBOOK_TUNER,
+        run=_playbook_turn,
+        backlog=runner.playbook_backlog,
+    ),
 )
+
+
+def turn_order(
+    steps: Sequence[LocalTunerStep],
+    backlogs: Sequence[int],
+    last_started: str | None,
+) -> tuple[LocalTunerStep, ...]:
+    """The order a tick offers the tuners their turn.
+
+    The tuners alternate: the one that started the previous attempt goes
+    last. Among the others the bigger backlog goes first, and declaration
+    order breaks ties.
+
+    Args:
+        steps (Sequence[LocalTunerStep]): The tuners, in declaration order.
+        backlogs (Sequence[int]): Each step's backlog, aligned with ``steps``.
+        last_started (str | None): The step that started the previous attempt.
+
+    Returns:
+        tuple[LocalTunerStep, ...]: The steps in turn order.
+    """
+    ranked = sorted(
+        range(len(steps)),
+        key=lambda i: (steps[i].name == last_started, -backlogs[i], i),
+    )
+    return tuple(steps[i] for i in ranked)
 
 
 def started_attempt(result: runner.LocalTunerTickResult) -> bool:
@@ -173,6 +217,7 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
         self._context_provider = context_provider
         self._steps = tuple(steps)
         self._clock = clock
+        self._last_started: str | None = None
 
     def tick(self) -> LocalSchedulerTick:
         """Run one tick: the switch-gated attempt unit, then retention.
@@ -194,11 +239,12 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
         try:
             context = self._context_provider()
             enabled = runner.offline_tuner_enabled(context)
-            for step in self._steps if enabled else ():
+            for step in self._ordered(context) if enabled else ():
                 unit = step.name
-                result = step.run(context, self._stop_event.is_set)
+                result = step.run(context, self._stop_event.is_set, self._clock)
                 taken.append((step.name, result))
                 if started_attempt(result):
+                    self._last_started = step.name
                     break
         except Exception as exc:
             report_background_failure(
@@ -221,6 +267,13 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
             retained=retained,
             failed=tuple(failed),
         )
+
+    def _ordered(self, context: Any) -> tuple[LocalTunerStep, ...]:
+        """This tick's turn order; a lone tuner needs no backlog read."""
+        if len(self._steps) < 2:
+            return self._steps
+        backlogs = [step.backlog(context) for step in self._steps]
+        return turn_order(self._steps, backlogs, self._last_started)
 
     def _retain(self, context: Any, *, now: int, failed: list[str]) -> int | None:
         retention_scope = f"local-tuner-retention:{self._org_id}"
@@ -300,4 +353,5 @@ __all__ = [
     "retain_local_tuner_history",
     "start_local_offline_tuner_scheduler",
     "started_attempt",
+    "turn_order",
 ]

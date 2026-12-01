@@ -584,15 +584,18 @@ def create_app(  # noqa: C901
                             "bootstrap context is unavailable",
                             exc_info=True,
                         )
-                    # Mounted with the local routes: the offline tuners' daily
-                    # turn and history retention. Each tick reads the saved
-                    # switch first, so this costs nothing while it is off.
+                # The offline tuners' daily turn and history retention, for
+                # the one dataset a local app binds at launch. A custom
+                # request-scoped org resolver leaves the lifespan only a
+                # fallback org, which is not authority to tune or delete
+                # history, so such an app starts no scheduler.
+                if capabilities is None and local_org_id is not None:
                     from reflexio.server.services.local_offline_tuner.scheduler import (
                         start_local_offline_tuner_scheduler,
                     )
 
                     local_tuner_scheduler = start_local_offline_tuner_scheduler(
-                        bootstrap_org_id
+                        local_org_id
                     )
             if capabilities is not None:
                 ctx = (

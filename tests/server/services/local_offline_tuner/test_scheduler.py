@@ -59,22 +59,26 @@ def _context(*, enabled: bool = True, storage: Any = None) -> Any:
 
 
 class _Step:
-    def __init__(self, name: str, result: Any) -> None:
+    def __init__(self, name: str, result: Any, *, backlog: int = 1) -> None:
         self.name = name
         self.result = result
+        self.backlog = backlog
         self.calls: list[tuple[Any, int]] = []
 
     def __call__(
-        self, context: Any, stop_requested: Any
+        self, context: Any, stop_requested: Any, clock: Any
     ) -> runner.LocalTunerTickResult:
         self.calls.append(context)
         self.stop_requested = stop_requested
+        self.clock = clock
         if isinstance(self.result, BaseException):
             raise self.result
         return self.result
 
     def step(self) -> scheduler.LocalTunerStep:
-        return scheduler.LocalTunerStep(name=self.name, run=self)
+        return scheduler.LocalTunerStep(
+            name=self.name, run=self, backlog=lambda _context: self.backlog
+        )
 
 
 @pytest.fixture
@@ -276,12 +280,15 @@ def test_the_playbook_step_lets_the_runner_read_the_freeze_clock(
     monkeypatch.setattr(runner, "run_local_offline_tuner_once", run_once)
     stop = lambda: False  # noqa: E731
 
+    clock = lambda: float(NOW)  # noqa: E731
+
     (playbook,) = scheduler.LOCAL_TUNER_STEPS
-    playbook.run(_context(), stop)
+    playbook.run(_context(), stop, clock)
 
     # No instant from the tick: the freeze samples its own clock after the
     # embedding preflight, on the same UTC day its progress record is charged.
-    assert seen == [{"tuner": "playbook", "stop_requested": stop}]
+    # The tick's clock reaches only the spending gates.
+    assert seen == [{"tuner": "playbook", "stop_requested": stop, "clock": clock}]
 
 
 def test_a_stop_requested_during_the_dispatch_checks_still_blocks_the_call() -> None:
@@ -296,11 +303,101 @@ def test_a_stop_requested_during_the_dispatch_checks_still_blocks_the_call() -> 
             return SimpleNamespace(phase="open", active_policy=PROFILE_AUTHORING_POLICY)
 
     dispatched: list[bool] = []
+    storage = _Authority()
+    gates = runner.LocalTunerGates(
+        storage, org_id="local-stop", require_idle=False, clock=lambda: float(NOW)
+    )
     hook = runner._dispatch_only_while_enabled(  # noqa: SLF001
-        _Switch(True), _Authority(), lambda: stopping
+        _Switch(True), storage, gates, lambda: stopping
     )
 
     with pytest.raises(runner.ProviderRequestGuardError, match="stopping"):
-        hook({}, 1.0, lambda: dispatched.append(True))
+        hook({"model": "provider/model"}, 1.0, lambda: dispatched.append(True))
 
     assert dispatched == []
+    assert gates.ledger().calls == {}, "a refused call was charged"
+
+
+def test_the_tuner_with_the_bigger_backlog_goes_first() -> None:
+    small = _Step("small", EMPTY, backlog=1)
+    big = _Step("big", EMPTY, backlog=5)
+
+    tick = _scheduler(_context(), small, big).tick()
+
+    assert [name for name, _ in tick.steps] == ["big", "small"]
+
+
+def test_the_tuners_alternate_after_a_started_attempt() -> None:
+    small = _Step("small", FROZEN, backlog=1)
+    big = _Step("big", FROZEN, backlog=5)
+    tuner = _scheduler(_context(), small, big)
+
+    turns = [tuner.tick().steps[0][0] for _ in range(4)]
+
+    # The bigger backlog starts; then each tick hands the turn to the other.
+    assert turns == ["big", "small", "big", "small"]
+
+
+def test_a_refused_turn_does_not_count_as_the_last_started() -> None:
+    small = _Step("small", REFUSED, backlog=1)
+    big = _Step("big", REFUSED, backlog=5)
+    tuner = _scheduler(_context(), small, big)
+
+    tuner.tick()
+
+    assert [name for name, _ in tuner.tick().steps] == ["big", "small"]
+
+
+def test_turn_order_breaks_ties_by_declaration_order() -> None:
+    first = _Step("first", EMPTY).step()
+    second = _Step("second", EMPTY).step()
+
+    assert scheduler.turn_order([first, second], [3, 3], None) == (first, second)
+    assert scheduler.turn_order([first, second], [3, 3], "first") == (
+        second,
+        first,
+    )
+
+
+def test_a_lone_tuner_reads_no_backlog() -> None:
+    def unreadable(_context: Any) -> int:
+        raise AssertionError("a lone tuner's backlog was read")
+
+    lone = scheduler.LocalTunerStep(
+        name="playbook", run=_Step("playbook", EMPTY), backlog=unreadable
+    )
+    tuner = scheduler.LocalOfflineTunerScheduler(
+        org_id="local", context_provider=_context, steps=[lone], clock=lambda: NOW
+    )
+
+    assert tuner.tick().failed == ()
+
+
+def test_the_hooks_own_reads_spend_the_calls_allowance() -> None:
+    import time
+
+    from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
+
+    class _SlowAuthority:
+        reads = 0
+
+        def read_learning_policy_authority(self) -> Any:
+            self.reads += 1
+            if self.reads == 1:
+                time.sleep(0.3)  # The hook's first read outlasts the allowance.
+            return SimpleNamespace(phase="open", active_policy=PROFILE_AUTHORING_POLICY)
+
+    storage = _SlowAuthority()
+    gates = runner.LocalTunerGates(
+        storage, org_id="local-deadline", require_idle=False, clock=lambda: float(NOW)
+    )
+    hook = runner._dispatch_only_while_enabled(  # noqa: SLF001
+        _Switch(True), storage, gates, None
+    )
+    dispatched: list[bool] = []
+
+    with pytest.raises(runner.ProviderRequestGuardError):
+        hook({"model": "provider/model"}, 0.2, lambda: dispatched.append(True))
+
+    assert dispatched == []
+    assert gates.ledger().calls == {}

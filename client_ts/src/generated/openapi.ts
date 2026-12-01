@@ -2527,7 +2527,9 @@ export interface paths {
          *         HTTPException: 409 with ``code`` ``offline_tuner_disabled``,
          *             ``attempt_already_running``, ``needs_embeddings``,
          *             ``tuner_not_composed``, ``evidence_not_eligible``,
-         *             ``admission_timed_out`` or ``learning_held``.
+         *             ``admission_timed_out``, ``learning_held``, or a spending gate's
+         *             ``daily_cap_reached``, ``rate_limit_paused``,
+         *             ``codex_allowance_low`` or ``codex_allowance_unknown``.
          */
         post: operations["run_offline_tuner_api_offline_tuner_run_post"];
         delete?: never;
@@ -4275,7 +4277,9 @@ export interface components {
          *
          *     ``code`` is one of ``offline_tuner_disabled``, ``attempt_already_running``,
          *     ``needs_embeddings``, ``tuner_not_composed``, ``evidence_not_eligible``,
-         *     ``admission_timed_out`` or ``learning_held``.
+         *     ``admission_timed_out``, ``learning_held``, ``daily_cap_reached``,
+         *     ``rate_limit_paused``, ``codex_allowance_low`` or
+         *     ``codex_allowance_unknown``.
          */
         OfflineTunerRefusalDetail: {
             /** Code */

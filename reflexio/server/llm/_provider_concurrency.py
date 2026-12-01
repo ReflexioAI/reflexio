@@ -100,6 +100,7 @@ class _ProviderLease:
         self._started = time.monotonic()
         self._caller_finished: float | None = None
         self._outcome = "success"
+        self._on_retired: list[Callable[[], None]] = []
 
     def retain(self) -> Callable[[], None]:
         with self._lock:
@@ -110,14 +111,29 @@ class _ProviderLease:
 
     def release(self) -> None:
         retirement = None
+        retired: list[Callable[[], None]] = []
         with self._lock:
             self._references -= 1
             if self._references == 0:
                 self._release()
+                retired, self._on_retired = self._on_retired, []
                 if self._caller_finished is not None:
                     retirement = time.monotonic() - self._caller_finished
         if retirement is not None:
             _record_duration(retirement, phase="retirement", outcome=self._outcome)
+        for callback in retired:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - one listener must not strand others
+                logger.exception("Provider permit retirement listener failed")
+
+    def on_retired(self, callback: Callable[[], None]) -> None:
+        """Run ``callback`` once this permit is fully released (now, if it is)."""
+        with self._lock:
+            if self._references > 0:
+                self._on_retired.append(callback)
+                return
+        callback()
 
     def finish(self, outcome: str) -> None:
         """Finish the caller while retained workers still own their permits."""
@@ -149,6 +165,28 @@ def retain_current_provider_slot() -> Callable[[], None]:
     """Transfer worker ownership before leaving its caller's admission scope."""
     lease = _current_provider_lease.get()
     return lease.retain() if lease is not None else lambda: None
+
+
+def on_current_provider_slot_retired(callback: Callable[[], None]) -> bool:
+    """Run ``callback`` when the current call's permit is physically retired.
+
+    The permit outlives the caller while an isolated worker or native process
+    still runs (``retain_current_provider_slot``); ``callback`` runs once the
+    last such owner releases it, so a resource tied to it is held exactly as
+    long as the physical call.
+
+    Args:
+        callback (Callable[[], None]): Run once, on the releasing thread.
+
+    Returns:
+        bool: False when no permit is current (an uncapped provider); the
+        caller then owns ``callback`` itself.
+    """
+    lease = _current_provider_lease.get()
+    if lease is None:
+        return False
+    lease.on_retired(callback)
+    return True
 
 
 def _registered_custom_provider(model: str) -> str | None:

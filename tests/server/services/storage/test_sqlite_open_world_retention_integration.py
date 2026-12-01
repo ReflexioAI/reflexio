@@ -27,6 +27,7 @@ from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 from tests.server.services.local_offline_tuner.support import (
     fake_dispatch,
     host_cli,
+    idle_clock,
     local_context,
     refuse_network,
     seed_served_playbook,
@@ -72,7 +73,7 @@ def published(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     )
     seed_served_playbook(context.storage)
     fake_dispatch(monkeypatch, model=model, provider="local-cli", now=0)
-    tick = runner.run_local_offline_tuner_once(context)
+    tick = runner.run_local_offline_tuner_once(context, clock=idle_clock)
     assert tick.outcome == "published", tick
     yield context.storage, tick.job_id
     context.storage.conn.close()
@@ -359,3 +360,25 @@ def test_a_kept_sweep_record_stops_naming_a_deleted_job(storage: Any) -> None:
         "SELECT outcome, job_id FROM open_world_sweep_progress"
     ).fetchall()
     assert (row["outcome"], row["job_id"]) == ("attempt_error", None)
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "user_playbook_publication_claims",
+        "user_playbook_publication_staging",
+        "user_playbook_publication_results",
+    ],
+)
+def test_the_job_graph_cascade_seeks_each_publication_table_by_job(
+    storage: Any, table: str
+) -> None:
+    # The lookup SQLite runs for ON DELETE CASCADE from a deleted job.
+    plan = storage.conn.execute(
+        f"EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE job_id = ?",  # noqa: S608
+        (1,),
+    ).fetchall()
+
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "USING" in details and "INDEX" in details, details
+    assert "SCAN" not in details, details

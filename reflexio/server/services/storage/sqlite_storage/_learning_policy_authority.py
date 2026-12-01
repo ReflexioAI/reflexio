@@ -68,14 +68,29 @@ def _owned_identifier(name: str) -> str:
 def _check_upgrade_schema(
     conn: sqlite3.Connection, contract: dict[str, Any]
 ) -> tuple[bool, bool, list[dict[str, Any]]]:
-    from ._ddl import VEC_PENDING_DDL
+    from ._ddl import (
+        PUBLICATION_JOB_ID_INDEXES,
+        VEC_PENDING_DDL,
+        publication_job_id_index_ddl,
+    )
     from ._extraction_stream import CURSOR_WINDOW_INDEX_DDL, CURSOR_WINDOW_INDEX_NAME
 
     expected = contract["catalog"]
-    # The authority, the optional index and the vector-pending table may coexist.
-    # Read one more row so no addition can hide an unsupported trailing catalog
-    # object.
-    observed = _catalog(conn, len(expected) + 4)
+    # The authority, the optional index, the vector-pending table and the
+    # publication job-id indexes may coexist. Read one more row so no addition
+    # can hide an unsupported trailing catalog object.
+    job_id_indexes = [
+        {
+            "type": "index",
+            "name": name,
+            "table": table,
+            "sql": publication_job_id_index_ddl(name, table).replace(
+                " IF NOT EXISTS", "", 1
+            ),
+        }
+        for name, table in PUBLICATION_JOB_ID_INDEXES
+    ]
+    observed = _catalog(conn, len(expected) + 4 + len(job_id_indexes))
     window_index = {
         "type": "index",
         "name": CURSOR_WINDOW_INDEX_NAME,
@@ -107,7 +122,8 @@ def _check_upgrade_schema(
     historical_objects = [
         row
         for row in observed
-        if row not in authority_objects and row not in (window_index, vec_pending)
+        if row not in authority_objects
+        and row not in (window_index, vec_pending, *job_id_indexes)
     ]
     if historical_objects != expected:
         raise _upgrade_refused("unsupported historical schema")

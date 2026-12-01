@@ -22,8 +22,10 @@ from .._ddl import (
     _TERMINAL_OUTCOME_CHECK,
     _TERMINAL_OUTCOME_LITERALS,
     PROVISIONAL_STAGING_COLUMNS,
+    PUBLICATION_JOB_ID_INDEXES,
     PUBLICATION_RESULTS_DDL,
     VEC_PENDING_DDL,
+    publication_job_id_index_ddl,
 )
 from .._row_mappers import _json_loads
 from .._search_ranking import _UNICODE_LEXICAL_INDEX_VERSION
@@ -102,6 +104,19 @@ class SQLiteSchemaMigrationsMixin:
     def _create_vec_pending_table(self) -> None:
         with self._lock:
             self.conn.execute(VEC_PENDING_DDL)
+            self.conn.commit()
+
+    def _index_publication_job_ids(self) -> None:
+        """Index ``job_id`` on the three publication tables keyed by kind first.
+
+        Their primary keys are ``(optimizer_kind, job_id)``, so the
+        ``ON DELETE CASCADE`` lookup by ``job_id`` alone -- every job graph
+        history retention deletes -- scanned each table while holding the
+        writer lock.
+        """
+        with self._lock:
+            for name, table in PUBLICATION_JOB_ID_INDEXES:
+                self.conn.execute(publication_job_id_index_ddl(name, table))
             self.conn.commit()
 
     def _repair_pending_vectors(self) -> None:
