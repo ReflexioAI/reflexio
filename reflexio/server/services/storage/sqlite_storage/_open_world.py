@@ -476,21 +476,25 @@ spent AS MATERIALIZED (
       AND substr(progress.outcome, 1, length(:evidence_prefix)) = :evidence_prefix
       AND progress.attempt_count < :attempt_cap
 ),
--- Sessions with activity since the earliest such attempt. An older request
--- can become new evidence once its evaluation delay elapses. Requests created
--- after an attempt are new activity at their actual creation time.
+-- Inactivity starts at the last request for the user/session. Restrict the
+-- scan to requests that can affect an attempt under this delay.
+latest_requests AS MATERIALIZED (
+    SELECT later.session_id, later.user_id, max(unixepoch(later.created_at)) AS last_request_at
+    FROM requests AS later
+    WHERE unixepoch(later.created_at)
+          > (SELECT min(spent.attempted_at) FROM spent) - :lookback
+    GROUP BY later.session_id, later.user_id
+),
 active AS MATERIALIZED (
     SELECT activity.session_id, activity.user_id,
            max(activity.at_epoch) AS last_epoch
     FROM (
-        SELECT later.session_id, later.user_id,
-               CASE WHEN unixepoch(later.created_at) + :lookback <= :now
-                    THEN unixepoch(later.created_at) + :lookback
-                    ELSE unixepoch(later.created_at)
+        SELECT latest.session_id, latest.user_id,
+               CASE WHEN latest.last_request_at + :lookback <= :now
+                    THEN latest.last_request_at + :lookback
+                    ELSE latest.last_request_at
                END AS at_epoch
-        FROM requests AS later
-        WHERE unixepoch(later.created_at)
-              > (SELECT min(spent.attempted_at) FROM spent) - :lookback
+        FROM latest_requests AS latest
         UNION ALL
         SELECT outcome.session_id, outcome.user_id, outcome.created_at
         FROM session_outcomes AS outcome

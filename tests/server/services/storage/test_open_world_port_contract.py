@@ -492,6 +492,9 @@ def test_unevaluated_activity_cannot_spend_a_retry_early(port_harness, monkeypat
     )
     port_harness.age_progress(playbook_id, seconds=400)
     created = _attempted_at(port_harness, playbook_id) - 1
+    port_harness.seed_request(
+        session_id=session, user_id=_USER, at_epoch=created - 1000
+    )
     port_harness.seed_request(session_id=session, user_id=_USER, at_epoch=created)
 
     port_harness.clock_value = float(created + delay - 1)
