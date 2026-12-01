@@ -32,6 +32,9 @@ _ISOLATED_STARTUP_ENV = (
     "REFLEXIO_SEARCH_JUDGE_API_KEY",
     "REFLEXIO_RERANK_ENABLED",
     "REFLEXIO_RERANK_DEVICE",
+    # Route quota tests reset counters; they must own an in-memory backend
+    # rather than a developer's shared one.
+    "RATELIMIT_STORAGE_URL",
 )
 _OSS_TEST_POLLUTING_ENV_VARS = (
     "DEPLOYMENT_MODE",
