@@ -423,9 +423,6 @@ def test_live_holders_keep_capacity_until_their_work_finishes(monkeypatch):
 def test_direct_provider_policy_rejects_the_retired_selector(monkeypatch, legacy):
     monkeypatch.setenv("REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS", legacy)
     monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", "16")
-    monkeypatch.setattr(
-        pc, "_provider_capacity_policy", resolve_provider_capacity_policy
-    )
     with (
         pytest.raises(
             ValueError, match="REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS"

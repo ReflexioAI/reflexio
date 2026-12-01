@@ -24,6 +24,7 @@ import pytest
         "legacy_attributes",
         "provider_capacity",
         "provider_capacity_standalone",
+        "provider_capacity_uncapped",
         "provider_capacity_invalid",
         "reload",
     ],

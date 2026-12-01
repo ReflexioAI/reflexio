@@ -24,6 +24,7 @@ import litellm
 from reflexio.server._provider_capacity import (
     provider_capacity_policy as _provider_capacity_policy,
 )
+from reflexio.server._provider_capacity import resolve_provider_capacity_policy
 from reflexio.server.llm.call_deadline import remaining_call_time
 from reflexio.server.operational_metrics import record_health
 
@@ -247,7 +248,7 @@ def _provider_slot(provider: str | None, *, max_wait: float | None) -> Iterator[
     search_runtime.checkpoint()
     remaining_call_time()
     if provider is None:
-        _provider_capacity_policy()
+        resolve_provider_capacity_policy()
         token = _current_provider_lease.set(None)
         try:
             remaining_call_time()
