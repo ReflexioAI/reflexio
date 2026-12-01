@@ -359,8 +359,9 @@ def test_live_extraction_provider_returns_canned_items(tmp_path):
     stages: list[str] = []
 
     def completion(**params: Any) -> Any:
-        if _offered_procedural_stage(params) is not None:
-            stages.append("procedural")
+        stage = _offered_procedural_stage(params)
+        if stage is not None:
+            stages.append(stage)
             return _procedural_stage_response(params)
         stages.append("profile")
         return profile_turn
@@ -391,7 +392,12 @@ def test_live_extraction_provider_returns_canned_items(tmp_path):
         profiles, playbooks = provider(case)
 
     # Reader, compiler and reviewer run once each, then the profile extractor.
-    assert stages == ["procedural", "procedural", "procedural", "profile"]
+    assert stages == [
+        "record_observation",
+        "create_procedure",
+        "review_result",
+        "profile",
+    ]
     # Both halves of the extraction returned the scripted items as lists.
     assert isinstance(profiles, list)
     assert isinstance(playbooks, list)
