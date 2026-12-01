@@ -300,3 +300,64 @@ def test_child_startup_reduces_provider_io_without_a_second_budget(monkeypatch):
     assert original["timeout"] == 10
     native.assert_called_once_with(None, results, 103.0)
     assert results.put.call_args.args[0][0] == "ok"
+
+
+def _empty_until(completion, *, alive):
+    """A worker that never answers: every queue read waits out its timeout."""
+    completion.worker.is_alive.return_value = alive
+    completion.worker.exitcode = None if alive else -9
+
+    def empty(*, timeout):
+        completion.clock.now += timeout
+        raise queue.Empty
+
+    completion.queue.get.side_effect = empty
+
+
+def test_hard_timeout_is_classified_and_located_at_its_own_raise(completion):
+    """A worker still running at the deadline is a hard timeout, not ``Empty``.
+
+    The polling read's ``queue.Empty`` is how the parent notices the deadline,
+    not why the call failed. Chaining the timeout to it made the durable
+    worker log and store ``cause=Empty at=multiprocessing/queues.py``
+    (prod 2026-12-01, four playbook parks after MiniMax 240s timeouts).
+    """
+    from reflexio.server.llm.failure import Transient, classify_llm_failure
+    from reflexio.server.services.durable_learning.worker import (
+        exception_locator,
+        root_cause,
+    )
+
+    _empty_until(completion, alive=True)
+    with (
+        call_deadline.model_deadline(1000.03),
+        pytest.raises(generation.LiteLLMClientError) as caught,
+    ):
+        completion.client.generate_response("synthetic")
+    exc = caught.value
+    assert classify_llm_failure(exc, consult_breaker=False) == Transient(timed_out=True)
+    assert isinstance(root_cause(exc), generation.LLMHardTimeoutError)
+    where = exception_locator(exc)
+    assert "queues.py" not in where
+    assert where.startswith("llm/_litellm_text_generation.py:")
+
+
+@pytest.mark.parametrize("deadline_passed", [False, True])
+def test_dead_worker_failure_is_not_attributed_to_queue_empty(
+    completion, deadline_passed
+):
+    """A worker that died without a result reports that, not the empty read."""
+    from reflexio.server.services.durable_learning.worker import (
+        exception_locator,
+        root_cause,
+    )
+
+    _empty_until(completion, alive=False)
+    if deadline_passed:
+        completion.clock.startup = 0.05
+    with pytest.raises(generation.LiteLLMClientError) as caught:
+        completion.client._completion_with_hard_timeout({"model": "gpt-4o"}, 0.03)
+    exc = caught.value
+    assert "exited without returning a result" in str(exc)
+    assert not isinstance(root_cause(exc), queue.Empty)
+    assert "queues.py" not in exception_locator(exc)
