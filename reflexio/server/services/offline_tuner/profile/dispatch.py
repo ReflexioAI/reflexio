@@ -33,7 +33,9 @@ Call sequence for one selected input:
    refusal before any answer (``refused_before_answer``: a rate limit, an
    overloaded provider, an open breaker or a full local cap),
    which releases the reservation with ``release_profile_tuning_reservation``
-   so a later run tries the input again. A timeout, a lost connection, a
+   so a later run tries the input again. It is judged from the one physical
+   call's own failure, never from the walk's final error, which a later rung
+   or a vetoed retry can replace. A timeout, a lost connection, a
    server error or an "unavailable" (LiteLLM reports some upstream 500s as
    503) may have reached the model, and a failure after an answer
    arrived did, so those stay ``failed``.
@@ -426,6 +428,9 @@ def dispatch_profile_tuning(
 
     dispatched = False
     answered = False
+    #: How the one physical call failed. Release is decided from it, never from
+    #: the walk's final error: a later rung or retry can replace the evidence.
+    sent_failure: BaseException | None = None
     observed_model: str | None = None
 
     def observe(provenance: ModelProvenance) -> None:
@@ -439,7 +444,7 @@ def dispatch_profile_tuning(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
     ) -> Any:
         # Never alters the request: refuses before the provider, or sends it.
-        nonlocal dispatched
+        nonlocal dispatched, sent_failure
         del params, hard_timeout
         if dispatched:
             raise ProviderRequestGuardError(
@@ -450,7 +455,11 @@ def dispatch_profile_tuning(
                 "profile tuning was switched off or stopped; the call was not made"
             )
         dispatched = True
-        return dispatch()
+        try:
+            return dispatch()
+        except BaseException as failure:
+            sent_failure = failure
+            raise
 
     served_model: str | None = None
     vector: list[float] | None = None
@@ -491,15 +500,17 @@ def dispatch_profile_tuning(
             if vector is None:
                 raise EmbeddingUnavailableError("No embedding for the correction")
     except Exception as exc:  # noqa: BLE001 - settle the reservation, isolate the input
-        if not answered and refused_before_answer(exc):
+        evidence = sent_failure if dispatched else exc
+        if not answered and evidence is not None and refused_before_answer(evidence):
             # Retry later: the provider said no before reading the request.
+            released = store.release_profile_tuning_reservation(selected)
             logger.log(
                 TUNER_OUTCOME_LOG_LEVEL,
-                "event=profile_tuner_released packet=%s error_class=%s",
+                "event=profile_tuner_released packet=%s error_class=%s released=%s",
                 packet.packet_id,
-                type(exc).__name__,
+                type(evidence).__name__,
+                released,
             )
-            released = store.release_profile_tuning_reservation(selected)
             return ProfileTuningDispatchResult("released", saved=released)
         if not dispatched:
             # The provider was never reached: switched off, stopped, or the
@@ -523,9 +534,24 @@ def dispatch_profile_tuning(
         outcome = "failed"
         vector = None
     # Settled once, outside the handler: a store failure is not a model failure.
-    saved = store.finish_profile_tuning(
-        selected, outcome, embedding=vector, served_model=served_model
-    )
+    try:
+        saved = store.finish_profile_tuning(
+            selected, outcome, embedding=vector, served_model=served_model
+        )
+    except ValueError as exc:
+        if isinstance(outcome, str):
+            raise
+        # The store rejected the correction (a vector of the wrong size, say):
+        # settle it failed rather than leave the packet reserved for good.
+        logger.warning(
+            "event=profile_tuner_correction_rejected packet=%s error_class=%s",
+            packet.packet_id,
+            type(exc).__name__,
+        )
+        outcome = "failed"
+        saved = store.finish_profile_tuning(
+            selected, outcome, served_model=served_model
+        )
     label: DispatchOutcome = outcome if isinstance(outcome, str) else "repair"
     return ProfileTuningDispatchResult(label, None, served_model, saved)
 

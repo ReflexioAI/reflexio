@@ -51,6 +51,9 @@ from reflexio.server.services.offline_tuner.profile.records import (
     ProfileTuningInput,
 )
 from reflexio.server.services.offline_tuner.profile.store import ProfileTuningStore
+from reflexio.server.services.storage import (
+    sqlite_storage as sqlite_storage_module,
+)
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 from reflexio.server.services.storage.sqlite_storage import (
     _profile_tuning as profile_tuning_module,
@@ -984,8 +987,22 @@ def _user_rows(storage: SQLiteStorage) -> int:
     ).fetchone()[0]
 
 
+@pytest.fixture
+def clear_waiting(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """Set once a user clear has met a live send hold and starts waiting."""
+    waiting = threading.Event()
+    wait = sqlite_storage_module.wait_for_profile_tuning_send
+
+    def observed(until: float) -> None:
+        waiting.set()
+        wait(until)
+
+    monkeypatch.setattr(sqlite_storage_module, "wait_for_profile_tuning_send", observed)
+    return waiting
+
+
 def test_user_clear_waits_for_an_admitted_send(
-    world: World, storage: SQLiteStorage
+    world: World, storage: SQLiteStorage, clear_waiting: threading.Event
 ) -> None:
     """A clear that starts after the send was admitted is ordered after it."""
     selected = world.load()
@@ -995,7 +1012,8 @@ def test_user_clear_waits_for_an_admitted_send(
         with ThreadPoolExecutor(max_workers=1) as pool:
             with _admitted_send(storage, selected):
                 clear = pool.submit(other.clear_user_data, USER)
-                time.sleep(0.5)
+                # The clear reached the hold check and is waiting on it.
+                assert clear_waiting.wait(timeout=30)
                 # The transport hands the request to its worker only now.
                 assert not clear.done()
                 assert _user_rows(storage) == 3
@@ -1132,7 +1150,10 @@ def test_profile_consolidated_across_sources_keeps_its_original_anchors(
 
 @pytest.mark.parametrize("change", ["evidence-deleted", "profile-deleted"])
 def test_send_hold_outlives_its_attempt(
-    world: World, storage: SQLiteStorage, change: str
+    world: World,
+    storage: SQLiteStorage,
+    change: str,
+    clear_waiting: threading.Event,
 ) -> None:
     """Invalidating or deleting the attempt does not end the upload."""
     selected = world.load()
@@ -1155,7 +1176,7 @@ def test_send_hold_outlives_its_attempt(
                     world.erase()
                 storage.conn.rollback()
                 clear = pool.submit(other.clear_user_data, USER)
-                time.sleep(0.5)
+                assert clear_waiting.wait(timeout=30)
                 assert not clear.done()
             clear.result(timeout=30)
     finally:

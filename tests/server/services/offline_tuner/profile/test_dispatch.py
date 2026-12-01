@@ -16,6 +16,7 @@ import reflexio.provider_bootstrap  # noqa: F401
 
 # isort: split
 
+import contextlib
 import json
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -35,7 +36,9 @@ from litellm.exceptions import (
 )
 
 from reflexio.models.api_schema.domain.entities import UserProfile
+from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm._provider_concurrency import ProviderCapSaturatedError
+from reflexio.server.llm.completion_io import _completion_io
 from reflexio.server.llm.compute_admission import admit_external_compute
 from reflexio.server.llm.litellm_client import (
     LiteLLMClient,
@@ -532,6 +535,85 @@ def test_an_ambiguous_provider_failure_stays_terminal(h: Harness, kind: str) -> 
     assert h.store.released == []
     assert h.store.finished == [
         {"outcome": "failed", "embedding": None, "served_model": None}
+    ]
+
+
+class _WalkingClient:
+    """A client whose walk sends ``first`` and then tries one more attempt.
+
+    The walk's final error is built from the second attempt alone, the way
+    a fallback or credential-retry rung reports it, so the first physical
+    call's failure is not in its chain.
+    """
+
+    def __init__(self, first: BaseException, second: str) -> None:
+        self.first, self.second, self.sent = first, second, 0
+
+    def generate_chat_response_with_provenance(self, *_: Any, **__: Any) -> Any:
+        hook = _completion_io.get()
+        assert hook is not None
+
+        def send() -> Any:
+            self.sent += 1
+            raise self.first
+
+        # The walk moves on to its next attempt.
+        with contextlib.suppress(BaseException):
+            hook({}, 1.0, send)
+        if self.second == "cap-saturated":
+            raise LiteLLMClientError("walk exhausted") from ProviderCapSaturatedError(
+                "no permit"
+            )
+        try:
+            hook({}, 1.0, send)
+        except ProviderRequestGuardError as vetoed:
+            raise vetoed from None
+        raise AssertionError("the dispatcher sends one physical call")
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "released"),
+    [
+        # A sent request timed out; the next rung found the cap full.
+        ("timeout", "cap-saturated", False),
+        # The only request sent was refused; its credential retry was vetoed.
+        ("rate-limit", "credential-retry", True),
+        ("timeout", "credential-retry", False),
+    ],
+)
+def test_release_is_decided_by_the_physical_call(
+    h: Harness, first: str, second: str, released: bool
+) -> None:
+    client = _WalkingClient(_refusal(first, h.route), second)
+    h.client = client  # type: ignore[assignment]
+
+    result = h.run()
+
+    assert client.sent == 1
+    assert result.outcome == ("released" if released else "failed")
+    assert bool(h.store.released) is released
+
+
+def test_a_correction_the_store_rejects_is_settled_failed(h: Harness) -> None:
+    """A wrong-size vector must not leave the packet reserved forever."""
+    h.replies.append(_repair())
+    rejected: list[Any] = []
+    finish = h.store.finish_profile_tuning
+
+    def strict_finish(selected: Any, outcome: Any, **kwargs: Any) -> bool:
+        if not isinstance(outcome, str):
+            rejected.append(outcome)
+            raise ValueError("Profile tuner correction requires a 4-dim embedding")
+        return finish(selected, outcome, **kwargs)
+
+    h.store.finish_profile_tuning = strict_finish  # type: ignore[method-assign]
+
+    result = h.run()
+
+    assert len(rejected) == 1
+    assert (result.outcome, result.served_model) == ("failed", h.route.served)
+    assert h.store.finished == [
+        {"outcome": "failed", "embedding": None, "served_model": h.route.served}
     ]
 
 
