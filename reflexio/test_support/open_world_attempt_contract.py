@@ -1101,9 +1101,9 @@ class OpenWorldAttemptContract:
     # ------------------------------------------------------------------ I4
 
     def test_a_prepare_replay_returns_the_stored_row(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        _harness, attempt = accepted_attempt
         binding = _binding(attempt)
 
         replayed = attempt.storage.prepare_open_world_invocation(
@@ -1117,9 +1117,9 @@ class OpenWorldAttemptContract:
         assert replayed.state == "completed", "a replay never resets a completion"
 
     def test_other_bytes_for_a_question_are_refused(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         binding = _binding(attempt)
         before = port_harness.attempt_rows(attempt.job_id)
 
@@ -1190,9 +1190,9 @@ class OpenWorldAttemptContract:
         )
 
     def test_a_completion_is_written_once_and_is_immutable(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        _harness, attempt = accepted_attempt
         binding = _binding(attempt)
         row = _load(attempt, binding)
         storage = attempt.storage
@@ -1225,9 +1225,9 @@ class OpenWorldAttemptContract:
     # ------------------------------------------------------------------ I6
 
     def test_the_attempt_context_is_a_singleton_and_drift_raises(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         storage = attempt.storage
         bundle = attempt.frozen.bundle
         context, authority = attempt.store.bind_context(bundle, attempt.claim)
@@ -1285,8 +1285,10 @@ class OpenWorldAttemptContract:
 
     # ------------------------------------------------------------------ I7
 
-    def test_one_artifact_per_job_and_kind(self, port_harness: AttemptHarness) -> None:
-        attempt = _accepted(port_harness)
+    def test_one_artifact_per_job_and_kind(
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
+    ) -> None:
+        port_harness, attempt = accepted_attempt
         memo = attempt.read(_MEMO)
         assert memo is not None
         content = json.loads(memo.content_json)
@@ -1300,9 +1302,9 @@ class OpenWorldAttemptContract:
         assert port_harness.attempt_rows(attempt.job_id).artifacts == 4
 
     def test_a_read_rechecks_the_stored_digest(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         port_harness.corrupt_artifact_digest(attempt.job_id, _CANDIDATE, "0" * 64)
 
         with pytest.raises(OptimizationArtifactIntegrityError):
@@ -1328,9 +1330,9 @@ class OpenWorldAttemptContract:
             attempt.write(_DECISION, attempt.payload(_DECISION))
 
     def test_a_failed_jobs_decision_is_not_readable(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        _harness, attempt = accepted_attempt
         assert attempt.storage.advance_playbook_optimization_stage(
             attempt.job_id,
             attempt.claim.fence,
@@ -1540,9 +1542,9 @@ class OpenWorldAttemptContract:
     # ------------------------------------------------------------- clearing
 
     def test_clearing_a_user_deletes_their_analyst_calls(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         assert port_harness.attempt_rows(attempt.job_id).invocations == _SESSIONS + 1
 
         attempt.storage.clear_user_data(attempt.owner)
