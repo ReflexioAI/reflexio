@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -344,3 +345,61 @@ def test_the_call_lock_is_held_until_the_provider_permit_retires(
 
     worker[0]()  # The worker exits and releases its permit.
     second.dispatch("profile", {"model": "x/y"}, 0.05, lambda: None)
+
+
+@pytest.mark.parametrize(
+    ("content", "pauses"),
+    [
+        ('{"base_resp": {"status_code": 1039, "status_msg": "x"}}', True),
+        (
+            '{"analysis": "the API returned base_resp.status_code = 1002 often"}',
+            False,
+        ),
+        ('{"base_resp": {"status_code": "1002"}}', False),
+        ('{"base_resp": {"status_code": 0}}', False),
+        ("not json base_resp 1002", False),
+    ],
+)
+def test_only_a_whole_envelope_reply_pauses(
+    tmp_path: Path, content: str, pauses: bool
+) -> None:
+    gate = _gates(_storage(tmp_path))
+    reply = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+    )
+
+    gate.dispatch("playbook", {"model": "x/y"}, 1.0, lambda: reply)
+
+    assert (gate.ledger().paused_until > 0) is pauses
+
+
+def test_the_provider_gets_only_the_allowance_left_after_the_gates(
+    tmp_path: Path,
+) -> None:
+    from reflexio.server.llm.completion_io import PhysicalDispatch
+
+    seen: list[float] = []
+
+    def physical(_client: Any, _params: Any, hard_timeout: float) -> str:
+        seen.append(hard_timeout)
+        return "ok"
+
+    def slow_probe(_route: str) -> float | None:
+        time.sleep(0.3)
+        return 90.0
+
+    gate = gates.LocalTunerGates(
+        _storage(tmp_path),
+        org_id="local",
+        require_idle=False,
+        clock=lambda: NOW,
+        codex_allowance=slow_probe,
+    )
+    params = {"model": "local-cli/codex"}
+
+    gate.dispatch(
+        "playbook", params, 5.0, PhysicalDispatch(physical, None, params, 5.0)
+    )
+
+    assert len(seen) == 1
+    assert seen[0] <= 5.0 - 0.3

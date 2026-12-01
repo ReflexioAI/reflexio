@@ -525,6 +525,9 @@ def begin_local_playbook_attempt(
             return LocalTunerStart(outcome=OUTCOME_QUEUE_EMPTY)
         playbook_id = queued[0].playbook_id
         _refuse_if_gate_closed(gates, model, include_allowance=True)
+        # The allowance read can take a while: the cheap gates again, so a
+        # user who came back meanwhile costs no probe and no turn.
+        _refuse_if_gate_closed(gates, model, include_allowance=False)
         # Before the probe: it can call the embedding provider.
         _refuse_if_stopping(stop_requested)
         try:
@@ -546,7 +549,9 @@ def begin_local_playbook_attempt(
         # and a seal in that window must not be followed by a new attempt.
         if not _learning_open(storage):
             raise LocalTunerRefusedError("learning_held")
-        # Last, before the durable write that spends the playbook's turn.
+        # Last, before the durable write that spends the playbook's turn: the
+        # probe can take a while too.
+        _refuse_if_gate_closed(gates, model, include_allowance=False)
         _refuse_if_stopping(stop_requested)
         try:
             freeze = driver.freeze_open_world_attempt(

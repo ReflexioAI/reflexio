@@ -32,6 +32,39 @@ def completion_io_scope(callback: CompletionIO) -> Iterator[None]:
         _completion_io.reset(token)
 
 
+class PhysicalDispatch[Client]:
+    """The unchanged physical call a hook may send, whole or within less time.
+
+    Calling it sends the request with its own ``hard_timeout``. ``within``
+    sends the same request with a SHORTER bound (never a longer one), for a
+    hook that spent part of the call's allowance before sending. Neither
+    alters the request parameters.
+    """
+
+    __slots__ = ("_client", "_hard_timeout", "_method", "_params")
+
+    def __init__(
+        self,
+        method: Callable[[Client, dict[str, Any], float], Any],
+        client: Client,
+        params: dict[str, Any],
+        hard_timeout: float,
+    ) -> None:
+        self._method = method
+        self._client = client
+        self._params = params
+        self._hard_timeout = hard_timeout
+
+    def __call__(self) -> Any:
+        return self._method(self._client, self._params, self._hard_timeout)
+
+    def within(self, seconds: float) -> Any:
+        """Send with ``min(hard_timeout, seconds)`` as the bound."""
+        return self._method(
+            self._client, self._params, min(self._hard_timeout, max(0.0, seconds))
+        )
+
+
 def intercept_completion_io[Client](
     method: Callable[[Client, dict[str, Any], float], Any],
 ) -> Callable[[Client, dict[str, Any], float], Any]:
@@ -45,7 +78,7 @@ def intercept_completion_io[Client](
         if params.get("reflexio_private_provider_io"):
             require_no_completion_io_hook()
         return callback(
-            params, hard_timeout, lambda: method(self, params, hard_timeout)
+            params, hard_timeout, PhysicalDispatch(method, self, params, hard_timeout)
         )
 
     return completion

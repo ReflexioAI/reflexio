@@ -1458,6 +1458,8 @@ _RATE_LIMIT_HTTP_STATUS_PATTERN = re.compile(
 _MINIMAX_BASE_RESP_RATE_LIMIT_PATTERN = re.compile(
     r"base_resp.{0,160}?(?<![0-9])(?:1002|1039)(?![0-9])", re.IGNORECASE | re.DOTALL
 )
+#: The same two codes, for a reply body read as structured JSON.
+_BASE_RESP_RATE_LIMIT_CODES = frozenset({1002, 1039})
 #: First backoff, in seconds.
 _RATE_LIMIT_BACKOFF_BASE_SECONDS = 2.0
 #: Ceiling on ONE sleep. Beyond this a longer single sleep buys nothing the
@@ -1516,19 +1518,31 @@ def _names_a_rate_limit(link: BaseException) -> bool:
     )
 
 
-def text_carries_rate_limit_envelope(text: str) -> bool:
-    """Whether a reply body is a provider rate-limit envelope (``base_resp``).
+def reply_is_rate_limit_envelope(text: str) -> bool:
+    """Whether a whole reply body IS a provider rate-limit envelope.
 
-    The same narrow pattern ``rate_limit_evidence`` reads from a failure, for
-    a caller that sees the body before the parser does. Nothing is kept.
+    Structural, not a substring scan: the body must parse as a JSON object
+    whose top-level ``base_resp.status_code`` is a documented rate-limit code
+    (the codes ``_MINIMAX_BASE_RESP_RATE_LIMIT_PATTERN`` names). Generated
+    text that merely quotes such an envelope does not match. Nothing is kept.
 
     Args:
         text (str): The reply body.
 
     Returns:
-        bool: True when the body carries a ``base_resp`` rate-limit code.
+        bool: True when the body is a rate-limit envelope.
     """
-    return bool(_MINIMAX_BASE_RESP_RATE_LIMIT_PATTERN.search(text))
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return False
+    envelope = body.get("base_resp") if isinstance(body, dict) else None
+    code = envelope.get("status_code") if isinstance(envelope, dict) else None
+    return (
+        isinstance(code, int)
+        and not isinstance(code, bool)
+        and code in _BASE_RESP_RATE_LIMIT_CODES
+    )
 
 
 def _carries_base_resp_limit(link: BaseException) -> bool:

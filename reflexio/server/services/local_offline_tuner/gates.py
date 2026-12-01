@@ -336,20 +336,21 @@ def _shared_call_lock(key: str) -> threading.Lock:
 def _reply_carries_rate_limit(response: Any) -> bool:
     """Whether a returned completion is a provider rate-limit envelope.
 
-    Some providers (MiniMax's ``base_resp``) answer a rate limit inside an
-    otherwise successful body, which only the parser notices, after this
-    call has released its lock. Read with the analyst's own narrow pattern;
-    the body is never logged or kept.
+    Some providers answer a rate limit as an otherwise successful body whose
+    whole content is a ``base_resp`` envelope, which only the parser would
+    notice, after this call has released its lock. Read structurally
+    (``reply_is_rate_limit_envelope``), so generated text that quotes such an
+    envelope does not pause anything; the body is never logged or kept.
     """
     from reflexio.server.services.offline_tuner.open_world.analyst import (
-        text_carries_rate_limit_envelope,
+        reply_is_rate_limit_envelope,
     )
 
     try:
         content = response.choices[0].message.content
     except (AttributeError, IndexError, KeyError, TypeError):
         return False
-    return isinstance(content, str) and text_carries_rate_limit_envelope(content)
+    return isinstance(content, str) and reply_is_rate_limit_envelope(content)
 
 
 def _user_active(storage: Any, now: float) -> bool:
@@ -575,8 +576,12 @@ class LocalTunerGates:
             # when an isolated worker or native process outlives a timeout,
             # the permit (and this lock) are held until it actually exits.
             handed_off = on_current_provider_slot_retired(release)
+            remaining = deadline - time.monotonic()
+            # The physical dispatch takes the remainder when it can, so the
+            # time spent waiting here is not given to the provider again.
+            within = getattr(send, "within", None)
             try:
-                response = send()
+                response = within(max(remaining, 0.001)) if callable(within) else send()
             except Exception as exc:
                 self._pause_on_rate_limit(exc)
                 raise

@@ -353,3 +353,66 @@ def test_the_real_allowance_reader_is_used_when_none_is_injected(
     assert gate.admission_refusal("playbook", "local-cli/codex") == (
         "codex_allowance_low"
     )
+
+
+def test_a_user_returning_during_the_allowance_read_costs_no_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any]
+) -> None:
+    route = "local-cli/codex"
+    context, dispatched, audit = _audited(tmp_path, monkeypatch, contexts, route)
+    seed_served_playbook(context.storage)
+
+    def user_returns(read_route: str) -> float | None:
+        context.storage.add_request(
+            Request(
+                request_id="during-probe",
+                user_id="local-owner",
+                session_id="live-session",
+                created_at=int(idle_clock()),
+            )
+        )
+        return audit.read_allowance(read_route)
+
+    monkeypatch.setattr(gates, "read_codex_remaining_percent", user_returns)
+    probes: list[Any] = []
+    monkeypatch.setattr(
+        context.storage.llm_client,
+        "get_embedding",
+        lambda *a, **_k: probes.append(a) or [1.0],
+    )
+
+    assert _tick(context).refused == "user_active"
+    assert probes == [], "the embedding probe ran after the user came back"
+    assert dispatched == []
+    assert context.storage.list_open_world_sweep_progress(limit=10) == ()
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_user_returning_during_the_embedding_probe_costs_no_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any], route: str
+) -> None:
+    context, dispatched, _audit = _audited(tmp_path, monkeypatch, contexts, route)
+    seed_served_playbook(context.storage)
+    real_embedding = context.storage.llm_client.get_embedding
+
+    def probe_then_user_returns(*args: Any, **kwargs: Any) -> Any:
+        context.storage.add_request(
+            Request(
+                request_id="during-embedding-probe",
+                user_id="local-owner",
+                session_id="live-session",
+                created_at=int(idle_clock()),
+            )
+        )
+        return real_embedding(*args, **kwargs)
+
+    monkeypatch.setattr(
+        context.storage.llm_client, "get_embedding", probe_then_user_returns
+    )
+
+    assert _tick(context).refused == "user_active"
+    assert dispatched == []
+    assert context.storage.list_open_world_sweep_progress(limit=10) == ()
+    assert (
+        context.storage.load_in_flight_open_world_attempt(now=int(time.time())) is None
+    )
