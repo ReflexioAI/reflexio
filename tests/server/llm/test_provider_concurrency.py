@@ -1,9 +1,9 @@
-import runpy
 import time
 
 import pytest
 
 import reflexio.server.llm._provider_concurrency as pc
+from reflexio.server._provider_capacity import resolve_provider_capacity_policy
 
 
 @pytest.mark.parametrize(
@@ -26,10 +26,10 @@ def test_provider_capacity_policy(
     monkeypatch.setenv(
         "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", legacy_overrides
     )
-    get_semaphore = runpy.run_path(pc.__file__)["_get_semaphore"]
+    default, overrides = resolve_provider_capacity_policy()
     assert (
         tuple(
-            get_semaphore(provider)._value
+            overrides.get(provider, default)
             for provider in ("openai", "zai", "anthropic", "default")
         )
         == expected
@@ -59,7 +59,7 @@ def test_combined_provider_capacity_rejects_invalid_or_conflicting_values(
         "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", legacy_overrides
     )
     with pytest.raises(ValueError, match=error) as failure:
-        runpy.run_path(pc.__file__)["_get_semaphore"]("openai")
+        resolve_provider_capacity_policy()
     assert "private-label" not in str(failure.value)
 
 
@@ -418,7 +418,7 @@ def test_direct_provider_policy_rejects_the_retired_selector(monkeypatch, legacy
     with pytest.raises(
         ValueError, match="REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS"
     ) as failure:
-        runpy.run_path(pc.__file__)["_get_semaphore"]("openai")
+        resolve_provider_capacity_policy()
     assert "every resolved provider" in str(failure.value)
     assert "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES" in str(failure.value)
     assert "private-provider-list" not in str(failure.value)

@@ -12,21 +12,17 @@ import reflexio.provider_bootstrap  # noqa: F401
 # isort: split
 
 import logging
-import os
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import cache
 from typing import TYPE_CHECKING
 
 import litellm
 
-from reflexio.removed_env import reject_removed_env
-from reflexio.server.env_utils import env_str
+from reflexio.server import _runtime_provider_capacity as _provider_capacity_policy
 from reflexio.server.llm.call_deadline import remaining_call_time
-from reflexio.server.llm.llm_utils import positive_int_env
 from reflexio.server.operational_metrics import record_health
 
 if TYPE_CHECKING:
@@ -34,7 +30,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MAX_CONCURRENCY = 8
 # Admission wait is also clamped by the caller's remaining deadline.
 _ACQUIRE_TIMEOUT_SECONDS = 30.0
 
@@ -56,64 +51,6 @@ class ProviderCapSaturatedError(Exception):
         self.first_parsed_provenance = first_parsed_provenance
         # The provider route whose breaker this saturation counted against.
         self.circuit_route: str | None = None
-
-
-def _parse_per_provider_cap(raw: str, *, strict: bool) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for pair in raw.split(","):
-        provider, _, value = pair.partition("=")
-        provider = provider.strip()
-        if strict and provider in out:
-            raise ValueError(
-                "REFLEXIO_LLM_PROVIDER_CAPACITY requires unique provider names"
-            )
-        try:
-            n = int(value.strip())
-        except ValueError:
-            n = 0
-        if provider and n > 0:
-            out[provider] = n
-        elif strict:
-            raise ValueError(
-                "REFLEXIO_LLM_PROVIDER_CAPACITY requires positive provider capacities"
-            )
-    return out
-
-
-@cache
-def _provider_capacity_policy() -> tuple[int, dict[str, int]]:
-    """Capture the policy on first admission, after normal runtime env loading."""
-    reject_removed_env(os.environ, canonical="REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY")
-    policy = env_str("REFLEXIO_LLM_PROVIDER_CAPACITY")
-    legacy_default = positive_int_env(
-        "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY, logger
-    )
-    legacy_pairs = env_str("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES")
-    legacy_overrides = _parse_per_provider_cap(legacy_pairs, strict=False)
-    if not policy:
-        return legacy_default, legacy_overrides
-
-    default, separator, pairs = policy.partition(",")
-    try:
-        capacity = int(default)
-    except ValueError:
-        capacity = 0
-    if capacity <= 0:
-        raise ValueError(
-            "REFLEXIO_LLM_PROVIDER_CAPACITY requires a positive default capacity"
-        )
-    overrides = _parse_per_provider_cap(pairs, strict=True) if separator else {}
-    if env_str("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY") and legacy_default != capacity:
-        raise ValueError(
-            "REFLEXIO_LLM_PROVIDER_CAPACITY conflicts with "
-            "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY"
-        )
-    if legacy_pairs and legacy_overrides != overrides:
-        raise ValueError(
-            "REFLEXIO_LLM_PROVIDER_CAPACITY conflicts with "
-            "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES"
-        )
-    return capacity, overrides
 
 
 def _max_concurrency_for_provider(provider: str) -> int:
@@ -263,10 +200,11 @@ def _provider_key(model: str) -> str | None:
 
 
 def _get_semaphore(provider: str) -> threading.BoundedSemaphore:
+    capacity = _max_concurrency_for_provider(provider)
     with _registry_lock:
         sem = _semaphores.get(provider)
         if sem is None:
-            sem = threading.BoundedSemaphore(_max_concurrency_for_provider(provider))
+            sem = threading.BoundedSemaphore(capacity)
             _semaphores[provider] = sem
         return sem
 

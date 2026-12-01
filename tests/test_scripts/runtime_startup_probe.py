@@ -202,10 +202,26 @@ elif mode == "provider_capacity":
     assert "REFLEXIO_LLM_PROVIDER_CAPACITY" not in os.environ
     assert not calls
     runtime.initialize_server_runtime()
-    assert _provider_concurrency._get_semaphore("openai")._value == 2
     os.environ["REFLEXIO_LLM_PROVIDER_CAPACITY"] = "32,zai=4"
-    # New providers keep the policy captured for the first semaphore.
+    # Provider limits belong to the successful runtime startup snapshot.
+    assert _provider_concurrency._get_semaphore("openai")._value == 2
     assert _provider_concurrency._get_semaphore("zai")._value == 16
+elif mode == "provider_capacity_invalid":
+    import reflexio.server as runtime
+
+    os.environ["REFLEXIO_LLM_PROVIDER_CAPACITY"] = "16,openai=0"
+    try:
+        runtime.initialize_server_runtime()
+    except ValueError as error:
+        assert "positive provider capacities" in str(error)
+        assert runtime._runtime_state is None
+    else:
+        raise AssertionError("Invalid capacity must prevent startup")
+    os.environ["REFLEXIO_LLM_PROVIDER_CAPACITY"] = "16,openai=2"
+    runtime.initialize_server_runtime()
+    from reflexio.server.llm import _provider_concurrency
+
+    assert _provider_concurrency._get_semaphore("openai")._value == 2
 elif mode == "reload":
     import importlib
 

@@ -23,6 +23,7 @@ import pytest
         "logging_retry",
         "legacy_attributes",
         "provider_capacity",
+        "provider_capacity_invalid",
         "reload",
     ],
 )
