@@ -75,9 +75,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
-from reflexio.server.llm._provider_concurrency import (
-    on_current_provider_slot_retired,
-)
 from reflexio.server.llm.call_deadline import model_deadline
 from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.services.durable_learning.learning_admission import (
@@ -915,6 +912,11 @@ class SQLiteProfileTuningMixin:
                 finish()
 
         def admit() -> None:
+            # Imported here: loading SQLite storage must not load providers.
+            from reflexio.server.llm._provider_concurrency import (
+                on_current_provider_slot_retired,
+            )
+
             if outer is not None:
                 outer()
             with hold.lock:
