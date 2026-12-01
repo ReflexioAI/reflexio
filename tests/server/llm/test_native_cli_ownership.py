@@ -1417,9 +1417,72 @@ def test_invalid_native_launch_retires_without_holding_capacity(
         admission.provider_slot("openai/gpt-4o"),
         pytest.raises(Exception, match="embedded null byte"),
     ):
-        client._completion_with_hard_timeout(params, 5)
+        # A harness backstop only; a cold spawn worker alone can use ~5 s.
+        client._completion_with_hard_timeout(params, 30)
     assert released.wait(3), "Rejected input retained provider admission"
-    assert brokers and all(process.returncode == 0 for process in brokers)
+    # The worker rejects it before dispatch: no launch owner is ever started.
+    assert brokers == []
+
+
+@pytest.mark.parametrize("invalid_field", ["argv", "env", "cwd"])
+def test_launch_owner_rejects_invalid_strings_before_popen(
+    monkeypatch, tmp_path, invalid_field
+):
+    """The owner keeps its own check for a request that bypassed the worker."""
+    from reflexio.server.llm import _native_cli_process as process_module
+
+    def never_launch(*_args, **_kwargs):
+        raise AssertionError("invalid launch reached Popen")
+
+    monkeypatch.setattr(process_module.subprocess, "Popen", never_launch)
+    kwargs: dict[str, Any] = {"timeout": 5, "env": {}, "cwd": str(tmp_path)}
+    argv = [sys.executable, "-c", "pass"]
+    if invalid_field == "argv":
+        argv[-1] += "\x00"
+    elif invalid_field == "env":
+        kwargs["env"] = {"INVALID_NATIVE_TEST": "nul\x00value"}
+    else:
+        kwargs["cwd"] = "nul\x00directory"
+    execution = process_module._NativeExecution()
+    request = {"argv": argv, "kwargs": kwargs, "deadline": time.monotonic() + 5}
+    with pytest.raises(ValueError, match="embedded null byte"):
+        process_module._run(request, tmp_path, execution)
+    assert execution.exit_confirmed and execution.process is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows encodes lone surrogates")
+def test_launch_owner_rejects_unencodable_strings_before_popen(monkeypatch, tmp_path):
+    """Popen's encoding failure must not happen after ownership turns uncertain."""
+    from reflexio.server.llm import _native_cli_process as process_module
+
+    def never_launch(*_args, **_kwargs):
+        raise AssertionError("unencodable launch reached Popen")
+
+    monkeypatch.setattr(process_module.subprocess, "Popen", never_launch)
+    execution = process_module._NativeExecution()
+    request = {
+        "argv": [sys.executable, "-c", "pass", "lone\ud800surrogate"],
+        "kwargs": {"timeout": 5, "env": {}, "cwd": str(tmp_path)},
+        "deadline": time.monotonic() + 5,
+    }
+    with pytest.raises(UnicodeEncodeError):
+        process_module._run(request, tmp_path, execution)
+    assert execution.exit_confirmed and execution.process is None
+
+
+def test_launch_string_check_does_not_depend_on_filesystem_encoding(monkeypatch):
+    """A worker in an ASCII locale must still pass text its owner can encode."""
+    from reflexio.server.llm import _native_cli_process as process_module
+
+    def ascii_only(value):
+        return os.fspath(value).encode("ascii")
+
+    monkeypatch.setattr(process_module.os, "fsencode", ascii_only)
+    process_module.reject_invalid_launch_strings(
+        ["cli", "café"], "répertoire", {"PROMPT": "naïve"}
+    )
+    with pytest.raises(ValueError, match="embedded null byte"):
+        process_module.reject_invalid_launch_strings([b"cli\x00"])
 
 
 class NativeProbeAnswer(BaseModel):
