@@ -543,8 +543,6 @@ def begin_local_playbook_attempt(
                 exc,
             )
             raise LocalTunerRefusedError("needs_embeddings") from exc
-        if admission_deadline is not None and time.monotonic() >= admission_deadline:
-            raise LocalTunerRefusedError("admission_timed_out")
         # Again, right before the durable write: the probe can take a while,
         # and a seal in that window must not be followed by a new attempt.
         if not _learning_open(storage):
@@ -553,6 +551,10 @@ def begin_local_playbook_attempt(
         # probe can take a while too.
         _refuse_if_gate_closed(gates, model, include_allowance=False)
         _refuse_if_stopping(stop_requested)
+        # After every blocking read, so a slow one cannot carry the freeze
+        # past the request's deadline.
+        if admission_deadline is not None and time.monotonic() >= admission_deadline:
+            raise LocalTunerRefusedError("admission_timed_out")
         try:
             freeze = driver.freeze_open_world_attempt(
                 org_id=org_id,

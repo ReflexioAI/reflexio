@@ -562,16 +562,21 @@ class LocalTunerGates:
             refusal = self._fast_refusal(tuner, model, provider)
             if refusal is not None:
                 raise LocalTunerGateClosedError(refusal)
-            if stop_requested is not None and stop_requested():
-                raise ProviderRequestGuardError(
-                    "the tuner's caller is stopping; the model call was not made"
-                )
-            if time.monotonic() >= deadline:
-                raise ProviderRequestGuardError(
-                    "the call's allowance ran out before it was sent; "
-                    "the model call was not made"
-                )
-            self._charge(tuner, model, provider)
+
+            def sendable() -> None:
+                if stop_requested is not None and stop_requested():
+                    raise ProviderRequestGuardError(
+                        "the tuner's caller is stopping; the model call was not made"
+                    )
+                if time.monotonic() >= deadline:
+                    raise ProviderRequestGuardError(
+                        "the call's allowance ran out before it was sent; "
+                        "the model call was not made"
+                    )
+
+            # Checked last, inside the ledger write: a stop or an expired
+            # allowance there refuses the call and leaves it uncharged.
+            self._charge(tuner, model, provider, sendable)
             # From here the lock is released with the call's provider permit:
             # when an isolated worker or native process outlives a timeout,
             # the permit (and this lock) are held until it actually exits.
@@ -592,7 +597,13 @@ class LocalTunerGates:
             if not handed_off:
                 release()
 
-    def _charge(self, tuner: str, model: str | None, provider: Any) -> None:
+    def _charge(
+        self,
+        tuner: str,
+        model: str | None,
+        provider: Any,
+        sendable: Callable[[], None],
+    ) -> None:
         now = self._clock()
         day = _utc_day(now)
         cap = daily_call_cap(model, provider)
@@ -603,6 +614,7 @@ class LocalTunerGates:
             refusal = self._ledger_refusal(current, tuner, cap, now)
             if refusal is not None:
                 raise LocalTunerGateClosedError(refusal)
+            sendable()
             calls = dict(current.calls) if current.day == day else {}
             calls[tuner] = calls.get(tuner, 0) + 1
             return GateLedger(day=day, calls=calls, paused_until=current.paused_until)

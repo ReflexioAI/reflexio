@@ -28,10 +28,12 @@ means. Nothing here logs or returns account identifiers.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -93,6 +95,20 @@ def remaining_percent(result: Any) -> float | None:
     if not used:
         return None
     return min(100.0, max(0.0, 100.0 - max(used)))
+
+
+def _stop(process: subprocess.Popen[str]) -> None:
+    """Kill the app server and everything in its group, then reap it."""
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        process.kill()
+    process.wait(timeout=5)
+    for stream in (process.stdin, process.stdout):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
 
 
 def _read_lines(stream: Any, lines: queue.Queue[str | None]) -> None:
@@ -182,6 +198,9 @@ def read_codex_remaining_percent(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                # Its own process group, so cleanup reaches any child that
+                # inherited stdout and the reader always sees end of file.
+                start_new_session=os.name != "nt",
             )
             try:
                 lines: queue.Queue[str | None] = queue.Queue()
@@ -198,8 +217,7 @@ def read_codex_remaining_percent(
                 stdin.flush()
                 result = _await_result(lines, deadline)
             finally:
-                process.kill()
-                process.wait(timeout=5)
+                _stop(process)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.warning(
             "event=codex_allowance_unreadable error_class=%s", type(exc).__name__
