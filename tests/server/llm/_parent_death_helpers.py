@@ -121,5 +121,8 @@ def main() -> None:
         # A retired call hits its hard timeout while the launcher lives on.
         budget = 5 if mode == "worker-child-retired" else 120
         generation._run_isolated_completion(params, time.monotonic() + budget)
-    finally:
-        print("completion returned before the launching process was killed")
+    except Exception as exc:  # noqa: BLE001 - reported to the test's log
+        print(f"completion failed: {type(exc).__name__}", flush=True)
+    print("CALL RETIRED", flush=True)
+    # Stay alive, so only the call's own retirement can stop its processes.
+    time.sleep(300)

@@ -115,6 +115,8 @@ def bind_worker_to_parent(launcher: int | None = None) -> None:
             os.killpg(0, signal.SIGKILL)
         if job is not None:
             _terminate_job(job)
+        elif os.name == "nt":
+            _taskkill_tree(os.getpid())  # Ends this worker too.
         os._exit(1)
 
     sentinel = parent.sentinel
@@ -155,6 +157,24 @@ def run_bound_to_parent(launcher: int | None, target: Any, *args: Any) -> None:
     target(*args)
 
 
+def _taskkill_tree(pid: int) -> None:
+    """Windows without a job: end ``pid`` and the children it started.
+
+    TerminateProcess does not end children: "When the system is terminating
+    a process, it does not terminate any child processes".
+    """
+    taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32")
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(  # noqa: S603 - fixed system tool, numeric pid
+            [str(taskkill / "taskkill.exe"), "/F", "/T", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+
+
 def kill_process_tree(process: subprocess.Popen[Any]) -> bool:
     """Kill a child started by ``popen_tree_options`` and all its descendants.
 
@@ -166,18 +186,7 @@ def kill_process_tree(process: subprocess.Popen[Any]) -> bool:
         # The job still holds descendants whose own parent already exited.
         confirmed = _terminate_other_job_members(_owner_job, last_resort=False)
     elif os.name == "nt":
-        # TerminateProcess does not end children: "When the system is
-        # terminating a process, it does not terminate any child processes".
-        taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32")
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(  # noqa: S603 - fixed system tool, numeric pid
-                [str(taskkill / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
+        _taskkill_tree(process.pid)
     elif process.returncode is None:
         # The unreaped leader keeps its process-group id from being reused.
         with suppress(OSError):
@@ -295,7 +304,7 @@ def _contain_self_in_job() -> int | None:
         and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
     ):
         return job
-    logger.warning("Process job unavailable; descendants use taskkill /T")
+    logger.warning("Process job unavailable; stopping descendants by taskkill /T")
     return None
 
 

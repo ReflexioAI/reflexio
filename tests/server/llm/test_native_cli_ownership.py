@@ -1882,10 +1882,17 @@ def test_call_processes_stop_when_the_call_retires(tmp_path, mode, role):
     import psutil
 
     provider = _FakeProvider()
-    parent = _start_launcher(mode, provider.url, tmp_path / "launcher.log")
+    log = tmp_path / "launcher.log"
+    parent = _start_launcher(mode, provider.url, log)
     helpers: list[psutil.Process] = []
     try:
-        parent.wait(timeout=60)  # The call completes; nothing is killed.
+        # The call completes while its launcher stays alive, so only the
+        # call's retirement (not launcher loss) can stop its processes.
+        end = time.monotonic() + 60
+        while b"CALL RETIRED" not in log.read_bytes() and time.monotonic() < end:
+            assert parent.poll() is None, log.read_text(errors="replace")[-3000:]
+            time.sleep(0.05)
+        assert b"CALL RETIRED" in log.read_bytes(), "The call never finished"
         done_at = time.monotonic()
         for pid in provider.senders()[1]:
             with contextlib.suppress(psutil.NoSuchProcess):
@@ -1899,6 +1906,7 @@ def test_call_processes_stop_when_the_call_retires(tmp_path, mode, role):
         stopped_at = time.monotonic()
         time.sleep(1.0)
         assert provider.arrivals_after(stopped_at) == []
+        assert parent.poll() is None, "The launcher exited before the checks"
     finally:
         if parent.poll() is None:
             parent.kill()
