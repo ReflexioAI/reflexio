@@ -164,6 +164,14 @@ def test_confirm_publishes_the_successor_in_one_commit(
         "SELECT status, superseded_by FROM profiles WHERE profile_id = ?", (PROFILE,)
     ).fetchone()
     assert predecessor["status"] == "superseded"
+    assert predecessor["superseded_by"] == successor_id
+    revised = storage.conn.execute(
+        "SELECT actor, source_ids FROM lineage_event "
+        "WHERE entity_id = ? AND op = 'revise'",
+        (successor_id,),
+    ).fetchone()
+    assert revised["actor"] == PROFILE_TUNER_ACTOR
+    assert PROFILE in revised["source_ids"]
     assert _status(storage) == ["confirmed"]
     assert _receipts(storage) == [
         (
@@ -420,6 +428,23 @@ def test_pending_page_is_keyset_ordered_and_skips_broken_proposals(
     assert whole.items == [] and whole.next_cursor is None
     with pytest.raises(ValueError, match="positive limit"):
         storage.page_pending_profile_tunings(limit=0)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE profiles SET content = 'Drinks water.' WHERE profile_id = 'profile-a'",
+        "UPDATE profiles SET status = 'archived' WHERE profile_id = 'profile-a'",
+    ],
+)
+def test_pending_page_hides_a_proposal_whose_predecessor_changed(
+    world: World, storage: SQLiteStorage, change: str
+) -> None:
+    world.pending(world.load())
+    storage.conn.execute(change)
+    storage.conn.commit()
+    page = storage.page_pending_profile_tunings(limit=10)
+    assert page.items == [] and page.next_cursor is None
 
 
 def test_pending_page_hides_an_erasing_subject(

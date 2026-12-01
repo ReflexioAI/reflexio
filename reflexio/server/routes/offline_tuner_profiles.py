@@ -39,6 +39,8 @@ router = APIRouter(prefix="/api/offline_tuner/profiles", tags=["offline_tuner"])
 
 #: The largest page a listing returns.
 MAX_PAGE = 100
+#: The largest cursor SQLite can bind (a signed 64-bit integer).
+MAX_CURSOR = 2**63 - 1
 
 _REVIEW_RESPONSES: dict[int | str, dict] = {
     404: {"model": OfflineTunerRefusal, "description": "No such proposal."},
@@ -98,7 +100,7 @@ def _answer(
 
 @router.get("", response_model=PendingProfileCorrectionPage)
 def list_pending_profile_corrections(
-    after: int = Query(default=0, ge=0),
+    after: int = Query(default=0, ge=0, le=MAX_CURSOR),
     limit: int = Query(default=20, ge=1, le=MAX_PAGE),
     context: RequestContext = Depends(get_local_tuner_context),  # noqa: B008
 ) -> PendingProfileCorrectionPage:

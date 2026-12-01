@@ -31,9 +31,10 @@ storage writer scope, so every check holds until its write commits:
   every evidence row unchanged), checks the predecessor's version, then in
   the same commit writes the successor (new profile, same lifecycle deadline,
   cited messages as its sources, the proposal's stored embedding), supersedes
-  the predecessor, moves the proposal to ``confirmed`` and records a receipt
-  under :func:`profile_repair_receipt_prefix`. A repeated confirmation reads
-  the receipt and returns the same successor. Subject erasure removes the
+  the predecessor with a forward link to it (``superseded_by``), moves the
+  proposal to ``confirmed`` and records a receipt under
+  :func:`profile_repair_receipt_prefix`. A repeated confirmation reads the
+  receipt and returns the same successor. Subject erasure removes the
   receipts with the proposals.
 * Rejection moves the proposal to ``rejected``. Its packet stays recorded, so
   the same profile version and evidence are never reserved or proposed again;
@@ -72,6 +73,7 @@ from reflexio.server.services.profile.lifecycle_deadlines import (
     profile_version,
 )
 from reflexio.server.services.storage.error import SubjectWriteBarrierError
+from reflexio.server.services.storage.storage_base import EntityType
 from reflexio.server.work_scope import current_project_id
 
 #: The lineage actor recorded on a confirmed successor.
@@ -134,9 +136,14 @@ class ProfileTuningPublisherStorage(ProfileTuningStore, Protocol):
         lineage_contexts: list[LineageContext] | None = None,
     ) -> None: ...
 
-    def supersede_profiles_by_ids(
-        self, user_id: str, profile_ids: list[str], request_id: str
-    ) -> list[str]: ...
+    def supersede_record(
+        self,
+        *,
+        entity_type: EntityType,
+        incumbent_id: str,
+        successor_id: str,
+        context: LineageContext,
+    ) -> bool: ...
 
 
 def _conflict(code: ConflictCode) -> ProfileTuningReview:
@@ -320,11 +327,19 @@ def _confirm_in_scope(
             )
         ],
     )
-    superseded = storage.supersede_profiles_by_ids(
-        user_id, [correction.predecessor_id], correction.request_id
-    )
     # Both were proven under the writer just above; a miss aborts the commit.
-    if superseded != [correction.predecessor_id]:
+    if not storage.supersede_record(
+        entity_type="profile",
+        incumbent_id=correction.predecessor_id,
+        successor_id=successor.profile_id,
+        context=LineageContext(
+            op_kind="revise",
+            actor=PROFILE_TUNER_ACTOR,
+            source_ids=[correction.predecessor_id],
+            request_id=correction.request_id,
+            reason="reviewed content correction",
+        ),
+    ):
         raise RuntimeError("Profile correction predecessor was not superseded")
     if not storage.mark_profile_tuning_confirmed(
         user_id=user_id, proposal_id=operation_id

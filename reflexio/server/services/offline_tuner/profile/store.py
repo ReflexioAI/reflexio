@@ -260,8 +260,8 @@ class ProfileTuningStore(Protocol):
 
         Scans at most ``limit`` pending rows strictly after the ``after``
         cursor (0 starts the scan), and returns those that
-        ``get_pending_profile_tuning`` would return, skipping subjects whose
-        erasure has begun.
+        ``get_pending_profile_tuning`` with ``lock`` would return (predecessor
+        and evidence unchanged), skipping subjects whose erasure has begun.
         """
         ...
 

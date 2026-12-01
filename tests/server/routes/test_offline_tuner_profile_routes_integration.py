@@ -22,6 +22,8 @@ from tests.server.services.storage.sqlite_storage.test_profile_tuning_integratio
 )
 
 BASE = "/api/offline_tuner/profiles"
+#: A fixed id, so parametrized test ids match across xdist workers.
+ANY_ID = "00000000-0000-4000-8000-000000000000"
 
 
 @pytest.fixture
@@ -95,7 +97,7 @@ def test_list_pages_by_cursor(setup) -> None:
     assert len(first["items"]) == 1 and first["next_cursor"] is not None
     rest = client.get(BASE, params={"limit": 1, "after": first["next_cursor"]})
     assert rest.json() == {"items": [], "next_cursor": None}
-    for params in ({"limit": 0}, {"limit": 101}, {"after": -1}):
+    for params in ({"limit": 0}, {"limit": 101}, {"after": -1}, {"after": 2**63}):
         assert client.get(BASE, params=params).status_code == 422, params
 
 
@@ -123,7 +125,12 @@ def test_reject_is_idempotent_and_closes_the_proposal(setup) -> None:
 def test_unknown_proposal_is_404(setup, action: str) -> None:
     client, _storage, world = setup
     correction = world.pending(world.load())
-    for proposal_id, user_id in ((uuid4(), USER), (correction.operation_id, "other")):
+    for proposal_id, user_id in (
+        (uuid4(), USER),
+        (correction.operation_id, "other"),
+        # Any owner id publishing accepts is a valid id to review under.
+        (correction.operation_id, "u" * 4096),
+    ):
         missing = _post(client, proposal_id, action, user_id)
         assert missing.status_code == 404, missing.text
         assert missing.json()["detail"]["code"] == "proposal_not_found"
@@ -180,9 +187,9 @@ def test_confirm_needs_the_switch_on(setup) -> None:
     ("path", "body"),
     [
         (f"{BASE}/not-a-uuid/confirm", {"user_id": USER}),
-        (f"{BASE}/{uuid4()}/confirm", {}),
-        (f"{BASE}/{uuid4()}/reject", {"user_id": ""}),
-        (f"{BASE}/{uuid4()}/reject", {"user_id": USER, "extra": 1}),
+        (f"{BASE}/{ANY_ID}/confirm", {}),
+        (f"{BASE}/{ANY_ID}/reject", {"user_id": ""}),
+        (f"{BASE}/{ANY_ID}/reject", {"user_id": USER, "extra": 1}),
     ],
 )
 def test_malformed_requests_are_422(setup, path: str, body: dict) -> None:

@@ -1365,14 +1365,17 @@ class SQLiteProfileTuningMixin:
     def page_pending_profile_tunings(
         self, *, after: int = 0, limit: int
     ) -> PendingProfileTuningPage:
-        """Intact pending corrections after ``after``, in reservation order."""
+        """Settleable pending corrections after ``after``, in reservation order."""
         if limit <= 0:
             raise ValueError("Pending profile tuner page needs a positive limit")
         with self._lock:
             rows = self.conn.execute(
                 "SELECT a.attempt_id, a.user_id, a.operation_id, a.served_model, "
                 "a.reserved_at, p.content AS predecessor_content "
-                "FROM profile_tuning_attempts a JOIN profiles p "
+                # Only the pending rows, never the retained decision history:
+                # the partial index holds at most one row per profile.
+                "FROM profile_tuning_attempts a "
+                "INDEXED BY idx_profile_tuning_pending_user JOIN profiles p "
                 "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
                 "WHERE a.status = 'pending' AND a.attempt_id > ? "
                 "AND NOT EXISTS (SELECT 1 FROM subject_write_barriers b "
@@ -1383,9 +1386,9 @@ class SQLiteProfileTuningMixin:
             ).fetchall()
             items = []
             for row in rows:
-                proposal = self._pending(
-                    row["user_id"], row["operation_id"], lock=False
-                )
+                # As a confirmation would read it: a proposal whose predecessor
+                # changed can be settled by neither action, so it is not shown.
+                proposal = self._pending(row["user_id"], row["operation_id"], lock=True)
                 if proposal is not None:
                     items.append(
                         PendingProfileTuningReview(

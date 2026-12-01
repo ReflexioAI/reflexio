@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from reflexio.models.api_schema.validators import NonEmptyStr
+
 #: The tuners a run can name. ``profile`` joins when the profile tuner ships.
 OfflineTunerName = Literal["playbook"]
 
@@ -148,7 +150,7 @@ class ProfileCorrectionReviewRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    user_id: str = Field(min_length=1, max_length=1024)
+    user_id: NonEmptyStr
 
 
 class ProfileCorrectionReviewResponse(BaseModel):
