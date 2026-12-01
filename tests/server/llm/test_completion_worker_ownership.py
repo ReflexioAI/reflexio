@@ -325,7 +325,8 @@ def test_embedded_catalog_capture_respects_the_attempt_deadline(monkeypatch):
 
 def test_spawn_handshake_carries_only_completion_ownership_handles():
     from reflexio.server.llm._embedded_completion import run_embedded_completion
-    from reflexio.server.llm._native_cli import NativeCLIOwner, run_bound_to_parent
+    from reflexio.server.llm._native_cli import NativeCLIOwner
+    from reflexio.server.llm._native_cli_process import run_bound_to_parent
 
     native = NativeCLIOwner(time.monotonic() + 5)
     context = Mock()
@@ -345,6 +346,34 @@ def test_spawn_handshake_carries_only_completion_ownership_handles():
     finally:
         native.close()
         native.worker_exited()
+
+
+def test_embedded_worker_entry_imports_no_provider_sdk():
+    """A fresh worker binds to its parent before LiteLLM can fetch a catalog."""
+    from reflexio.server.llm._native_cli import NativeCLIOwner
+
+    native = NativeCLIOwner(time.monotonic() + 5)
+    context = Mock()
+    try:
+        native.create_embedded_worker(context)
+        process = context.Process.call_args.kwargs
+        modules = [process["target"].__module__, process["args"][1].__module__]
+    finally:
+        native.close()
+        native.worker_exited()
+    code = (
+        "import importlib, sys\n"
+        "for name in sys.argv[1:]: importlib.import_module(name)\n"
+        "assert 'litellm' not in sys.modules, 'worker entry imported litellm'\n"
+    )
+    result = subprocess.run(  # noqa: S603 - fresh interpreter, test-owned code
+        [sys.executable, "-c", code, *modules],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
 
 
 @pytest.fixture

@@ -74,6 +74,52 @@ def stop_with_parent(
     threading.Thread(target=watch, name="reflexio-parent-watch", daemon=True).start()
 
 
+_bound_to_parent = False
+
+
+def bind_worker_to_parent(launcher: int | None = None) -> None:
+    """Stop this completion worker and its process group when its parent dies.
+
+    The worker becomes a session leader so the stop also reaches anything it
+    started. A new session, unlike a new process group, keeps job control from
+    stopping a worker that writes to the launching terminal. Standard library
+    only: a fresh worker binds before it imports any provider SDK.
+    """
+    global _bound_to_parent
+    if _bound_to_parent:
+        return
+    import multiprocessing
+    from multiprocessing.connection import wait
+
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        raise RuntimeError("A completion worker requires a launching process")
+    _bound_to_parent = True
+    leader = False
+    if os.name != "nt":
+        with suppress(OSError):
+            os.setsid()
+            leader = True
+
+    def stop() -> None:
+        if leader:
+            os.killpg(0, signal.SIGKILL)
+        os._exit(1)
+
+    sentinel = parent.sentinel
+    stop_with_parent(lambda timeout: bool(wait([sentinel], timeout)), stop, launcher)
+
+
+def run_bound_to_parent(launcher: int | None, target: Any, *args: Any) -> None:
+    """Completion worker entry point: no worker outlives its launching process.
+
+    ``launcher`` is the creating process when it is also the OS parent
+    (``fork``/``spawn``); a ``forkserver`` worker relies on its sentinel alone.
+    """
+    bind_worker_to_parent(launcher)
+    target(*args)
+
+
 def kill_process_tree(process: subprocess.Popen[Any]) -> None:
     """Kill a child started by ``popen_tree_options`` and all its descendants."""
     if os.name == "nt":
@@ -146,19 +192,70 @@ def _contain_owner_in_job() -> None:
         logger.warning("Native launch owner job unavailable; using taskkill /T")
 
 
+def _terminate_other_job_members(job: int) -> None:
+    """Windows: end every process in the owner's job except the owner itself.
+
+    The owner then sees its CLI exit, publishes the retirement receipt and
+    marks its lease retired, so scratch cleanup is not fenced forever.
+    """
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessIdList(ctypes.Structure):
+        _fields_ = (
+            ("assigned", wintypes.DWORD),
+            ("listed", wintypes.DWORD),
+            ("ids", ctypes.c_size_t * 4096),
+        )
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.QueryInformationJobObject.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+    )
+    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    process_terminate, basic_process_id_list = 0x0001, 3
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        members = ProcessIdList()
+        if not kernel32.QueryInformationJobObject(
+            job,
+            basic_process_id_list,
+            ctypes.byref(members),
+            ctypes.sizeof(members),
+            None,
+        ):
+            break
+        others = [pid for pid in members.ids[: members.listed] if pid != os.getpid()]
+        if not others and members.assigned <= 1:
+            return
+        for pid in others:
+            handle = kernel32.OpenProcess(process_terminate, False, pid)
+            if handle:
+                kernel32.TerminateProcess(handle, 1)
+                kernel32.CloseHandle(handle)
+        time.sleep(0.05)
+    # Last resort: end the whole job, this owner included. Its scratch then
+    # stays fenced, which is safer than a CLI that keeps sending.
+    kernel32.TerminateJobObject(job, 1)
+
+
 def _stop_cli_after_parent_exit() -> None:
     with _launch_lock:
         _parent_exited.set()
         launched = list(_launched)
-    if sys.platform == "win32" and _owner_job is not None:
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
-        kernel32.TerminateJobObject.restype = wintypes.BOOL
-        # Ends this owner too; its launching process is already gone.
-        kernel32.TerminateJobObject(_owner_job, 1)
+    if _owner_job is not None:
+        _terminate_other_job_members(_owner_job)
     for process in launched:
         kill_process_tree(process)
 

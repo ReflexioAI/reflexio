@@ -31,6 +31,28 @@ by a remote provider, or that it terminates arbitrary descendant processes.
 No configuration input is removed by this repair. Tests use synthetic providers
 and processes; no paid provider or deployed qualification is implied.
 
+## Launching process loss
+
+Invariant: no completion worker or its children outlive the launching process.
+The hard timeout runs in the launcher, so a launcher that crashes or is killed
+cannot enforce it. Every isolated worker therefore starts through
+`run_bound_to_parent` (`_native_cli_process.py`, standard library only, so a
+fresh worker binds before importing a provider SDK). It watches its
+multiprocessing parent sentinel and, on POSIX, whether it was reparented away
+from the launcher PID, which also catches a launcher that died before the watch
+started while a forked sibling held the pipe. On POSIX the worker is a session
+leader and kills its group; on Windows it exits. `PR_SET_PDEATHSIG` is not used
+because Linux sends it when the forking thread exits.
+
+The native launch owner reads a stdin pipe that the launcher holds until it
+collects the owner. EOF, or reparenting on POSIX, means the launcher died: the
+owner refuses further launches and kills the CLI tree. CLIs start in their own
+session on POSIX and are killed by process group, also on the timeout path. On
+Windows the owner runs in a Job Object, so every process it starts belongs to
+the job even after the CLI root exits; the owner terminates the other members
+and then records retirement as usual. A descendant that starts its own session
+or breaks away from the job escapes this containment.
+
 ## Embedded listener loss
 
 The replaceable embedded listener starts completion workers with a clean spawn

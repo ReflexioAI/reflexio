@@ -14,7 +14,7 @@ def watch_embedded_listener() -> None:
     """Keep watching through result queue shutdown, including a blocked feeder."""
     if multiprocessing.parent_process() is None:
         raise RuntimeError("An embedded completion requires an owning listener")
-    from reflexio.server.llm._native_cli import bind_worker_to_parent
+    from reflexio.server.llm._native_cli_process import bind_worker_to_parent
 
     bind_worker_to_parent()
 

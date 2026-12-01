@@ -10,11 +10,9 @@ import hashlib
 import locale
 import logging
 import math
-import multiprocessing
 import os
 import pickle
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -24,7 +22,6 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from multiprocessing.connection import wait
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +35,7 @@ from reflexio.server.llm._native_cli_process import (
     private_scratch_root,
     reject_invalid_launch_strings,
     remove_embedded_scratch,
-    stop_with_parent,
+    run_bound_to_parent,
 )
 from reflexio.server.llm._provider_concurrency import retain_current_provider_slot
 
@@ -82,48 +79,6 @@ def use_embedded_scratch(root: Path, identity: tuple[int, int] | None = None) ->
 def native_owner_identity() -> dict[str, str]:
     """Bind the exact script executed by the fresh owner, not cached imports."""
     return {"sha256": hashlib.sha256(_NATIVE_OWNER_SCRIPT.read_bytes()).hexdigest()}
-
-
-_bound_to_parent = False
-
-
-def bind_worker_to_parent(launcher: int | None = None) -> None:
-    """Stop this completion worker and its process group when its parent dies.
-
-    The worker becomes a session leader so the stop also reaches anything it
-    started. A new session, unlike a new process group, keeps job control from
-    stopping a worker that writes to the launching terminal.
-    """
-    global _bound_to_parent
-    if _bound_to_parent:
-        return
-    parent = multiprocessing.parent_process()
-    if parent is None:
-        raise RuntimeError("A completion worker requires a launching process")
-    _bound_to_parent = True
-    leader = False
-    if os.name != "nt":
-        with suppress(OSError):
-            os.setsid()
-            leader = True
-
-    def stop() -> None:
-        if leader:
-            os.killpg(0, signal.SIGKILL)
-        os._exit(1)
-
-    sentinel = parent.sentinel
-    stop_with_parent(lambda timeout: bool(wait([sentinel], timeout)), stop, launcher)
-
-
-def run_bound_to_parent(launcher: int | None, target: Any, *args: Any) -> None:
-    """Completion worker entry point: no worker outlives its launching process.
-
-    ``launcher`` is the creating process when it is also the OS parent
-    (``fork``/``spawn``); a ``forkserver`` worker relies on its sentinel alone.
-    """
-    bind_worker_to_parent(launcher)
-    target(*args)
 
 
 @dataclass(frozen=True)
