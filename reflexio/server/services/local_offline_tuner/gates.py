@@ -68,7 +68,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -231,6 +231,10 @@ def _parse_ledger(raw: str) -> GateLedger:
     paused_until = data["paused_until"]
     if not isinstance(data["day"], str) or not isinstance(calls, dict):
         raise ValueError("malformed tuner call ledger")
+    # Canonical UTC dates only: anything else would read as "another day" and
+    # hand out a fresh allowance.
+    if date.fromisoformat(data["day"]).isoformat() != data["day"]:
+        raise ValueError("malformed tuner call ledger day")
     if (
         isinstance(paused_until, bool)
         or not isinstance(paused_until, int | float)
@@ -659,10 +663,11 @@ class LocalTunerGates:
             refusal = self._ledger_refusal(current, tuner, cap, now)
             if refusal is not None:
                 raise LocalTunerGateClosedError(refusal)
-            # The ledger lock can take a while: activity is read again here.
-            if self._require_idle and _user_active(self._storage, now):
-                raise LocalTunerGateClosedError("user_active")
+            # The caller's live checks first (they can block), then activity,
+            # read again last: the ledger lock and those checks take time.
             sendable()
+            if self._require_idle and _user_active(self._storage, self._clock()):
+                raise LocalTunerGateClosedError("user_active")
             calls = dict(current.calls) if current.day == day else {}
             calls[tuner] = calls.get(tuner, 0) + 1
             return GateLedger(day=day, calls=calls, paused_until=current.paused_until)

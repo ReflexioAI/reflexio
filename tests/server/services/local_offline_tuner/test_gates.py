@@ -222,6 +222,8 @@ def test_a_host_cli_usage_limit_pauses_like_a_rate_limit(
         {"day": "2027-01-15", "calls": {}, "paused_until": float("nan")},
         {"day": "2027-01-15", "calls": {}, "paused_until": -1},
         {"day": "2027-01-15", "calls": {}, "paused_until": "soon"},
+        {"day": "2027-01-99", "calls": {}, "paused_until": 0},
+        {"day": "20270115", "calls": {}, "paused_until": 0},
     ],
 )
 def test_a_ledger_that_would_loosen_a_limit_is_a_spent_day(
@@ -528,3 +530,31 @@ def test_the_default_allowance_read_is_capped_by_the_calls_budget(
 
     assert len(seen) == 1
     assert 0 < seen[0] <= 2.0
+
+
+def test_activity_during_the_final_admission_check_refuses_the_charge(
+    tmp_path: Path,
+) -> None:
+    requests: list[Any] = []
+    gate = _gates(_storage(tmp_path, requests=requests), idle=True)
+    checks = 0
+
+    def admitted() -> None:
+        nonlocal checks
+        checks += 1
+        if checks == 2:  # The user publishes while the last check is blocked.
+            requests.append(int(NOW))
+
+    sent: list[int] = []
+    with pytest.raises(gates.LocalTunerGateClosedError) as closed:
+        gate.dispatch(
+            "playbook",
+            {"model": "x/y"},
+            1.0,
+            lambda: sent.append(1),
+            still_admitted=admitted,
+        )
+
+    assert closed.value.code == "user_active"
+    assert sent == []
+    assert gate.ledger().calls == {}
