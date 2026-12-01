@@ -575,6 +575,10 @@ class LocalTunerGates:
                 raise LocalTunerGateClosedError(refusal)
 
             def sendable() -> None:
+                # The caller's live checks once more: the ledger and activity
+                # reads before this can block on locks.
+                if still_admitted is not None:
+                    still_admitted()
                 if stop_requested is not None and stop_requested():
                     raise ProviderRequestGuardError(
                         "the tuner's caller is stopping; the model call was not made"
@@ -587,7 +591,7 @@ class LocalTunerGates:
 
             # Checked last, inside the ledger write: a stop or an expired
             # allowance there refuses the call and leaves it uncharged.
-            self._charge(tuner, model, provider, sendable)
+            charged_day = self._charge(tuner, model, provider, sendable)
             # From here the lock is released with the call's provider permit:
             # when an isolated worker or native process outlives a timeout,
             # the permit (and this lock) are held until it actually exits.
@@ -595,7 +599,7 @@ class LocalTunerGates:
             if remaining <= 0:
                 # The ledger write itself outlasted the allowance: not sent,
                 # so not counted.
-                self._refund(tuner)
+                self._refund(tuner, charged_day)
                 raise ProviderRequestGuardError(
                     "the call's allowance ran out before it was sent; "
                     "the model call was not made"
@@ -622,30 +626,33 @@ class LocalTunerGates:
         model: str | None,
         provider: Any,
         sendable: Callable[[], None],
-    ) -> None:
-        now = self._clock()
-        day = _utc_day(now)
+    ) -> str:
         cap = daily_call_cap(model, provider)
+        charged_day: list[str] = []
 
         def charge(current: GateLedger) -> GateLedger:
+            # The clock is read under the ledger lock, so a wait across
+            # midnight charges the day the call is actually sent on.
+            now = self._clock()
+            day = _utc_day(now)
+            charged_day.append(day)
             # Re-checked inside the ledger write: another process may have
             # charged or paused since the read above.
             refusal = self._ledger_refusal(current, tuner, cap, now)
             if refusal is not None:
                 raise LocalTunerGateClosedError(refusal)
             # The ledger lock can take a while: activity is read again here.
-            if self._require_idle and _user_active(self._storage, self._clock()):
+            if self._require_idle and _user_active(self._storage, now):
                 raise LocalTunerGateClosedError("user_active")
             sendable()
             calls = dict(current.calls) if current.day == day else {}
             calls[tuner] = calls.get(tuner, 0) + 1
             return GateLedger(day=day, calls=calls, paused_until=current.paused_until)
 
-        self._store.update(day, charge)
+        self._store.update(_utc_day(self._clock()), charge)
+        return charged_day[-1]
 
-    def _refund(self, tuner: str) -> None:
-        day = _utc_day(self._clock())
-
+    def _refund(self, tuner: str, day: str) -> None:
         def refund(current: GateLedger) -> GateLedger | None:
             count = current.calls.get(tuner, 0)
             if current.day != day or count <= 0:

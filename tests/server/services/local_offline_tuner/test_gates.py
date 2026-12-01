@@ -455,3 +455,55 @@ def test_a_ledger_write_that_outlasts_the_allowance_is_refunded(
 
     assert sent == []
     assert real_update("x", lambda _c: None).calls == {"playbook": 0}
+
+
+def test_a_charge_waiting_across_midnight_is_charged_to_the_new_day(
+    tmp_path: Path,
+) -> None:
+    now = [NOW]
+    gate = gates.LocalTunerGates(
+        _storage(tmp_path), org_id="local", require_idle=False, clock=lambda: now[0]
+    )
+    real_update = gate._store.update  # noqa: SLF001
+    updates = 0
+
+    def update(day: str, change: Any) -> Any:
+        nonlocal updates
+        updates += 1
+        if updates == 2:  # Waiting for the ledger lock crosses midnight.
+            now[0] = NOW + 24 * 60 * 60
+        return real_update(day, change)
+
+    gate._store.update = update  # noqa: SLF001
+
+    gate.dispatch("playbook", {"model": "x/y"}, 1.0, lambda: None)
+
+    ledger = real_update("x", lambda _c: None)
+    assert ledger.day == gates._utc_day(NOW + 24 * 60 * 60)  # noqa: SLF001
+    assert ledger.calls == {"playbook": 1}
+
+
+def test_admission_closing_during_the_charge_refuses_uncharged(
+    tmp_path: Path,
+) -> None:
+    gate = _gates(_storage(tmp_path))
+    checks = 0
+
+    def admitted() -> None:
+        nonlocal checks
+        checks += 1
+        if checks == 2:  # Switched off while the ledger reads were blocked.
+            raise gates.ProviderRequestGuardError("switched off")
+
+    sent: list[int] = []
+    with pytest.raises(gates.ProviderRequestGuardError, match="switched off"):
+        gate.dispatch(
+            "playbook",
+            {"model": "x/y"},
+            1.0,
+            lambda: sent.append(1),
+            still_admitted=admitted,
+        )
+
+    assert sent == []
+    assert gate.ledger().calls == {}
