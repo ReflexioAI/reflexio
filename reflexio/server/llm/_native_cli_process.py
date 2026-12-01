@@ -108,10 +108,13 @@ def bind_worker_to_parent(launcher: int | None = None) -> None:
         with suppress(OSError):
             os.setsid()
             leader = True
+    job = _contain_self_in_job()
 
     def stop() -> None:
         if leader:
             os.killpg(0, signal.SIGKILL)
+        if job is not None:
+            _terminate_job(job)
         os._exit(1)
 
     sentinel = parent.sentinel
@@ -154,7 +157,10 @@ def run_bound_to_parent(launcher: int | None, target: Any, *args: Any) -> None:
 
 def kill_process_tree(process: subprocess.Popen[Any]) -> None:
     """Kill a child started by ``popen_tree_options`` and all its descendants."""
-    if os.name == "nt":
+    if os.name == "nt" and _owner_job is not None:
+        # The job still holds descendants whose own parent already exited.
+        _terminate_other_job_members(_owner_job, last_resort=False)
+    elif os.name == "nt":
         # TerminateProcess does not end children: "When the system is
         # terminating a process, it does not terminate any child processes".
         taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32")
@@ -207,16 +213,15 @@ _launched: list[subprocess.Popen[str]] = []
 _owner_job: int | None = None
 
 
-def _contain_owner_in_job() -> None:
-    """Windows: put this owner in a job, so every process it starts joins it.
+def _contain_self_in_job() -> int | None:
+    """Windows: put this process in a new job, so every process it starts joins it.
 
     "By default, all child processes are associated with the immediate job"
-    (AssignProcessToJobObject), so the job still reaches a CLI's descendants
-    after the CLI itself has exited, which ``taskkill /T`` cannot.
+    (AssignProcessToJobObject), so the job still reaches descendants after
+    their own parent has exited, which ``taskkill /T`` cannot.
     """
-    global _owner_job
     if sys.platform != "win32":
-        return
+        return None
     import ctypes
     from ctypes import wintypes
 
@@ -228,9 +233,21 @@ def _contain_owner_in_job() -> None:
     kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
     job = kernel32.CreateJobObjectW(None, None)
     if job and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
-        _owner_job = job
-    else:
-        logger.warning("Native launch owner job unavailable; using taskkill /T")
+        return job
+    logger.warning("Process job unavailable; descendants use taskkill /T")
+    return None
+
+
+def _terminate_job(job: int) -> None:
+    """Windows: end every process in ``job``, the caller included."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.TerminateJobObject(job, 1)
 
 
 def _terminate_other_job_members(job: int, *, last_resort: bool) -> None:
@@ -265,7 +282,6 @@ def _terminate_other_job_members(job: int, *, last_resort: bool) -> None:
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
     kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     kernel32.IsProcessInJob.argtypes = (
         wintypes.HANDLE,
         wintypes.HANDLE,
@@ -299,7 +315,7 @@ def _terminate_other_job_members(job: int, *, last_resort: bool) -> None:
     if last_resort:
         # End the whole job, this owner included. Its scratch then stays
         # fenced, which is safer than a CLI that keeps sending.
-        kernel32.TerminateJobObject(job, 1)
+        _terminate_job(job)
 
 
 def _retire_cli_tree(process: subprocess.Popen[str]) -> None:
@@ -767,7 +783,7 @@ if __name__ == "__main__":
         sys.exit(_retire_current_generation(Path(sys.argv[2])))
     # The launching process holds this owner's stdin open until it collects
     # the owner. EOF means it died: stop the CLI and everything it started.
-    _contain_owner_in_job()
+    _owner_job = _contain_self_in_job()
     stop_with_parent(_stdin_closed, _stop_cli_after_parent_exit, int(sys.argv[4]))
     sys.exit(
         native_cli_main(

@@ -72,6 +72,29 @@ def cli_worker(
     worker_module._litellm_completion_worker(params, result_queue, deadline, *native)
 
 
+def _direct_child_completion(params: dict[str, Any]) -> Any:
+    """Provider code that starts a subprocess itself, outside the CLI launcher."""
+    import subprocess
+
+    subprocess.Popen(  # noqa: S603 - the test's own uploader
+        [sys.executable, "-c", _UPLOADER, params["api_base"], "workerchild"],
+        stdin=subprocess.DEVNULL,
+    )
+    time.sleep(120)
+    raise RuntimeError("The provider call outlived its test")
+
+
+def direct_child_worker(
+    params: dict[str, Any], result_queue: Any, deadline: float, *native: Any
+) -> None:
+    """Run the real completion worker whose provider call starts a child."""
+    from reflexio.server.llm import _litellm_subprocess as worker_module
+
+    worker_module.model_completion = _direct_child_completion
+    worker_module._register_local_cli_providers = lambda: None
+    worker_module._litellm_completion_worker(params, result_queue, deadline, *native)
+
+
 def main() -> None:
     mode, url = sys.argv[1], sys.argv[2]
     from reflexio.server.llm import _litellm_text_generation as generation
@@ -87,6 +110,9 @@ def main() -> None:
         params["api_base"] = url
         params["cli_role"] = mode
         generation._litellm_completion_worker = cli_worker  # type: ignore[assignment]
+    elif mode == "worker-child":
+        params["api_base"] = url
+        generation._litellm_completion_worker = direct_child_worker  # type: ignore[assignment]
     else:
         # The fake provider asks for an immediate retry on every attempt, so a
         # live worker keeps sending for as long as it runs.

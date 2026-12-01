@@ -42,7 +42,7 @@ cannot run before the watch exists. It watches its
 multiprocessing parent sentinel and, on POSIX, whether it was reparented away
 from the launcher PID, which also catches a launcher that died before the watch
 started while a forked sibling held the pipe. On POSIX the worker is a session
-leader and kills its group; on Windows it exits. `PR_SET_PDEATHSIG` is not used
+leader and kills its group; on Windows it runs in its own Job Object and terminates it. `PR_SET_PDEATHSIG` is not used
 because Linux sends it when the forking thread exits.
 
 The native launch owner reads a stdin pipe that the launcher holds until it

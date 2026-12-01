@@ -1907,8 +1907,14 @@ def test_cli_helper_with_redirected_output_stops_when_the_call_retires(tmp_path)
         ("sdk", {"sdk"}),
         ("cli", {"cli", "grandchild"}),
         ("wrapper", {"grandchild"}),
+        ("worker-child", {"workerchild"}),
     ],
-    ids=["api-key-provider", "host-cli-with-descendant", "host-cli-exited-first"],
+    ids=[
+        "api-key-provider",
+        "host-cli-with-descendant",
+        "host-cli-exited-first",
+        "provider-started-child",
+    ],
 )
 def test_completion_tree_stops_when_launching_process_is_killed(tmp_path, mode, roles):
     import psutil
