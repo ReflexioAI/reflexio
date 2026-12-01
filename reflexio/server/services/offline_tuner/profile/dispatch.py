@@ -31,10 +31,11 @@ Call sequence for one selected input:
    together with the served model the provider reported. Anything else
    settles the reservation as ``preserve`` or ``failed`` -- except a definite
    refusal before any answer (``refused_before_answer``: a rate limit, an
-   unavailable or overloaded provider, an open breaker or a full local cap),
+   overloaded provider, an open breaker or a full local cap),
    which releases the reservation with ``release_profile_tuning_reservation``
-   so a later run tries the input again. A timeout, a lost connection or a
-   server error may have reached the model, and a failure after an answer
+   so a later run tries the input again. A timeout, a lost connection, a
+   server error or an "unavailable" (LiteLLM reports some upstream 500s as
+   503) may have reached the model, and a failure after an answer
    arrived did, so those stay ``failed``.
 
 The request messages are the method's request, unchanged: the prompt followed
@@ -114,10 +115,11 @@ DispatchOutcome = Literal[
 
 #: Failures that say the provider refused the request before reading it.
 #: Type names, so the ``litellm``/``openai`` hierarchies are not imported here.
-_REFUSAL_ERROR_NAMES = frozenset({"RateLimitError", "ServiceUnavailableError"})
-#: Too many requests, unavailable, overloaded. A gateway timeout (504), a bad
-#: gateway (502) and a server error (500) may follow a request the model read.
-_REFUSAL_STATUS_CODES = frozenset({429, 503, 529})
+_REFUSAL_ERROR_NAMES = frozenset({"RateLimitError"})
+#: Too many requests, overloaded. An unavailable (503: LiteLLM maps some
+#: upstream 500s to it), a gateway timeout (504), a bad gateway (502) and a
+#: server error (500) may follow a request the model read.
+_REFUSAL_STATUS_CODES = frozenset({429, 529})
 
 #: A document embedding: text in, vector out. Raises
 #: ``EmbeddingUnavailableError`` or returns an empty vector when no provider
@@ -252,9 +254,9 @@ def refused_before_answer(exc: BaseException) -> bool:
     Provider-neutral: decided from the shared failure verdict and typed
     attributes, never from message text or a provider, host or model name.
     True for a full local capacity cap or an open breaker (nothing was sent),
-    and for a rate limit, an unavailable or an overloaded provider. False for
-    anything that may have reached the model: a timeout anywhere in the
-    chain, a lost connection, a gateway or server error, or any other failure.
+    and for a rate limit or an overloaded provider. False for anything that
+    may have reached the model: a timeout anywhere in the chain, a lost
+    connection, an unavailable, gateway or server error, or any other failure.
     The caller also requires that no response arrived.
 
     Args:

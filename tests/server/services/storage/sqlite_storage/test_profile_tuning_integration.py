@@ -1034,12 +1034,12 @@ def test_an_expired_send_hold_neither_admits_nor_blocks_erasure(
         deadline = model_call_deadline.get()
         assert deadline is not None
         (hold,) = storage.conn.execute(
-            "SELECT send_hold_until FROM profile_tuning_attempts"
+            "SELECT hold_until FROM profile_tuning_send_holds"
         ).fetchone()
         # The transport is killed before the hold lapses.
         assert hold - time.time() > deadline - time.monotonic() > 0
         storage.conn.execute(
-            "UPDATE profile_tuning_attempts SET send_hold_until = ?",
+            "UPDATE profile_tuning_send_holds SET hold_until = ?",
             (time.time() - 1,),
         )
         storage.conn.commit()
@@ -1053,6 +1053,13 @@ def test_an_expired_send_hold_neither_admits_nor_blocks_erasure(
         clear.join(timeout=10)
         assert not clear.is_alive()
     assert _user_rows(storage) == 0
+    # The clear also erases the lapsed hold naming the user.
+    assert (
+        storage.conn.execute(
+            "SELECT count(*) FROM profile_tuning_send_holds"
+        ).fetchone()[0]
+        == 0
+    )
 
 
 def test_admission_refuses_a_hold_about_to_lapse(
@@ -1078,10 +1085,12 @@ def test_send_hold_is_released_when_the_scope_exits(
     assert storage.reserve_profile_tuning(selected)
     with pytest.raises(RuntimeError), _admitted_send(storage, selected):
         raise RuntimeError("provider failed")
-    (hold,) = storage.conn.execute(
-        "SELECT send_hold_until FROM profile_tuning_attempts"
-    ).fetchone()
-    assert hold is None
+    assert (
+        storage.conn.execute(
+            "SELECT count(*) FROM profile_tuning_send_holds"
+        ).fetchone()[0]
+        == 0
+    )
     world.erase()
 
 
@@ -1119,3 +1128,42 @@ def test_profile_consolidated_across_sources_keeps_its_original_anchors(
     )
     storage.conn.commit()
     assert storage.list_pending_profile_tunings(user_id=USER) == []
+
+
+@pytest.mark.parametrize("change", ["evidence-deleted", "profile-deleted"])
+def test_send_hold_outlives_its_attempt(
+    world: World, storage: SQLiteStorage, change: str
+) -> None:
+    """Invalidating or deleting the attempt does not end the upload."""
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    other = SQLiteStorage(org_id=storage.org_id, db_path=storage.db_path)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with _admitted_send(storage, selected):
+                if change == "evidence-deleted":
+                    storage.conn.execute(
+                        "DELETE FROM interactions WHERE interaction_id = ?",
+                        (world.fresh_user,),
+                    )
+                else:
+                    storage.conn.execute(
+                        "DELETE FROM profiles WHERE profile_id = ?", (PROFILE,)
+                    )
+                storage.conn.commit()
+                with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+                    world.erase()
+                storage.conn.rollback()
+                clear = pool.submit(other.clear_user_data, USER)
+                time.sleep(0.5)
+                assert not clear.done()
+            clear.result(timeout=30)
+    finally:
+        other.conn.close()
+    assert _user_rows(storage) == 0
+    assert (
+        storage.conn.execute(
+            "SELECT count(*) FROM profile_tuning_send_holds"
+        ).fetchone()[0]
+        == 0
+    )

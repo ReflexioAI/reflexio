@@ -296,7 +296,17 @@ def upgrade_existing_sqlite_dataset(
             conn.commit()
             check_target()
             return SQLiteDatasetUpgradeResult(retained, False, None)
-        for name in ("profile_tuning_attempts", "profile_tuning_daily_progress"):
+        # Every tuner store, including the ones no foreign key or trigger
+        # keeps consistent with the attempts (orphaned evidence, indexed
+        # proposal text, send holds), must be empty before first activation.
+        for name in (
+            "profile_tuning_attempts",
+            "profile_tuning_daily_progress",
+            "profile_tuning_evidence",
+            "profile_tuning_send_holds",
+            "profile_tuning_pending_fts",
+            "profile_tuning_pending_unicode_fts",
+        ):
             if (
                 any(row["name"] == name for row in catalog)
                 and conn.execute(

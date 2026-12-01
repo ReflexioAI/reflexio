@@ -29,8 +29,10 @@ has to differ.
   a writer. It re-runs its whole check in a short transaction on entry and at
   each compute admission, immediately before the transport sends.
 * **Send hold.** In place of those row locks, the entry check records a
-  durable, bounded hold (``send_hold_until``) on the reserved attempt in the
-  same transaction that proved the subject is not being erased. Erasure is
+  durable, bounded hold (``profile_tuning_send_holds``) for the packet in the
+  same transaction that proved the subject is not being erased. The hold is
+  its own row, with no key to the attempt, so invalidating or deleting the
+  attempt or its profile cannot end it while the upload runs. Erasure is
   ordered after the hold instead of racing the transport: the user clear (the
   SQLite erasure) waits for it outside the writer, and a trigger refuses to
   begin a ``subject_write_barriers`` erasure while it is live. The scope also
@@ -173,8 +175,6 @@ CREATE TABLE IF NOT EXISTS profile_tuning_attempts (
     served_model TEXT,
     content TEXT,
     embedding TEXT,
-    -- Unix time until which an admitted send holds off the subject's erasure.
-    send_hold_until REAL,
     CHECK (
         (status = 'pending' AND content IS NOT NULL AND embedding IS NOT NULL)
         OR (status <> 'pending' AND content IS NULL AND embedding IS NULL)
@@ -208,9 +208,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_tuning_one_pending
     ON profile_tuning_attempts(profile_id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_pending_user
     ON profile_tuning_attempts(user_id) WHERE status = 'pending';
-CREATE INDEX IF NOT EXISTS idx_profile_tuning_send_hold
-    ON profile_tuning_attempts(governance_subject_ref)
-    WHERE send_hold_until IS NOT NULL;
+-- An admitted send holds off its subject's erasure until hold_until (Unix
+-- time). No key to the attempt: no cascade or invalidation may end a hold.
+CREATE TABLE IF NOT EXISTS profile_tuning_send_holds (
+    packet_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    governance_subject_ref TEXT NOT NULL,
+    hold_until REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_send_holds_user
+    ON profile_tuning_send_holds(user_id);
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_send_holds_subject
+    ON profile_tuning_send_holds(governance_subject_ref);
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_evidence_interaction
     ON profile_tuning_evidence(interaction_id);
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_evidence_request
@@ -239,18 +248,18 @@ END;
 CREATE TRIGGER IF NOT EXISTS profile_tuning_send_orders_erasure
 BEFORE INSERT ON subject_write_barriers
 WHEN NEW.status IN ('erasing', 'erased') AND EXISTS (
-    SELECT 1 FROM profile_tuning_attempts
-     WHERE governance_subject_ref = NEW.subject_ref AND status = 'reserved'
-       AND send_hold_until > ((julianday('now') - 2440587.5) * 86400.0)
+    SELECT 1 FROM profile_tuning_send_holds
+     WHERE governance_subject_ref = NEW.subject_ref
+       AND hold_until > ((julianday('now') - 2440587.5) * 86400.0)
 ) BEGIN
     SELECT RAISE(ABORT, 'profile tuner send in flight');
 END;
 CREATE TRIGGER IF NOT EXISTS profile_tuning_send_orders_erasure_update
 BEFORE UPDATE OF status, subject_ref ON subject_write_barriers
 WHEN NEW.status IN ('erasing', 'erased') AND EXISTS (
-    SELECT 1 FROM profile_tuning_attempts
-     WHERE governance_subject_ref = NEW.subject_ref AND status = 'reserved'
-       AND send_hold_until > ((julianday('now') - 2440587.5) * 86400.0)
+    SELECT 1 FROM profile_tuning_send_holds
+     WHERE governance_subject_ref = NEW.subject_ref
+       AND hold_until > ((julianday('now') - 2440587.5) * 86400.0)
 ) BEGIN
     SELECT RAISE(ABORT, 'profile tuner send in flight');
 END;
@@ -759,8 +768,10 @@ class SQLiteProfileTuningMixin:
                     "Profile tuner evidence changed"
                 )
             reserved = self.conn.execute(
-                "SELECT predecessor_guard, send_hold_until "
-                "FROM profile_tuning_attempts "
+                "SELECT predecessor_guard, governance_subject_ref, "
+                "(SELECT hold_until FROM profile_tuning_send_holds h "
+                "WHERE h.packet_id = a.packet_id) AS hold_until "
+                "FROM profile_tuning_attempts a "
                 "WHERE packet_id = ? AND user_id = ? AND root_request_id = ? "
                 "AND candidate_version = ? AND status = 'reserved'",
                 (selected.packet.packet_id, user, selected.root_request_id, VERSION),
@@ -773,12 +784,18 @@ class SQLiteProfileTuningMixin:
                 )
             if take:
                 self.conn.execute(
-                    "UPDATE profile_tuning_attempts SET send_hold_until = ? "
-                    "WHERE packet_id = ? AND status = 'reserved'",
-                    (hold_until, selected.packet.packet_id),
+                    "INSERT OR REPLACE INTO profile_tuning_send_holds "
+                    "(packet_id, user_id, governance_subject_ref, hold_until) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        selected.packet.packet_id,
+                        user,
+                        reserved["governance_subject_ref"],
+                        hold_until,
+                    ),
                 )
             elif (
-                reserved["send_hold_until"] != hold_until
+                reserved["hold_until"] != hold_until
                 or time.time() >= hold_until - _SEND_HOLD_MARGIN_SECONDS
             ):
                 raise ProfileTuningDispatchUnavailableError(
@@ -810,8 +827,8 @@ class SQLiteProfileTuningMixin:
         try:
             with self.commit_scope():
                 self.conn.execute(
-                    "UPDATE profile_tuning_attempts SET send_hold_until = NULL "
-                    "WHERE packet_id = ? AND send_hold_until = ?",
+                    "DELETE FROM profile_tuning_send_holds "
+                    "WHERE packet_id = ? AND hold_until = ?",
                     (packet_id, hold_until),
                 )
         except Exception as exc:  # noqa: BLE001 - the hold still lapses on its own
@@ -823,8 +840,8 @@ class SQLiteProfileTuningMixin:
     def _refuse_clear_during_profile_tuning_send_locked(self, user_id: str) -> None:
         """Inside the user clear's writer: refuse while a send holds the user."""
         row = self.conn.execute(
-            "SELECT max(send_hold_until) AS until FROM profile_tuning_attempts "
-            "WHERE user_id = ? AND status = 'reserved' AND send_hold_until > ?",
+            "SELECT max(hold_until) AS until FROM profile_tuning_send_holds "
+            "WHERE user_id = ? AND hold_until > ?",
             (user_id, time.time()),
         ).fetchone()
         if row["until"] is not None:
@@ -1165,6 +1182,10 @@ class SQLiteProfileTuningMixin:
         self.conn.execute(
             "DELETE FROM _operation_state WHERE substr(service_name, 1, ?) = ?",
             (len(prefix), prefix),
+        )
+        # Only lapsed holds remain here: the clear waited for live ones.
+        self.conn.execute(
+            "DELETE FROM profile_tuning_send_holds WHERE user_id = ?", (user_id,)
         )
         return self.conn.execute(
             "DELETE FROM profile_tuning_attempts WHERE user_id = ?", (user_id,)

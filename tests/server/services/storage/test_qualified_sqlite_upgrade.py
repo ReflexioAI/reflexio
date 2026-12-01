@@ -594,3 +594,30 @@ def test_existing_incompatible_authority_is_never_repaired_or_reopened(tmp_path,
             == encoded
         )
     assert business_snapshot(path) == before
+
+
+@pytest.mark.parametrize(
+    "orphan",
+    [
+        "INSERT INTO profile_tuning_evidence VALUES "
+        "('p', 1, 'r', 'user', 'h', 'h', NULL)",
+        "INSERT INTO profile_tuning_pending_fts(rowid, content) VALUES (1, 'x')",
+        "INSERT INTO profile_tuning_pending_unicode_fts(rowid, search_ngrams) "
+        "VALUES (1, 'x')",
+        "INSERT INTO profile_tuning_send_holds VALUES ('p', 'u', 's', 1.0)",
+    ],
+)
+def test_orphaned_profile_tuner_data_is_refused(tmp_path, orphan):
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+
+    path = retained(tmp_path, "empty")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        org = connection.execute(
+            "SELECT org_id FROM _dataset_identity WHERE k=1"
+        ).fetchone()[0]
+    SQLiteStorage(org_id=org, db_path=str(path)).conn.close()
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(orphan)
+    with pytest.raises(LearningTransitionBlockedError, match="retained independent"):
+        owner.upgrade_existing_sqlite_dataset(path)

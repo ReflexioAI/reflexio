@@ -497,9 +497,7 @@ def _refusal(kind: str, route: Route) -> BaseException:
     return InternalServerError("boom", llm_provider=provider, model=model)
 
 
-@pytest.mark.parametrize(
-    "kind", ["rate-limit", "unavailable", "overloaded", "cap-saturated"]
-)
+@pytest.mark.parametrize("kind", ["rate-limit", "overloaded", "cap-saturated"])
 def test_a_refusal_before_any_answer_releases_the_reservation(
     h: Harness, kind: str
 ) -> None:
@@ -520,7 +518,9 @@ def test_a_refusal_before_any_answer_releases_the_reservation(
 
 
 @pytest.mark.parametrize(
-    "kind", ["timeout", "gateway-timeout", "connection", "server-error"]
+    # LiteLLM can report an ambiguous upstream 500 as a 503.
+    "kind",
+    ["unavailable", "timeout", "gateway-timeout", "connection", "server-error"],
 )
 def test_an_ambiguous_provider_failure_stays_terminal(h: Harness, kind: str) -> None:
     """The provider may have read the request: the packet is spent."""
@@ -564,7 +564,8 @@ def test_a_refusal_after_an_answer_stays_terminal(h: Harness) -> None:
     ("error_type", "status", "released"),
     [
         ("RateLimitError", None, True),
-        ("ServiceUnavailableError", None, True),
+        ("ServiceUnavailableError", None, False),
+        (None, 503, False),
         (None, 429, True),
         (None, 529, True),
         ("Timeout", None, False),
