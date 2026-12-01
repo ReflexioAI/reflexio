@@ -36,9 +36,6 @@ logger = logging.getLogger(__name__)
 reject_removed_env(os.environ, canonical="REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY")
 
 _DEFAULT_MAX_CONCURRENCY = 8
-REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY = positive_int_env(
-    "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY, logger
-)
 # Admission wait is also clamped by the caller's remaining deadline.
 _ACQUIRE_TIMEOUT_SECONDS = 30.0
 
@@ -62,24 +59,57 @@ class ProviderCapSaturatedError(Exception):
         self.circuit_route: str | None = None
 
 
-def _parse_per_provider_cap() -> dict[str, int]:
-    # Format: "zai=2,openai=16"
-    raw = env_str("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", "")
+def _parse_per_provider_cap(raw: str, *, strict: bool) -> dict[str, int]:
     out: dict[str, int] = {}
     for pair in raw.split(","):
-        if "=" not in pair:
-            continue
         provider, _, value = pair.partition("=")
         try:
             n = int(value.strip())
         except ValueError:
-            continue
+            n = 0
         if provider.strip() and n > 0:
             out[provider.strip()] = n
+        elif strict:
+            raise ValueError(
+                "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY requires positive provider capacities"
+            )
     return out
 
 
-_per_provider_cap: dict[str, int] = _parse_per_provider_cap()
+def _provider_capacity_policy() -> tuple[int, dict[str, int]]:
+    raw = env_str("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY")
+    legacy = _parse_per_provider_cap(
+        env_str("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES"), strict=False
+    )
+    if not raw.startswith("default="):
+        return (
+            positive_int_env(
+                "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY",
+                _DEFAULT_MAX_CONCURRENCY,
+                logger,
+            ),
+            legacy,
+        )
+
+    default, separator, pairs = raw.removeprefix("default=").partition(",")
+    try:
+        capacity = int(default)
+    except ValueError:
+        capacity = 0
+    if capacity <= 0:
+        raise ValueError(
+            "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY requires a positive default capacity"
+        )
+    overrides = _parse_per_provider_cap(pairs, strict=True) if separator else {}
+    if legacy and legacy != overrides:
+        raise ValueError(
+            "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY conflicts with "
+            "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES"
+        )
+    return capacity, overrides
+
+
+REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY, _per_provider_cap = _provider_capacity_policy()
 
 
 def _max_concurrency_for_provider(provider: str) -> int:

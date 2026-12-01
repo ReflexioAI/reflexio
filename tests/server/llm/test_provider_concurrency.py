@@ -1,8 +1,56 @@
+import runpy
 import time
 
 import pytest
 
 import reflexio.server.llm._provider_concurrency as pc
+
+
+@pytest.mark.parametrize(
+    ("capacity", "legacy_overrides", "expected"),
+    [
+        ("", "", (8, 8, 8)),
+        ("16", "zai=2,openai=4", (4, 2, 16)),
+        ("invalid", "zai=2,zai=0,openai=4", (4, 2, 8)),
+        ("default=16,openai=4,zai=2", "", (4, 2, 16)),
+        ("default=16,openai=4,zai=2", "zai=2,openai=4", (4, 2, 16)),
+        ("default=16", "", (16, 16, 16)),
+    ],
+)
+def test_provider_capacity_policy(monkeypatch, capacity, legacy_overrides, expected):
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", capacity)
+    monkeypatch.setenv(
+        "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", legacy_overrides
+    )
+    get_semaphore = runpy.run_path(pc.__file__)["_get_semaphore"]
+    assert (
+        tuple(
+            get_semaphore(provider)._value
+            for provider in ("openai", "zai", "anthropic")
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("capacity", "legacy_overrides", "error"),
+    [
+        ("default=0,openai=4", "", "positive default capacity"),
+        ("default=8,openai=0", "", "positive provider capacities"),
+        ("default=8,openai=private-label", "", "positive provider capacities"),
+        ("default=8,openai=4", "openai=3", "conflicts with"),
+    ],
+)
+def test_combined_provider_capacity_rejects_invalid_or_conflicting_values(
+    monkeypatch, capacity, legacy_overrides, error
+):
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", capacity)
+    monkeypatch.setenv(
+        "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", legacy_overrides
+    )
+    with pytest.raises(ValueError, match=error) as failure:
+        runpy.run_path(pc.__file__)
+    assert "private-label" not in str(failure.value)
 
 
 def _hold(model, started, release, results, idx):
