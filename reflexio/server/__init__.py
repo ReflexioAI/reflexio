@@ -3,7 +3,7 @@ import logging.handlers
 import os
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from threading import RLock
 from typing import TYPE_CHECKING, Any, cast
@@ -505,7 +505,6 @@ class _ServerRuntime:
     api_key: str
     storage_path: str
     logging_report: LoggingReport
-    provider_capacity: tuple[int, Mapping[str, int]]
 
 
 _runtime_lock = RLock()
@@ -528,15 +527,12 @@ def initialize_server_runtime() -> LoggingReport:
         _runtime_initializing = True
         try:
             load_local_launch_env(provision=False)
-            from reflexio.server._provider_capacity import (
-                resolve_provider_capacity_policy,
-            )
+            from reflexio.server._provider_capacity import provider_capacity_policy
             from reflexio.server.llm._openclaw_config import (
                 openclaw_executable,
             )
 
             openclaw_executable()
-            provider_capacity = resolve_provider_capacity_policy()
             validate_discovery_timing_env(os.environ)
             validate_aggregation_timing_env(os.environ)
             warn_retired_resume_timing(os.environ)
@@ -546,20 +542,11 @@ def initialize_server_runtime() -> LoggingReport:
             )
             report = configure_logging(**resolve_logging_env())  # type: ignore[arg-type]
             warn_retired_cache_capacity(os.environ)
-            _runtime_state = _ServerRuntime(
-                api_key, storage_path, report, provider_capacity
-            )
+            provider_capacity_policy()
+            _runtime_state = _ServerRuntime(api_key, storage_path, report)
             return report
         finally:
             _runtime_initializing = False
-
-
-def _runtime_provider_capacity() -> tuple[int, Mapping[str, int]]:
-    state = _runtime_state
-    if state is None:
-        initialize_server_runtime()
-        state = cast(_ServerRuntime, _runtime_state)
-    return state.provider_capacity
 
 
 def __getattr__(name: str) -> Any:

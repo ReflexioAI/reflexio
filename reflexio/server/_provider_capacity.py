@@ -2,12 +2,26 @@
 
 import logging
 import os
+from collections.abc import Mapping
+from threading import Lock
 
 from reflexio.removed_env import reject_removed_env
 from reflexio.server.env_utils import env_str, positive_int_env
 
 logger = logging.getLogger(__name__)
 _DEFAULT_MAX_CONCURRENCY = 8
+_policy_lock = Lock()
+_policy: tuple[int, Mapping[str, int]] | None = None
+
+
+def provider_capacity_policy() -> tuple[int, Mapping[str, int]]:
+    """Bind one policy for the admission registry's process lifetime."""
+    global _policy  # noqa: PLW0603
+    if _policy is None:
+        with _policy_lock:
+            if _policy is None:
+                _policy = resolve_provider_capacity_policy()
+    return _policy
 
 
 def _parse_per_provider_cap(raw: str, *, strict: bool) -> dict[str, int]:

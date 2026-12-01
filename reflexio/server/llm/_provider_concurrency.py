@@ -21,7 +21,9 @@ from typing import TYPE_CHECKING
 
 import litellm
 
-from reflexio.server import _runtime_provider_capacity as _provider_capacity_policy
+from reflexio.server._provider_capacity import (
+    provider_capacity_policy as _provider_capacity_policy,
+)
 from reflexio.server.llm.call_deadline import remaining_call_time
 from reflexio.server.operational_metrics import record_health
 
