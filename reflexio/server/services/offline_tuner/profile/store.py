@@ -11,9 +11,11 @@ Decision lifecycle, keyed by ``packet_id`` (unique per project)::
     pending  -> confirmed | rejected | invalidated
 
 ``reserved``
-    Written by ``reserve_profile_tuning`` before any provider I/O. Only
-    ``release_profile_tuning_reservation`` removes it, and only while it is
-    still ``reserved``.
+    Written by ``reserve_profile_tuning`` before any provider I/O. To retry
+    the packet, only ``release_profile_tuning_reservation`` removes it, and
+    only while it is still ``reserved`` after a provider refusal. Erasure is
+    separate: deleting the profile, clearing the user or purging the profile
+    removes the profile's attempts in any status, settled ones included.
 ``preserve``
     The model kept the profile unchanged. Terminal.
 ``failed``
@@ -167,7 +169,9 @@ class ProfileTuningStore(Protocol):
 
         ``served_model`` records the model the provider reported, or None when
         no provider answered. A correction requires its ``embedding`` and becomes
-        ``pending``; changed evidence settles the packet as ``invalidated``.
+        ``pending``. A correction or a ``preserve`` whose evidence or reserved
+        predecessor changed since the reservation settles the packet as
+        ``invalidated`` instead, and returns False.
         """
         ...
 

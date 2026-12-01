@@ -1023,26 +1023,55 @@ class SQLiteProfileTuningMixin:
         embedding: Sequence[float] | None = None,
         served_model: str | None = None,
     ) -> bool:
-        """Settle a ``reserved`` packet once."""
+        """Settle a ``reserved`` packet once.
+
+        A decision (``preserve`` or a correction) holds only for the packet it
+        was made on: if the evidence or the predecessor the packet was reserved
+        against changed, the packet settles ``invalidated`` instead.
+        """
         user = self._user_in_scope(selected)
         packet_id = selected.packet.packet_id
+        bindings = _packet_bindings(selected)
         if isinstance(outcome, str):
             if outcome not in {"preserve", "failed"}:
                 raise ValueError("Unknown profile tuner terminal outcome")
             with self.commit_scope():
-                return not self._subject_erasing(user) and self._settle(
-                    packet_id, user, outcome, served_model
-                )
-        bindings = _packet_bindings(selected)
+                if self._subject_erasing(user):
+                    return False
+                if outcome == "preserve" and not self._reservation_is_current(
+                    selected, user, bindings
+                ):
+                    self._settle(packet_id, user, "invalidated", served_model)
+                    return False
+                return self._settle(packet_id, user, outcome, served_model)
         _check_pending_correction(selected, outcome, bindings)
         vector = self._embedding_text(embedding)
         with self.commit_scope():
             if self._subject_erasing(user):
                 return False
-            if not self._packet_is_current(selected, user, bindings):
+            if not self._reservation_is_current(selected, user, bindings):
                 self._settle(packet_id, user, "invalidated", served_model)
                 return False
             return self._persist_pending(packet_id, user, outcome, vector, served_model)
+
+    def _reservation_is_current(
+        self, selected: ProfileTuningInput, user: str, bindings: list[Binding]
+    ) -> bool:
+        """Inside the writer: the evidence and the reserved predecessor still hold.
+
+        The predecessor guard also covers derived columns (the embedding) that
+        the canonical version leaves out, so a re-embedded predecessor fails it.
+        """
+        if not self._packet_is_current(selected, user, bindings):
+            return False
+        reserved = self.conn.execute(
+            "SELECT profile_id, predecessor_guard FROM profile_tuning_attempts "
+            "WHERE packet_id = ? AND user_id = ? AND status = 'reserved'",
+            (selected.packet.packet_id, user),
+        ).fetchone()
+        return reserved is None or reserved["predecessor_guard"] == (
+            self._predecessor_guard(reserved["profile_id"], user)
+        )
 
     def _settle(
         self,

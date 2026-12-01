@@ -646,6 +646,60 @@ def test_changed_evidence_settles_a_correction_as_invalidated(
     assert (attempt["status"], attempt["content"]) == ("invalidated", None)
 
 
+def test_a_changed_predecessor_settles_a_correction_as_invalidated(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """A correction reserved against an older predecessor is never saved.
+
+    Re-embedding a profile changes its predecessor guard but not its canonical
+    version, so the evidence check alone accepts the stale result, and the
+    unlocked reads (which do not compare the guard) would return it.
+    """
+    older = world.load()
+    world.pending(older)
+    world.admitted("r-later", [("user", "Coffee, black.")])
+    newer = world.load()
+    assert storage.reserve_profile_tuning(newer)
+    storage.conn.execute(
+        "UPDATE profiles SET embedding = ? WHERE profile_id = ?",
+        (json.dumps([0.5] * storage.embedding_dimensions), PROFILE),
+    )
+    storage.conn.commit()
+    assert not storage.finish_profile_tuning(
+        newer, world.correction(newer, "Black coffee."), embedding=world.embedding()
+    )
+    statuses = {
+        row["packet_id"]: (row["status"], row["content"])
+        for row in world.rows("profile_tuning_attempts")
+    }
+    assert statuses[newer.packet.packet_id] == ("invalidated", None)
+    # The earlier proposal is not superseded by the stale one.
+    assert statuses[older.packet.packet_id] == ("pending", "Drinks coffee.")
+    served = [
+        item.correction.content
+        for item in storage.list_pending_profile_tunings(user_id=USER)
+    ]
+    assert "Black coffee." not in served
+    assert [content for _, content in _fts(storage)[0]] == ["Drinks coffee."]
+
+
+def test_changed_evidence_settles_a_preserve_as_invalidated(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """A re-published interaction changes what the model kept the profile against."""
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    storage.conn.execute(
+        "UPDATE interactions SET content = 'I switched to tea.' "
+        "WHERE interaction_id = ?",
+        (world.fresh_user,),
+    )
+    storage.conn.commit()
+    assert not storage.finish_profile_tuning(selected, "preserve")
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert attempt["status"] == "invalidated"
+
+
 def test_confirmation_in_the_publication_commit(
     world: World, storage: SQLiteStorage
 ) -> None:
