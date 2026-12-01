@@ -1309,3 +1309,106 @@ def test_input_load_honors_an_erasure_that_lands_mid_read(
         )
         is None
     )
+
+
+def test_profile_tuning_call_stops_when_its_launcher_is_killed(tmp_path) -> None:
+    """A crashed tuner leaves no worker or worker child sending the packet.
+
+    The dispatcher's model call runs in the shared transport's completion
+    worker, which is bound to its launching process. Killing the launcher
+    mid-call stops the worker and a child its provider code started, so the
+    send hold's lease is only a bound on that stop, never the sole defence.
+    """
+    import contextlib
+    import os
+    import subprocess
+    import sys
+
+    import psutil
+
+    from tests.server.llm.test_native_cli_ownership import (
+        _PARENT_DEATH_STOP_BOUND_SECONDS,
+        _FakeProvider,
+        _stopped,
+    )
+
+    provider = _FakeProvider()
+    repo_root = Path(__file__).resolve().parents[5]
+    db_path = tmp_path / "tuner.db"
+    log = tmp_path / "launcher.log"
+    with log.open("wb") as output:
+        parent = subprocess.Popen(  # noqa: S603 - this test's own launching process
+            [
+                sys.executable,
+                "-c",
+                "from tests.server.services.storage.sqlite_storage."
+                "_profile_tuning_parent_death_helpers import main; main()",
+                str(db_path),
+                provider.url,
+                str(tmp_path / "cfg"),
+            ],
+            cwd=repo_root,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(repo_root),
+                "PYTHON_DOTENV_DISABLED": "1",
+                "LITELLM_LOCAL_MODEL_COST_MAP": "true",
+                "NO_PROXY": "127.0.0.1",
+                "no_proxy": "127.0.0.1",
+            },
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    tracked: dict[int, psutil.Process] = {}
+
+    def track(pid: int) -> None:
+        if pid not in tracked:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                tracked[pid] = psutil.Process(pid)
+
+    try:
+        end = time.monotonic() + 120
+        while True:
+            seen, pids = provider.senders()
+            for pid in pids:
+                track(pid)
+            with contextlib.suppress(psutil.NoSuchProcess):
+                for child in psutil.Process(parent.pid).children(recursive=True):
+                    track(child.pid)
+            if "workerchild" in seen or time.monotonic() >= end:
+                break
+            assert parent.poll() is None, log.read_text(errors="replace")[-3000:]
+            time.sleep(0.05)
+        assert "workerchild" in seen, "The tuning call never reached the provider"
+        assert tracked, "The tuning call did not run in a worker subprocess"
+        # The call is inside the dispatch scope: its send hold is recorded.
+        reader = sqlite3.connect(db_path, timeout=30)
+        try:
+            (holds,) = reader.execute(
+                "SELECT count(*) FROM profile_tuning_send_holds"
+            ).fetchone()
+        finally:
+            reader.close()
+        assert holds == 1
+
+        parent.kill()  # SIGKILL on POSIX, TerminateProcess on Windows.
+        parent.wait(timeout=10)
+        killed_at = time.monotonic()
+        while (
+            not all(_stopped(process) for process in tracked.values())
+            and time.monotonic() < killed_at + _PARENT_DEATH_STOP_BOUND_SECONDS
+        ):
+            time.sleep(0.05)
+        survivors = [pid for pid, process in tracked.items() if not _stopped(process)]
+        assert not survivors, f"Outlived the tuner process: {survivors}"
+        stopped_at = time.monotonic()
+        time.sleep(1.0)
+        assert provider.arrivals_after(stopped_at) == []
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=10)
+        for process in tracked.values():
+            with contextlib.suppress(psutil.NoSuchProcess):
+                process.kill()
+        provider.close()

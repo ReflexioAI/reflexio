@@ -39,8 +39,11 @@ has to differ.
   installs a model-call deadline inside the hold. A hold is live while its
   sender holds an OS file lock on its own sidecar file (a SQLite lock, so
   it is portable and released when the process dies, never by a clock), or
-  while its renewed lease has not lapsed: the lease covers a completion
-  worker that outlives a crashed sender, which its deadline stops first. A
+  while its renewed lease has not lapsed. The model call runs in the shared
+  transport's completion worker, which is bound to its launching process
+  (``run_bound_to_parent``, see ``docs/completion-worker-ownership.md``):
+  when a sender dies, its worker and anything that worker started stop on
+  their own, and the lease covers the moment between the two. A
   wall-clock jump therefore cannot free a live sender's hold, and a dead
   sender's hold is removed by the next user clear or dispatch for that user. The
   hold is released when the scope exits. It orders subject erasure only;
