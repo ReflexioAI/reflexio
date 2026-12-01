@@ -51,7 +51,6 @@ from reflexio.server.services.offline_tuner.exposure_receipts import (
 )
 from reflexio.server.services.offline_tuner.open_world_records import (
     EVIDENCE_REATTEMPT_COOLDOWN_SECONDS,
-    EVIDENCE_REATTEMPT_LOOKBACK_SECONDS,
     EVIDENCE_REATTEMPT_PREFIX,
     MAX_SAME_DAY_SWEEP_ATTEMPTS,
     NEVER_ATTEMPTED_EPOCH,
@@ -741,6 +740,10 @@ class SQLiteOpenWorldMixin:
             ``NEVER_ATTEMPTED_EPOCH``), then oldest last attempt first, ties by
             id.
         """
+        from reflexio.server.services.agent_success_evaluation.scheduler import (
+            GROUP_EVALUATION_DELAY_SECONDS,
+        )
+
         now, today = _clock_reading(self._sweep_progress_clock)
         params = {
             "now": now,
@@ -754,7 +757,7 @@ class SQLiteOpenWorldMixin:
             "attempt_cap": MAX_SAME_DAY_SWEEP_ATTEMPTS,
             "rate_limit_cooldown": RATE_LIMIT_RETRY_COOLDOWN_SECONDS,
             "evidence_cooldown": EVIDENCE_REATTEMPT_COOLDOWN_SECONDS,
-            "lookback": EVIDENCE_REATTEMPT_LOOKBACK_SECONDS,
+            "lookback": GROUP_EVALUATION_DELAY_SECONDS,
         }
         with self._lock:
             rows = self.conn.execute(_QUEUE_SQL, params).fetchall()

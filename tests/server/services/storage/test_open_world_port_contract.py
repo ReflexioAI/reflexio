@@ -430,6 +430,31 @@ class TestSQLiteOpenWorldPort(OpenWorldPortContract):
     pass
 
 
+@pytest.mark.parametrize(
+    ("evaluation_delay", "request_age", "readmitted"),
+    [(900, 750, True), (120, 300, False)],
+)
+def test_evidence_queue_uses_configured_evaluation_delay(
+    port_harness, monkeypatch, evaluation_delay, request_age, readmitted
+):
+    from reflexio.server.services.agent_success_evaluation import scheduler
+    from reflexio.test_support.open_world_port_contract import (
+        _USER,
+        _attempted_at,
+        _queued,
+        _spent,
+    )
+
+    monkeypatch.setattr(scheduler, "GROUP_EVALUATION_DELAY_SECONDS", evaluation_delay)
+    playbook_id, session = _spent(port_harness, session_only=True)
+    port_harness.seed_request(
+        session_id=session,
+        user_id=_USER,
+        at_epoch=_attempted_at(port_harness, playbook_id) - request_age,
+    )
+    assert (playbook_id in _queued(port_harness)) is readmitted
+
+
 @pytest.mark.parametrize("introduce_bundle", [False, True])
 def test_sqlite_refuses_receipt_backed_invalid_bundle_revision(
     port_harness, monkeypatch, introduce_bundle

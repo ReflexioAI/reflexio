@@ -460,17 +460,10 @@ EVIDENCE_REATTEMPT_PREFIX = "ineligible_"
 #: so this only stops one busy session re-admitting its playbook every tick.
 EVIDENCE_REATTEMPT_COOLDOWN_SECONDS = 300
 
-#: How far BEFORE an ``ineligible_*`` attempt a request still counts as new
-#: evidence. The attempt's bridge pass only judges sessions that are READY --
-#: a reaction settled ``REACTION_SETTLE_SECONDS`` (30), or the session idle for
-#: the judge's floor ``GROUP_EVALUATION_DELAY_SECONDS`` (600) -- so a session
-#: whose last request landed less than 600s before the attempt was still
-#: PENDING at it: invisible to that attempt, judgeable later. Without this the
-#: rule only counts activity AFTER the attempt, and a sweep that lands seconds
-#: after the last turn of sessions that then end loses the playbook its day.
-#: 600 is the longest pending case; it also covers the 30s settle and the 300s
-#: re-judge interval. Restated as a literal in a storage backend's SQL, which
-#: must agree with it.
+#: Historical contract for the deployed two-argument Postgres queue RPC.
+#: The SQLite queue now uses the configured evaluation inactivity delay from
+#: the scheduler. A request with a later readiness time can still be new
+#: evidence for an ineligible attempt even if it arrived before the attempt.
 EVIDENCE_REATTEMPT_LOOKBACK_SECONDS = 600
 
 #: The ordering key a playbook that has NEVER had a tick carries.
