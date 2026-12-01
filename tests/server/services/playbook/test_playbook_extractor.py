@@ -13,7 +13,7 @@ import os
 import tempfile
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -994,7 +994,13 @@ class TestRun:
 
 
 class TestResumableAgentPath:
-    """Tests for the config-gated resumable playbook extraction path."""
+    """Tests for the resumable single-call extraction path.
+
+    Ordinary text routes to the procedural engine (see
+    ``test_extract_playbook_entries_routes_by_source_modality``); this
+    single-call contract still serves expert/visual input, overflow windows
+    and retained older windows, so these tests call it directly.
+    """
 
     def test_generates_playbook_and_finalizes_agent_run(
         self,
@@ -1057,7 +1063,7 @@ class TestResumableAgentPath:
             patch.dict(os.environ, {"MOCK_LLM_RESPONSE": "false"}),
         ):
             persist_source_models(sqlite_storage, sample_request_interaction_models)
-            playbooks = extractor.extract_playbook_entries(
+            playbooks = extractor._extract_retained_or_special_entries(
                 sample_request_interaction_models[:1]
             )
 
@@ -1081,6 +1087,70 @@ class TestResumableAgentPath:
         )
 
 
+@pytest.mark.parametrize(
+    ("expert", "coordinated", "mock_mode", "engine"),
+    [
+        (False, False, False, "procedural"),
+        (True, False, False, "retained"),
+        (False, True, False, "retained"),
+        (False, False, True, "retained"),
+    ],
+)
+def test_extract_playbook_entries_routes_by_source_modality(
+    monkeypatch,
+    request_context,
+    mock_llm_client,
+    extractor_config,
+    service_config,
+    sample_request_interaction_models,
+    expert,
+    coordinated,
+    mock_mode,
+    engine,
+):
+    """Ordinary text uses the procedural engine; special inputs keep the
+    single-call contract the tests above exercise directly."""
+    from reflexio.server.services.extraction.overflow_coordinator import (
+        current_overflow_coordinator,
+    )
+    from reflexio.server.services.playbook.procedural import inline
+
+    monkeypatch.setenv("MOCK_LLM_RESPONSE", "true" if mock_mode else "false")
+    if expert:
+        sample_request_interaction_models[0].interactions[
+            1
+        ].expert_content = "Verify the receipt before retrying."
+    calls = []
+    monkeypatch.setattr(
+        inline,
+        "extract_inline",
+        lambda _extractor, groups: calls.append(("procedural", groups)) or [],
+    )
+    monkeypatch.setattr(
+        PlaybookExtractor,
+        "_extract_retained_or_special_entries",
+        lambda _self, groups: calls.append(("retained", groups)) or [],
+    )
+    extractor = PlaybookExtractor(
+        request_context=request_context,
+        llm_client=mock_llm_client,
+        extractor_config=extractor_config,
+        service_config=service_config,
+        agent_context="Test agent",
+    )
+    token = current_overflow_coordinator.set(
+        cast(Any, SimpleNamespace()) if coordinated else None
+    )
+    try:
+        assert (
+            extractor.extract_playbook_entries(sample_request_interaction_models) == []
+        )
+    finally:
+        current_overflow_coordinator.reset(token)
+
+    assert calls == [(engine, sample_request_interaction_models)]
+
+
 # ===============================
 # Test: Structured AgentPlaybook Extraction
 # ===============================
@@ -1093,6 +1163,10 @@ class TestStructuredPlaybookExtraction:
     and the extractor materialises ``result.output`` into ``UserPlaybook``
     entries. A degenerate loop that produces no usable finish_extraction output
     leaves ``result.output is None`` and the extractor returns ``[]``.
+
+    Ordinary text routes to the procedural engine; this contract still serves
+    expert/visual input, overflow windows and retained older windows, so these
+    tests call ``_extract_retained_or_special_entries`` directly.
     """
 
     def _make_extractor(
@@ -1162,7 +1236,7 @@ class TestStructuredPlaybookExtraction:
             patch.dict(os.environ, {"MOCK_LLM_RESPONSE": "false"}),
         ):
             persist_source_models(sqlite_storage, sample_request_interaction_models)
-            result = extractor.extract_playbook_entries(
+            result = extractor._extract_retained_or_special_entries(
                 sample_request_interaction_models
             )
 
@@ -1208,7 +1282,7 @@ class TestStructuredPlaybookExtraction:
             patch.dict(os.environ, {"MOCK_LLM_RESPONSE": "false"}),
         ):
             persist_source_models(sqlite_storage, sample_request_interaction_models)
-            result = extractor.extract_playbook_entries(
+            result = extractor._extract_retained_or_special_entries(
                 sample_request_interaction_models
             )
 
@@ -1241,7 +1315,7 @@ class TestStructuredPlaybookExtraction:
             patch.dict(os.environ, {"MOCK_LLM_RESPONSE": "false"}),
         ):
             persist_source_models(sqlite_storage, sample_request_interaction_models)
-            result = extractor.extract_playbook_entries(
+            result = extractor._extract_retained_or_special_entries(
                 sample_request_interaction_models
             )
 
@@ -1278,7 +1352,9 @@ class TestStructuredPlaybookExtraction:
             ),
         ):
             persist_source_models(sqlite_storage, sample_request_interaction_models)
-            extractor.extract_playbook_entries(sample_request_interaction_models)
+            extractor._extract_retained_or_special_entries(
+                sample_request_interaction_models
+            )
 
     @pytest.mark.parametrize(
         ("error", "expected_cause"),
@@ -1323,7 +1399,9 @@ class TestStructuredPlaybookExtraction:
             pytest.raises(RuntimeError) as raised,
         ):
             persist_source_models(sqlite_storage, sample_request_interaction_models)
-            extractor.extract_playbook_entries(sample_request_interaction_models)
+            extractor._extract_retained_or_special_entries(
+                sample_request_interaction_models
+            )
 
         assert str(raised.value) == (
             f"Playbook extraction failed without structured output: error {expected_cause}"
@@ -2242,7 +2320,7 @@ class TestRationaleRoundTrip:
             patch.dict(os.environ, {"MOCK_LLM_RESPONSE": "false"}),
         ):
             persist_source_models(sqlite_storage, sample_request_interaction_models)
-            result = extractor.extract_playbook_entries(
+            result = extractor._extract_retained_or_special_entries(
                 sample_request_interaction_models
             )
 
@@ -2420,7 +2498,7 @@ class TestPlaybookContentExtraction:
             patch.dict(os.environ, {"MOCK_LLM_RESPONSE": "false"}),
         ):
             persist_source_models(sqlite_storage, sample_request_interaction_models)
-            result = extractor.extract_playbook_entries(
+            result = extractor._extract_retained_or_special_entries(
                 sample_request_interaction_models
             )
 
@@ -2683,7 +2761,7 @@ def test_prepared_reference_instruction_reaches_direct_and_overflow_requests(
             present_extraction_chunk(prepared, prepared.chunks[0], ProtectedRecord()),
             pytest.raises(RequestCapturedError),
         ):
-            extractor.extract_playbook_entries(sessions)
+            extractor._extract_retained_or_special_entries(sessions)
     finally:
         current_overflow_coordinator.reset(token)
     instructions = [
