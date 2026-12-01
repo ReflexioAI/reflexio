@@ -2753,6 +2753,14 @@ def test_prepared_reference_instruction_reaches_direct_and_overflow_requests(
         raise RequestCapturedError
 
     monkeypatch.setattr(extractor_module, "run_resumable_extraction_agent", capture)
+    # Expert and overflow requests reach this path through the public entry
+    # point; ordinary uncoordinated text now routes to the procedural engine,
+    # so its retained-window request is driven directly.
+    extract = (
+        extractor.extract_playbook_entries
+        if expert or coordinated
+        else extractor._extract_retained_or_special_entries
+    )
     token = current_overflow_coordinator.set(
         cast(OverflowCoordinator, coordinator) if coordinated else None
     )
@@ -2761,7 +2769,7 @@ def test_prepared_reference_instruction_reaches_direct_and_overflow_requests(
             present_extraction_chunk(prepared, prepared.chunks[0], ProtectedRecord()),
             pytest.raises(RequestCapturedError),
         ):
-            extractor._extract_retained_or_special_entries(sessions)
+            extract(sessions)
     finally:
         current_overflow_coordinator.reset(token)
     instructions = [
