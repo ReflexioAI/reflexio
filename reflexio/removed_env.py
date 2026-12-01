@@ -49,7 +49,9 @@ REMOVED_ENV_ALIASES = {
     "PUBLIC_SCHEMA_AUDIT_ENABLED": "PUBLIC_SCHEMA_AUDIT_INTERVAL_SECONDS",
     "REFLEXIO_SEARCH_RECENCY_ENABLED": "REFLEXIO_SEARCH_RECENCY_POOL_SIZE",
     "REFLEXIO_SEARCH_JUDGE": "REFLEXIO_SEARCH_JUDGE_API_KEY",
-    "REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS": "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY",
+    "REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS": "REFLEXIO_LLM_PROVIDER_CAPACITY",
+    "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY": "REFLEXIO_LLM_PROVIDER_CAPACITY",
+    "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES": "REFLEXIO_LLM_PROVIDER_CAPACITY",
     "DEBUG_LOG_TO_CONSOLE": "REFLEXIO_LOG_PROFILE",
     "DATA_SUPABASE_DB_URL": "DATA_DB_URL",
     "POSTGRES_DB_URL": "DATA_DB_URL",
@@ -120,6 +122,12 @@ _OPTIMIZATION_GUIDANCE = (
     "and reclaims complete eligible job graphs. Select its capacity "
     "explicitly; zero disables it. Independent old caps, including "
     "zero and blank assignments, are never silently converted"
+)
+
+_PROVIDER_CAPACITY_GUIDANCE = (
+    "; put the existing default capacity first, then append the named provider "
+    "capacities, for example 16,openai=4,zai=2. If the default was unset use 8. "
+    "Remove the old assignments after migrating the limits"
 )
 
 # Registry order is the order of appended guidance; keep new guidance-bearing
@@ -277,10 +285,19 @@ REMOVED_ENV: tuple[RemovedEnv, ...] = (
     _renamed("REFLEXIO_SERVER_WORKERS", "server --workers N", _WORKERS_GUIDANCE),
     _renamed(
         "REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS",
+        "REFLEXIO_LLM_PROVIDER_CAPACITY",
+        "; capacity applies to every resolved provider. Dispatch without a permit is no longer supported",
+    ),
+    _renamed(
         "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY",
-        "; capacities now apply to every resolved provider; preserve "
-        "per-provider sizes with REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES. "
-        "Dispatch without a permit is no longer supported",
+        "REFLEXIO_LLM_PROVIDER_CAPACITY",
+        _PROVIDER_CAPACITY_GUIDANCE,
+    ),
+    RemovedEnv(
+        "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES",
+        "REFLEXIO_LLM_PROVIDER_CAPACITY",
+        guidance=_PROVIDER_CAPACITY_GUIDANCE,
+        shipped_blank=True,
     ),
     _renamed(
         "REFLEXIO_SEARCH_DEADLINE_ENABLED",
