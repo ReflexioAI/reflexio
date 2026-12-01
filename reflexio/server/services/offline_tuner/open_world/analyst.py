@@ -1534,7 +1534,7 @@ def reply_is_rate_limit_envelope(text: str) -> bool:
     """
     try:
         body = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     envelope = body.get("base_resp") if isinstance(body, dict) else None
     code = envelope.get("status_code") if isinstance(envelope, dict) else None

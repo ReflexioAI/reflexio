@@ -102,8 +102,13 @@ def remaining_percent(result: Any) -> float | None:
     """
     if not isinstance(result, dict):
         return None
-    if result.get("ordinaryUsageAllowed") is False:
+    permission = result.get("ordinaryUsageAllowed", True)
+    if permission is False:
         return 0.0
+    if permission is None:
+        # "Null means unavailable; clients must not infer recovery from
+        # percentages or reset times" (the response schema).
+        return None
     snapshots = [result.get("rateLimits")]
     buckets = result.get("rateLimitsByLimitId")
     if isinstance(buckets, dict):

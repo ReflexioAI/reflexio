@@ -120,6 +120,10 @@ def test_no_codex_executable_is_unknown(
         ({"rateLimits": {"primary": {"usedPercent": float("-inf")}}}, None),
         ({"rateLimits": {"primary": {"usedPercent": float("nan")}}}, None),
         ({"rateLimits": None}, None),
+        (
+            {"ordinaryUsageAllowed": None, "rateLimits": {"primary": _window(1)}},
+            None,
+        ),
         (None, None),
         (json.loads('{"rateLimits": {}}'), None),
         (

@@ -360,6 +360,7 @@ def test_the_call_lock_is_held_until_the_provider_permit_retires(
         ('{"base_resp": {"status_code": "1002"}}', False),
         ('{"base_resp": {"status_code": 0}}', False),
         ("not json base_resp 1002", False),
+        ("[" * 100_000, False),
     ],
 )
 def test_only_a_whole_envelope_reply_pauses(
