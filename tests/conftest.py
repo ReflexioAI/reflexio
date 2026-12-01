@@ -393,22 +393,27 @@ def _fast_discovery_policy(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # The local server entrypoint hands its settings source to workers by writing
-# local_worker_env() into os.environ. Tests drive that entrypoint in-process,
-# and a leaked PYTHON_DOTENV_DISABLED=1 silently changes which dotenv later
-# tests in the same worker bind. Derive the keys from the writer itself.
+# local_worker_env() into os.environ, and load_local_launch_env() records that
+# source in env_loader._local_launch_source. Tests drive both in-process, so
+# either one leaking silently changes which dotenv address a later test in the
+# same worker binds. Derive the env keys from the writer itself.
 _WORKER_HANDOFF_ENV = tuple(env_loader.local_worker_env())
 
 
 @pytest.fixture(autouse=True)
 def _restore_worker_handoff_env() -> Iterator[None]:
-    """Undo an in-process entrypoint's worker settings handoff after each test.
+    """Undo an in-process entrypoint's settings-source handoff after each test.
 
     A snapshot rather than ``monkeypatch.delenv``: monkeypatch records nothing
     for a key that is absent at the time, so it would not remove one a test
-    added later.
+    added later. The recorded launch source is restored the same way: a capture
+    made in a shared working directory (the checkout) would otherwise override
+    a later test's own project dotenv there.
     """
     before = {name: os.environ.get(name) for name in _WORKER_HANDOFF_ENV}
+    launch_source = env_loader._local_launch_source
     yield
+    env_loader._local_launch_source = launch_source
     for name, value in before.items():
         if value is None:
             os.environ.pop(name, None)
