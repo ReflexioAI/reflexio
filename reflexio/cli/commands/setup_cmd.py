@@ -66,7 +66,7 @@ _PROVIDERS: dict[str, dict[str, str]] = {
     "xai": {"env_var": "XAI_API_KEY", "model": "grok-4.3", "display": "xAI"},
     "moonshot": {
         "env_var": "MOONSHOT_API_KEY",
-        "model": "moonshot-v1-8k",
+        "model": "kimi-k3.1-pro",
         "display": "Moonshot",
     },
     "zai": {"env_var": "ZAI_API_KEY", "model": "glm-4-flash", "display": "ZAI"},

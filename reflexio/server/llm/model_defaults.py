@@ -264,11 +264,16 @@ _PROVIDER_DEFAULTS: dict[str, ProviderDefaults] = {
         pre_retrieval="xai/grok-4.3",
         embedding=None,
     ),
+    # kimi-k3.1-pro is the cheapest current Moonshot model; the moonshot-v1
+    # family is deprecated and the K2 series is closed to new accounts
+    # (https://platform.kimi.ai/docs/models.md). It always reasons and fixes
+    # temperature at 1.0; LiteLLM drops temperature for Moonshot reasoning
+    # models (https://platform.kimi.ai/docs/api/models-overview.md).
     "moonshot": ProviderDefaults(
-        generation="moonshot/moonshot-v1-8k",
-        evaluation="moonshot/moonshot-v1-8k",
-        should_run="moonshot/moonshot-v1-8k",
-        pre_retrieval="moonshot/moonshot-v1-8k",
+        generation="moonshot/kimi-k3.1-pro",
+        evaluation="moonshot/kimi-k3.1-pro",
+        should_run="moonshot/kimi-k3.1-pro",
+        pre_retrieval="moonshot/kimi-k3.1-pro",
         embedding=None,
     ),
     "zai": ProviderDefaults(

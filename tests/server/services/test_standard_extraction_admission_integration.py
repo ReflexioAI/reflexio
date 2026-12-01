@@ -177,7 +177,7 @@ def test_opaque_cli_provider_retains_its_existing_extraction_adapter(
     "provider,model",
     [
         ("xai", "xai/grok-4.3"),
-        ("moonshot", "moonshot/moonshot-v1-8k"),
+        ("moonshot", "moonshot/kimi-k3.1-pro"),
         ("zai", "zai/glm-5.2"),
     ],
 )

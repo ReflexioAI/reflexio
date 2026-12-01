@@ -13,7 +13,7 @@ from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 
 @pytest.mark.parametrize(
     "model",
-    ["xai/grok-4.3", "moonshot/moonshot-v1-8k", "zai/glm-5.2", "zai/glm-5.3-flashx"],
+    ["xai/grok-4.3", "moonshot/kimi-k3.1-pro", "zai/glm-5.2", "zai/glm-5.3-flashx"],
 )
 def test_native_default_route_admits_positive_input_without_operator_override(
     monkeypatch, model
