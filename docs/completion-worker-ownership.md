@@ -54,7 +54,7 @@ completes, the owner also stops anything the CLI left running in its group or
 job before it publishes the retirement receipt, and withholds the receipt (retaining admission) if a Windows job cannot be confirmed empty. On
 Windows the owner runs in a Job Object, so every process it starts belongs to
 the job even after the CLI root exits; the owner terminates the other members
-and then records retirement as usual. A descendant that starts its own session
+and then records retirement as usual. If the job cannot be created, the owner refuses to launch rather than report cleanup it cannot verify. A descendant that starts its own session
 or breaks away from the job escapes this containment.
 
 ## Embedded listener loss

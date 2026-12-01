@@ -304,7 +304,7 @@ def _contain_self_in_job() -> int | None:
         and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
     ):
         return job
-    logger.warning("Process job unavailable; stopping descendants by taskkill /T")
+    logger.warning("Process job unavailable on Windows")
     return None
 
 
@@ -399,7 +399,7 @@ def _retire_cli_tree(process: subprocess.Popen[str]) -> bool:
     """
     if os.name == "nt":
         if _owner_job is None:
-            return True  # No containment exists; logged when the job failed.
+            return False  # Unreachable: a launch requires the job.
         return _terminate_other_job_members(_owner_job, last_resort=False)
     # SIGKILL cannot be caught, and the group id stays reserved while any
     # member is alive; a member left as a zombie is no longer running.
@@ -754,6 +754,8 @@ def _run(
         with _launch_lock:
             if _parent_exited.is_set():
                 raise OSError("Native CLI launching process exited")
+            if os.name == "nt" and _owner_job is None:
+                raise OSError("Native CLI containment (Windows job) is unavailable")
             process = subprocess.Popen(  # noqa: S603 — constructed provider argv
                 argv,
                 stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
@@ -793,6 +795,10 @@ def native_cli_main(
     directory_name: str, counter: int, deadline: float, supervised: bool = False
 ) -> int | None:
     """Publish a terminal receipt only after native exit and stream retirement."""
+    global _owner_job
+    # Windows contains every process this owner starts in its job; without
+    # one, ``_run`` refuses to launch rather than report unverified cleanup.
+    _owner_job = _contain_self_in_job()
     directory = Path(directory_name)
     if supervised:
         lease = try_scratch_lease(directory, "broker")
@@ -855,7 +861,6 @@ if __name__ == "__main__":
         sys.exit(_retire_current_generation(Path(sys.argv[2])))
     # The launching process holds this owner's stdin open until it collects
     # the owner. EOF means it died: stop the CLI and everything it started.
-    _owner_job = _contain_self_in_job()
     stop_with_parent(_stdin_closed, _stop_cli_after_parent_exit, int(sys.argv[4]))
     sys.exit(
         native_cli_main(
