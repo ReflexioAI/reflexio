@@ -741,6 +741,12 @@ def test_quoted_coverage_union_preserves_new_text_between_old_excerpts():
 
 @pytest.mark.parametrize("failure", ["capacity", "parse", "fallback"])
 def test_capacity_correction_is_bounded_and_exhaustion_stays_typed(failure):
+    """Only an evaluated, still-oversized correction is a capacity overrun.
+
+    A capacity overrun skips the window, so a correction with no evaluated
+    reply (unparsable, or the ladder moving to a fallback) stays an ordinary
+    failure; either way no fallback call is spent.
+    """
     from unittest.mock import Mock
 
     from reflexio.server.llm._litellm_types import LiteLLMClientError
@@ -748,14 +754,22 @@ def test_capacity_correction_is_bounded_and_exhaustion_stays_typed(failure):
         InputBudgetExceededError,
         extraction_provider_guard,
     )
+    from reflexio.server.services.extraction.protected_pass import (
+        EvidenceCorrectionUnansweredError,
+    )
 
+    expected = {
+        "capacity": InputBudgetExceededError,
+        "parse": LiteLLMClientError,
+        "fallback": EvidenceCorrectionUnansweredError,
+    }[failure]
     reservation = Mock()
     original = extraction_provider_guard.set(reservation)
     oversized = Mock(side_effect=InputBudgetExceededError("record capacity"))
     output = ProtectedRecordSelection()
     try:
         with (
-            pytest.raises(InputBudgetExceededError, match="record capacity"),
+            pytest.raises(expected),
             evidence_selection_repair_scope(oversized) as validate,
         ):
             guard = extraction_provider_guard.get()

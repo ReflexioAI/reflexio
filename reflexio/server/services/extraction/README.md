@@ -141,8 +141,10 @@ overflow cannot become saved receipts or publish output. Existing v1 quotation
 receipts remain reusable under their original source and quota checks.
 Complete-prompt admission targets 65,536 budgeted tokens after the 20% counting
 margin, while reserving output and respecting each model's actual capacity.
-One capacity correction may select fewer new snippets; a failed correction
-remains a typed capacity hold and cannot spend fallback calls. Shared quotations
+One capacity correction may select fewer new snippets and cannot spend
+fallback calls. A correction that is evaluated and still too large is a
+capacity overrun (the window is skipped); one with no evaluated reply (provider
+failure, unparsable reply, or the ladder moving on) is an ordinary retry. Shared quotations
 already physically covered are reused without duplicating their record cost.
 Reconstructed playbooks retain the persisted parent's creation time, and each
 consolidation receipt binds only its participating historical witnesses. Resumed
