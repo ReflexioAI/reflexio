@@ -226,3 +226,26 @@ def test_report_never_fetches_learning_content_and_uses_indexes(storage, clock):
     assert "extraction_admission_time" in plan
     assert "extraction_window_completion" in plan
     assert plan.count("extraction_request_arrivals") >= 2
+
+
+def test_a_skipped_window_is_never_on_time(storage, clock):
+    publish(storage, 2, request_id="skipped", width=2, stride=1)
+    publish(storage, 2, request_id="learned", user="other", width=2, stride=1)
+    while claim := storage.claim_extraction("test", 300):
+        user, token = claim
+        window = storage.prepare_extraction(user, token)
+        if window is None:
+            continue
+        if user == "u":
+            storage.skip_extraction_window(
+                window, token, "input_budget_exceeded", "E@x.py:1"
+            )
+        else:
+            with storage.commit_scope():
+                storage.complete_extraction(window, token, {})
+                storage.ack_extraction_effects(window.window_id)
+    result = report(storage, clock)
+    assert result["eligible_admissions"] == 2
+    assert result["skipped"] == result["on_time"] == 1
+    assert result["one_minute_fraction_lower_bound"] == 0.5
+    assert result["current_reasons"] == {"covered": 1, "input_budget_exceeded": 1}

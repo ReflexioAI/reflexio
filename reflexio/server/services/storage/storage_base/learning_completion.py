@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 from reflexio.server.work_scope import current_project_id
 
+from ._extraction_stream import SKIP_EFFECTS_PATTERN
+
 if TYPE_CHECKING:
     from ._extraction_stream import StreamSQL
 
@@ -32,10 +34,11 @@ def _page(
     project = current_project_id() or ""
     projections = []
     parameters: list[Any] = [project, start, end, *after, limit, project, project]
+    windows = db.table("extraction_windows")
     for kind in ("profile", "playbook"):
         projections.extend(
             (
-                f"(SELECT w.completed_at FROM {db.table('extraction_windows')} w "
+                f"(SELECT w.completed_at FROM {windows} w "
                 "WHERE w.user_id=p.user_id AND w.project_id=? "
                 f"AND w.kind='{kind}' AND w.completed=1 "
                 "AND w.predecessor<p.surviving AND w.end_seq>=p.surviving "
@@ -44,9 +47,20 @@ def _page(
                 f"c_{kind}.last_error AS {kind}_last_error",
                 f"c_{kind}.retry_at AS {kind}_retry_at",
                 f"c_{kind}.window_id AS {kind}_window_id",
+                # Any skipped window among those covering the request: the
+                # end_seq range is bounded by the window reaching ``surviving``.
+                f"(SELECT 1 FROM {windows} w WHERE w.user_id=p.user_id "
+                f"AND w.project_id=? AND w.kind='{kind}' AND w.completed=1 "
+                "AND w.end_seq>=p.min_seq AND w.end_seq<=COALESCE("
+                f"(SELECT MIN(w2.end_seq) FROM {windows} w2 WHERE w2.user_id=p.user_id "
+                f"AND w2.project_id=? AND w2.kind='{kind}' AND w2.completed=1 "
+                "AND w2.end_seq>=p.surviving),p.surviving) "
+                "AND w.predecessor<p.surviving AND w.effects_done=1 "
+                "AND CAST(w.effects AS TEXT) LIKE ? "
+                f"LIMIT 1) AS {kind}_skipped",
             )
         )
-        parameters.append(project)
+        parameters.extend((project, project, project, SKIP_EFFECTS_PATTERN))
     parameters.extend((project, project))
     return db.query(
         "WITH admissions AS ("
@@ -117,6 +131,9 @@ def _classify(row: dict[str, Any], observed_at: float) -> tuple[str, str]:
         else:
             reason = "awaiting_coverage"
         return "overdue_unfinished", reason
+    # Covered, but a window was closed without learning from it: never on time.
+    if any(row[f"{kind}_skipped"] for kind in required):
+        return "skipped", "input_budget_exceeded"
     if unknown:
         return "unknown", "completion_timestamp_unavailable"
     if max(completed) - row["admitted_at"] <= TARGET_SECONDS:
@@ -134,8 +151,9 @@ def completion_report(
 ) -> dict[str, Any]:
     """Return a conservative rate for a mature cohort of retained admissions.
 
-    Unknown completion times stay in the denominator. Erased/inapplicable rows
-    are explicitly excluded. Missing admission timestamps cannot be assigned to
+    Unknown completion times stay in the denominator. Requests covered by a
+    window skipped for capacity count as ``skipped``: in the denominator, never
+    on time. Erased/inapplicable rows are explicitly excluded. Missing admission timestamps cannot be assigned to
     a time cohort. Concurrent erasure/retention can remove entire records, so
     this is never an audit of deleted history or a repeatable-read snapshot.
     """
@@ -151,7 +169,14 @@ def completion_report(
         raise ValueError("Require page_size 1..500 and max_requests 1..100000")
     counts: Counter[str] = Counter(
         dict.fromkeys(
-            ("on_time", "completed_late", "overdue_unfinished", "unknown", "excluded"),
+            (
+                "on_time",
+                "completed_late",
+                "skipped",
+                "overdue_unfinished",
+                "unknown",
+                "excluded",
+            ),
             0,
         )
     )

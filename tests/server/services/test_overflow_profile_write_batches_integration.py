@@ -240,15 +240,29 @@ def test_reply_that_never_fits_fails_fast(pipeline, monkeypatch):
     cursor, _run_row, checkpoint = _state(storage, window_id)
     sizes = [_requested_size(params) for params in _extraction_params(dispatch)]
     # One worker turn: every cut-off reply halves the batch, and a single
-    # profile that does not fit holds the window instead of spending steps.
+    # profile that does not fit fails the turn instead of spending steps. That
+    # first cut-off may be transient, so it is an ordinary retry, not a skip.
     halvings = []
     for size in sizes:
         if not halvings or halvings[-1] != size:
             halvings.append(size)
     assert halvings == [8, 4, 2, 1]
-    assert cursor["retry_at"] == float("inf")
-    assert cursor["last_error"] == "input_budget_exceeded"
+    assert cursor["window_id"] == window_id and cursor["attempts"] == 1
+    assert cursor["retry_at"] != float("inf")
+    assert not str(cursor["last_error"]).startswith("input_budget")
     assert storage.count_all_profiles() == 0
     # Steps were not burnt on identical resends: four halvings, four steps.
     assert checkpoint["active_child"]["max_steps_remaining"] == 8 - 3
     assert checkpoint["active_child"]["profile_batches"]["size"] == 1
+    # The retry resends the same single-profile request; it is never a skip.
+    # (It stays bounded by the window attempt ceiling, which parks it.)
+    _make_due(storage)
+    pipeline[1].drain_org(storage.org_id, 1, 300)
+    single = Counter(
+        _identity(params)
+        for params in _extraction_params(dispatch)
+        if _requested_size(params) == 1
+    )
+    assert max(single.values()) >= 2
+    assert storage.extraction_status("u", "batched")["status"] == "pending"
+    assert _state(storage, window_id)[0]["window_id"] == window_id

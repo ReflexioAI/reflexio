@@ -139,3 +139,22 @@ def test_completed_learning_reports_counts(runner, app, mock_client):
     assert result.exit_code == 0, result.output
     assert "Extraction: 3 profile(s) added, 2 playbook(s) added" in result.output
     assert "deferred" not in result.output
+
+
+@pytest.mark.parametrize(("profiles", "shown"), [(0, False), (2, True)])
+def test_skipped_learning_says_so_and_keeps_real_counts(
+    runner, app, mock_client, profiles, shown
+):
+    mock_client.publish_interaction.return_value = PublishUserInteractionResponse(
+        success=True,
+        request_id="r-1",
+        profiles_added=profiles,
+        playbooks_added=0,
+        learning_status="skipped",
+        learning_reason="input_budget_exceeded",
+    )
+    result = runner.invoke(app, ["publish", "--wait", "--data", json.dumps(_payload())])
+    assert result.exit_code == 0, result.output
+    assert "partly skipped (input_budget_exceeded)" in result.output
+    assert ("2 profile(s) added" in result.output) is shown
+    assert "0 profile(s) added" not in result.output

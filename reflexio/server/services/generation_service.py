@@ -663,6 +663,7 @@ class GenerationService:
     ) -> None:
         """Wait (bounded) for this committed request's extraction coverage."""
         from reflexio.server.services.durable_learning.waiting import (
+            TERMINAL_LEARNING_STATUSES,
             acquire_waiter,
             coverage_stalled,
             release_waiter,
@@ -680,7 +681,7 @@ class GenerationService:
                     deadline = publish_start + 240
                     while time.perf_counter() < deadline:
                         status = storage.extraction_status(user_id, request_id)
-                        if status["status"] == "done":
+                        if status["status"] in TERMINAL_LEARNING_STATUSES:
                             break
                         # A partial window needs input this caller does
                         # not have, so the remaining deadline cannot

@@ -14,12 +14,12 @@ from reflexio.server.llm.failure import output_was_truncated
 from reflexio.server.llm.input_budget import (
     ExtractionInputIntegrityError,
     InputBudgetExceededError,
-    OutputTruncatedRequestError,
 )
 from reflexio.server.services.extraction.profile_write_batches import (
     PROFILE_WRITE_BATCH_SIZE,
     PROFILE_WRITE_MAX_BATCHES,
     ProfileWriteBatches,
+    ProfileWriteTruncatedError,
     strip_request_suffix,
 )
 from reflexio.server.services.profile.profile_generation_service_utils import (
@@ -105,7 +105,7 @@ def test_shrink_halves_then_fails_fast_at_one_profile():
         state.shrink()
         sizes.append(state.size)
     assert sizes == [8, 4, 2, 1]
-    with pytest.raises(OutputTruncatedRequestError):
+    with pytest.raises(ProfileWriteTruncatedError):
         state.shrink()
 
 

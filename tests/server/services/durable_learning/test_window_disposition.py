@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -70,6 +71,15 @@ from reflexio.server.services.storage.storage_base._extraction_stream import (
     OverflowAttemptBudgetExceededError,
     Window,
 )
+
+
+@pytest.fixture(autouse=True)
+def _admitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The skip's admission recheck needs a real lease; the doubles have none."""
+    monkeypatch.setattr(
+        worker_module, "_admitted_window_write", lambda *_a: nullcontext()
+    )
+
 
 CONFIG = "input_budget_configuration_error"
 EXCEEDED = "input_budget_exceeded"
@@ -134,6 +144,12 @@ class _Storage:
         self.calls.append(("fail_extraction_input_budget", reason, park))
         return self._input_parked
 
+    def skip_extraction_window(
+        self, window: Window, token: str, reason: str, error: str
+    ) -> bool:
+        self.calls.append(("skip_extraction_window", reason, error))
+        return True
+
     def retry_extraction(
         self, window: Window, token: str, error: str, **kwargs: Any
     ) -> bool:
@@ -176,6 +192,22 @@ def _parked_input(error: str, label: str = CONFIG) -> tuple[int, str]:
         E,
         f"Extraction input parked kind=profile reason={label} status_reason={CONFIG} "
         f"error={error} at=unknown",
+    )
+
+
+def _skipped(error: str) -> tuple[Any, ...]:
+    """A capacity hold: the window is skipped, never parked or held."""
+    return (
+        "skipped",
+        [("skip_extraction_window", EXCEEDED, f"{error}@unknown")],
+        [("worker.windows_skipped", {"reason": EXCEEDED})],
+        [
+            (
+                W,
+                "event=extraction_window_skipped kind=profile "
+                f"reason={EXCEEDED} error={error}@unknown inputs=0",
+            )
+        ],
     )
 
 
@@ -457,11 +489,7 @@ CASES: list[Case] = [
         lambda: _from(
             InputBudgetExceededError("x"), ExtractionInputIntegrityError("x")
         ),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "InputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("InputBudgetExceededError"),
     ),
     Case(
         "protected-quote-ambiguity-is-integrity",
@@ -484,58 +512,34 @@ CASES: list[Case] = [
     Case(
         "exceeded",
         lambda: InputBudgetExceededError("x"),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "InputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("InputBudgetExceededError"),
     ),
     Case(
         "output-truncated-is-exceeded",
         lambda: OutputTruncatedRequestError("x"),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "OutputTruncatedRequestError")],
-        storage={"input_parked": True},
+        *_skipped("OutputTruncatedRequestError"),
     ),
     Case(
         "provider-input-overflow-is-exceeded",
         lambda: ProviderInputOverflowError({"model": "m"}),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "ProviderInputOverflowError")],
-        storage={"input_parked": True},
+        *_skipped("ProviderInputOverflowError"),
     ),
     Case(
         "extraction-input-exceeded",
         lambda: ExtractionInputBudgetExceededError("x"),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "ExtractionInputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("ExtractionInputBudgetExceededError"),
     ),
     Case(
         "overflow-attempts-exceeded",
         lambda: OverflowAttemptBudgetExceededError("x"),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "OverflowAttemptBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("OverflowAttemptBudgetExceededError"),
     ),
     Case(
         "outermost-budget-link-wins-exceeded",
         lambda: _from(
             InputBudgetExceededError("x"), InputBudgetConfigurationError("x")
         ),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "InputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("InputBudgetExceededError"),
     ),
     Case(
         "outermost-budget-link-wins-configuration",
@@ -550,11 +554,7 @@ CASES: list[Case] = [
     Case(
         "exceeded-from-saved-output-does-not-park",
         lambda: _from(InputBudgetExceededError("x"), SavedOutputIncompatibleError("x")),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "InputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("InputBudgetExceededError"),
     ),
     Case(
         "input-budget-beats-outage",
@@ -915,3 +915,86 @@ def test_transition_hold_precedes_input_disposition_without_retry(
         == "transition_held"
     )
     assert storage.calls == [("yield_extraction_turn", "u1")]
+
+
+def test_a_window_storage_will_not_skip_is_held_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unowned legacy window: storage refuses the skip, the hold persists."""
+
+    class _Refusing(_Storage):
+        def skip_extraction_window(
+            self, window: Window, token: str, reason: str, error: str
+        ) -> bool:
+            super().skip_extraction_window(window, token, reason, error)
+            return False
+
+    health: list[tuple[str, dict[str, str]]] = []
+    monkeypatch.setattr(
+        worker_module,
+        "record_health",
+        lambda name, **labels: health.append((name, labels)),
+    )
+    storage = _Refusing()
+    outcome = DurableLearningWorker._handle_window_failure(
+        cast(BaseStorage, storage), _window(), "tok", InputBudgetExceededError("x")
+    )
+    assert outcome == "input_budget_failure"
+    assert storage.calls == [
+        ("skip_extraction_window", EXCEEDED, "InputBudgetExceededError@unknown"),
+        ("fail_extraction_input_budget", EXCEEDED, False),
+    ]
+    assert health == [("worker.input_budget_failures", {"reason": EXCEEDED})]
+
+
+def test_a_skip_refused_by_learning_admission_yields_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sealed dataset or changed grant leaves the window intact."""
+    from reflexio.server.services.storage.storage_base.learning_transition import (
+        LearningTransitionBlockedError,
+    )
+
+    @contextmanager
+    def sealed(*_args: Any):
+        raise LearningTransitionBlockedError("Learning admission revision changed")
+        yield
+
+    monkeypatch.setattr(worker_module, "_admitted_window_write", sealed)
+    health: list[tuple[str, dict[str, str]]] = []
+    monkeypatch.setattr(
+        worker_module,
+        "record_health",
+        lambda name, *_a, **labels: health.append((name, labels)),
+    )
+    storage = _Storage()
+    outcome = DurableLearningWorker._handle_window_failure(
+        cast(BaseStorage, storage), _window(), "tok", InputBudgetExceededError("x")
+    )
+    assert outcome == "transition_held"
+    assert storage.calls == [("yield_extraction_turn", "u1")]
+    assert health == [("learning.transition_held", {"kind": "counter"})]
+
+
+def test_a_selected_turn_that_skipped_its_window_reports_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A committed skip is final; reporting it as held would invite a retry."""
+    from types import SimpleNamespace
+
+    from reflexio.server.services.durable_learning import selected_learning
+
+    monkeypatch.setattr(
+        selected_learning,
+        "current_selected_learning",
+        lambda: SimpleNamespace(fingerprint=lambda: "digest"),
+    )
+
+    def skipped_turn(_self: Any, _org: str, _lease: int, record: Any) -> int:
+        record.outcome = "skipped"
+        return 0
+
+    monkeypatch.setattr(DurableLearningWorker, "_turn", skipped_turn)
+    worker = DurableLearningWorker(lambda _org: cast(Any, None))
+    result = worker.run_selected_turn(cast(Any, SimpleNamespace(org_id="org1")))
+    assert (result.status, result.reason) == ("completed", "selected_window_skipped")

@@ -64,6 +64,11 @@ class _AdmittedWork:
 
 
 _work: ContextVar[_AdmittedWork | None] = ContextVar("learning_work", default=None)
+# The admission a root's execution ran under when it raised, kept for the
+# failure handler's write (``failed_learning_work_scope``) after the scope ends.
+_failed: ContextVar[_AdmittedWork | None] = ContextVar(
+    "failed_learning_work", default=None
+)
 
 
 def current_learning_work() -> LearningWork | None:
@@ -116,7 +121,45 @@ def learning_work_scope(storage: BaseStorage, work: LearningWork) -> Iterator[No
     with storage.commit_scope():
         _require_user_work_owner(storage).fence(storage)
         state = storage.fence_learning_transition()
-    token = _work.set(_AdmittedWork(storage, work, state))
+    admitted = _AdmittedWork(storage, work, state)
+    _failed.set(None)
+    token = _work.set(admitted)
+    try:
+        yield
+    except BaseException:
+        _failed.set(admitted)
+        raise
+    finally:
+        _work.reset(token)
+
+
+@contextmanager
+def failed_learning_work_scope(
+    storage: BaseStorage, work: LearningWork
+) -> Iterator[None]:
+    """Rebind the admission under which ``work``'s execution just failed.
+
+    A failure handler that changes learning state (closing the window) must be
+    fenced against the revision the failed execution was admitted under, not a
+    fresh one: a seal and reopen during the execution then refuses the write.
+    An admission still bound in this context (a selected turn) is used as is.
+    Without a retained admission for this exact root (the failure came before
+    execution was admitted), it binds a fresh one, as ``learning_work_scope``.
+    """
+    retained = _failed.get()
+    _failed.set(None)
+    if (
+        _work.get() is not None
+        or retained is None
+        or retained.storage is not storage
+        or retained.work != work
+    ):
+        # A still-bound admission (a selected turn) is the one to fence by.
+        with learning_work_scope(storage, work):
+            yield
+        return
+    _check_scope(storage, work)
+    token = _work.set(retained)
     try:
         yield
     finally:
