@@ -56,6 +56,9 @@ from reflexio.server.llm.rerank.common import reranker_enabled
 from reflexio.server.operation_limiter import available_memory_for_optional_work
 from reflexio.server.prompt.prompt_manager import PromptManager
 from reflexio.server.services.embedding_text import resolve_retrieval_threshold
+from reflexio.server.services.offline_tuner.profile.records import (
+    PROVISIONAL_PROFILE_FEATURE,
+)
 from reflexio.server.services.pre_retrieval import QueryReformulator
 from reflexio.server.services.profile.attention import (
     candidate_attention,
@@ -1469,11 +1472,32 @@ def _unwrap_items(items: list[Any]) -> list[Any]:
 
 
 def _entity_key(kind: str, item: Any) -> EntityKey | None:
-    """Return the session-dedup key for a (possibly score-wrapped) item."""
-    raw_id = getattr(_unwrap_item(item), _ENTITY_ID_ATTRS[kind], None)
+    """Return the session-dedup key for a (possibly score-wrapped) item.
+
+    A provisional profile (a pending correction served under its
+    predecessor's ``profile_id``) is keyed by that ID plus its proposal, so a
+    session already shown the predecessor is shown the corrected text once,
+    and the same proposal is not shown twice.
+    """
+    entity = _unwrap_item(item)
+    raw_id = getattr(entity, _ENTITY_ID_ATTRS[kind], None)
     if raw_id in (None, "", 0):
         return None
+    if kind == "profile" and (proposal_id := _provisional_proposal_id(entity)):
+        return (kind, f"{raw_id}#provisional:{proposal_id}")
     return (kind, str(raw_id))
+
+
+def _provisional_proposal_id(profile: Any) -> str | None:
+    """The proposal a served profile's provisional marker names, if any."""
+    features = getattr(profile, "custom_features", None)
+    marker = (
+        features.get(PROVISIONAL_PROFILE_FEATURE)
+        if isinstance(features, dict)
+        else None
+    )
+    proposal_id = marker.get("proposal_id") if isinstance(marker, dict) else None
+    return str(proposal_id) if proposal_id else None
 
 
 def _drop_seen_items(
