@@ -425,10 +425,11 @@ class ProfileSearchMixin:
                               AND p.user_id = a.user_id
                               WHERE profile_tuning_pending_fts MATCH ?
                               AND {pending_where}
-                              ORDER BY bm25(profile_tuning_pending_fts)
-                              LIMIT ?"""
+                              ORDER BY bm25(profile_tuning_pending_fts)"""
+                # No LIMIT: the served set bounds this leg, and the merge
+                # selects by coverage, not by this table's BM25.
                 pending_rows = self._fetchall(
-                    pending_sql, (fts_query, pending_ids, *params, overfetch)
+                    pending_sql, (fts_query, pending_ids, *params)
                 )
                 fts_rows = _merge_by_coverage(
                     fts_rows, overlay(pending_rows), query, overfetch
@@ -574,23 +575,23 @@ def _merge_by_coverage(
     a handful of proposals), and a rank fusion would tie the best hit of each
     and always keep the profile hit first. Profile hits keep their BM25 order;
     each pending hit, best coverage first, goes before the first profile hit
-    whose coverage is strictly lower.
+    whose coverage is strictly lower. Each row is scored once.
     """
 
-    def coverage(row: Any) -> float:
-        return _unicode_lexical_score(row["content"], query)
+    def scored(rows: list[Any]) -> list[tuple[float, Any]]:
+        return [(_unicode_lexical_score(row["content"], query), row) for row in rows]
 
-    pending = {row["profile_id"] for row in pending_rows}
-    merged = list(profile_rows)
-    for row in sorted(pending_rows, key=coverage, reverse=True):
-        score = coverage(row)
-        position = next(
-            (
-                index
-                for index, other in enumerate(merged)
-                if other["profile_id"] not in pending and coverage(other) < score
-            ),
-            len(merged),
-        )
-        merged.insert(position, row)
+    # Best coverage first; the sort is stable, so BM25 order breaks ties.
+    pending = sorted(scored(pending_rows), key=lambda item: -item[0])
+    search_runtime.checkpoint()
+    merged: list[Any] = []
+    next_pending = 0
+    for score, row in scored(profile_rows):
+        while next_pending < len(pending) and pending[next_pending][0] > score:
+            merged.append(pending[next_pending][1])
+            next_pending += 1
+        merged.append(row)
+        if len(merged) >= limit:
+            return merged[:limit]
+    merged.extend(row for _score, row in pending[next_pending:])
     return merged[:limit]

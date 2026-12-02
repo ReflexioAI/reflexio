@@ -484,3 +484,19 @@ def test_validating_corrections_honors_the_search_deadline(
             storage._servable_profile_tunings(USER, now=world.now)
     finally:
         search_runtime._scope.reset(token)
+
+
+@pytest.mark.usefixtures("customer_search")
+def test_corrections_compete_on_coverage_before_the_limit(
+    world: SearchWorld, storage: SQLiteStorage
+) -> None:
+    world.add_profile("profile-c", "Drinks tea at night.", [world.anchor])
+    world.pending(world.load(), content="Black, daily.")
+    second = storage.load_profile_tuning_input(
+        user_id=USER, profile_id="profile-c", now=world.now
+    )
+    assert second is not None
+    filler = " ".join(f"note{index}" for index in range(60))
+    world.pending(second, content=f"Drinks black coffee daily. {filler}")
+    (first,) = search(storage, "black coffee daily", top_k=1)
+    assert first.profile_id == "profile-c"
