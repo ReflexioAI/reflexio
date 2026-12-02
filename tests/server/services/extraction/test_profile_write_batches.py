@@ -53,13 +53,13 @@ def test_a_duplicate_only_reply_does_not_end_the_write():
     # published an incomplete set; it gets a correction request instead.
     assert not state.accept(_reply(1, 0))
     assert (
-        "returned only profiles already listed"
+        "added no profile that is not already listed"
         in (state.request_suffix()[0]["content"])
     )
     assert not state.accept(_reply(2, 3))
     # A progress page clears the correction.
     assert (
-        "returned only profiles already listed"
+        "added no profile that is not already listed"
         not in (state.request_suffix()[0]["content"])
     )
     assert state.accept(_reply())
@@ -97,7 +97,7 @@ def test_repeated_duplicate_only_replies_are_bounded_and_never_finish():
     restored = ProfileWriteBatches.restore(saved)
     assert restored.repeated == PROFILE_WRITE_MAX_REPEATED_REPLIES
     assert (
-        "returned only profiles already listed"
+        "added no profile that is not already listed"
         in (restored.request_suffix()[0]["content"])
     )
     assert restored.accept(_reply())
@@ -365,3 +365,14 @@ def test_a_cut_off_repeat_shrinks_before_it_counts_as_a_repeat():
     state.size = 1
     with pytest.raises(ProfileWriteRepeatedError):
         state.accept(_reply(0), cut_off=True)
+
+
+def test_a_cut_off_empty_page_does_not_end_the_write():
+    """An empty list parsed from an unfinished reply is not "none remain"."""
+    state = ProfileWriteBatches(size=2)
+    state.accept(_reply(0, 1))
+    assert not state.accept(_reply(), cut_off=True)  # shrink path
+    state.size = 1
+    assert not state.accept(_reply(), cut_off=True)  # a bounded repeat
+    assert state.repeated == 1
+    assert state.accept(_reply())

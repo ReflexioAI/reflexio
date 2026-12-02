@@ -253,7 +253,7 @@ def test_duplicate_only_reply_does_not_end_the_write(pipeline, monkeypatch):
         if (
             _extraction_request(params)
             and "Earlier replies" in last
-            and "returned only profiles already listed" not in last
+            and "added no profile that is not already listed" not in last
             and not repeated
         ):
             repeated.append(1)
@@ -268,7 +268,7 @@ def test_duplicate_only_reply_does_not_end_the_write(pipeline, monkeypatch):
     corrections = [
         params
         for params in _extraction_params(dispatch)
-        if "returned only profiles already listed"
+        if "added no profile that is not already listed"
         in str(params["messages"][-1]["content"])
     ]
     assert len(corrections) == 1

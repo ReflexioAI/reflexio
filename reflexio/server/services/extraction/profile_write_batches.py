@@ -84,13 +84,14 @@ PROFILE_WRITE_BATCH_SIZE = 8
 # many full pages receives the empty reply that ends it.
 PROFILE_WRITE_MAX_BATCHES = 16
 
-# Consecutive replies that added nothing yet were not empty. Each gets a
+# Consecutive replies that added nothing yet were not a complete empty reply. Each gets a
 # correction request; one more fails the turn (ProfileWriteRepeatedError).
 PROFILE_WRITE_MAX_REPEATED_REPLIES = 2
 
 _REPEAT_CORRECTION = (
-    " Your previous reply returned only profiles already listed above. Return "
-    "profiles that are not listed, or an empty profiles list if none remain."
+    " Your previous reply added no profile that is not already listed above. "
+    "Return profiles that are not listed, or an empty profiles list if none "
+    "remain."
 )
 
 
@@ -216,7 +217,7 @@ class ProfileWriteBatches:
         batch = [profile.model_dump(mode="json") for profile in output.profiles or []]
         self.last_returned = len(batch)
         self.last_oversized = False
-        if not batch:
+        if not batch and not cut_off:
             return True
         seen = {_identity(profile) for profile in self.profiles}
         new: list[dict[str, Any]] = []
@@ -227,7 +228,8 @@ class ProfileWriteBatches:
                 new.append(profile)
         if not new:
             if cut_off and self.size > 1:
-                # The cut-off may have hidden the new profiles: the caller
+                # The cut-off may have hidden the new profiles (an empty list
+                # parsed from an unfinished reply among them): the caller
                 # asks for a smaller page, which the halvings bound.
                 return False
             # Repeating written profiles is not "none remain": that answer is
