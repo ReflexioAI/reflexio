@@ -775,6 +775,38 @@ def test_capacity_correction_is_bounded_and_exhaustion_stays_typed(failure):
         extraction_provider_guard.reset(original)
 
 
+def test_an_unanswered_capacity_correction_stays_a_provider_failure():
+    """A correction lost to an outage must not become a (skipped) capacity hold."""
+    from unittest.mock import Mock
+
+    from reflexio.server.llm._litellm_types import LiteLLMClientError
+    from reflexio.server.llm.input_budget import (
+        InputBudgetExceededError,
+        extraction_provider_guard,
+    )
+
+    reservation = Mock()
+    original = extraction_provider_guard.set(reservation)
+    outage = LiteLLMClientError("Service unavailable")
+    outage.upstream_status_code = 503  # type: ignore[attr-defined]
+    try:
+        with (
+            pytest.raises(LiteLLMClientError) as raised,
+            evidence_selection_repair_scope(
+                Mock(side_effect=InputBudgetExceededError("record capacity"))
+            ) as validate,
+        ):
+            guard = extraction_provider_guard.get()
+            assert guard is not None
+            guard({}, 10, ("primary",), True)
+            assert validate(ProtectedRecordSelection())
+            guard({}, 10, ("primary",), True)
+            raise outage
+        assert raised.value is outage
+    finally:
+        extraction_provider_guard.reset(original)
+
+
 def test_capacity_correction_can_accept_a_smaller_selection():
     from unittest.mock import Mock
 

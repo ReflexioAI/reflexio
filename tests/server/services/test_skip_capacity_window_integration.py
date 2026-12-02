@@ -278,3 +278,54 @@ def test_other_holds_still_park(pipeline, monkeypatch, error, attempts, last_err
     assert cursor["retry_at"] == float("inf")
     assert cursor["last_error"].startswith(last_error)
     assert storage.extraction_status("u", "held")["status"] == "failed"
+
+
+@pytest.mark.integration
+def test_a_capacity_error_from_a_reopened_revision_does_not_skip(pipeline, monkeypatch):
+    """Seal and reopen during execution: the skip is fenced by the old revision."""
+    from reflexio.server.services.durable_learning.worker import DurableLearningWorker
+    from reflexio.server.services.storage.storage_base.learning_transition import (
+        _change_learning_policy_authority_db,
+    )
+    from tests.server.services.durable_learning.test_learning_admission_integration import (
+        seal,
+    )
+
+    engine, worker, client = pipeline
+    storage = engine.get_storage()
+
+    def reopened_then_capacity(_service, _request):
+        state = seal(storage)
+        with storage._learning_policy_authority_scope() as (db, _root):
+            _change_learning_policy_authority_db(
+                db,
+                action="abort",
+                operation_id="release",
+                expected_nonce=state.authority_nonce,
+                expected_generation=state.generation,
+            )
+        raise _capacity_failure()
+
+    monkeypatch.setattr(
+        ProfileGenerationService, "compute_generation", reopened_then_capacity
+    )
+    original = DurableLearningWorker._handle_window_failure
+    outcomes = []
+
+    def record(*args):
+        outcomes.append(original(*args))
+        return outcomes[-1]
+
+    monkeypatch.setattr(
+        DurableLearningWorker, "_handle_window_failure", staticmethod(record)
+    )
+    assert client.post(
+        "/api/publish_interaction", json=payload("reopened", force=True)
+    ).json()["success"]
+    worker.drain_org("stream-test", 1, 300)
+    assert outcomes == ["transition_held"]
+    [window] = _windows(storage)
+    cursor = _cursor(storage)
+    assert window["completed"] == 0
+    assert cursor["window_id"] == window["window_id"]
+    assert cursor["completed_seq"] == window["predecessor"]

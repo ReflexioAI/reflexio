@@ -186,21 +186,22 @@ def exception_detail(exc: BaseException) -> str:
 
 @contextmanager
 def _admitted_window_write(storage: BaseStorage, window: Window) -> Iterator[None]:
-    """Bind ``window`` as the learning root and open its business write.
+    """Rebind ``window``'s failed execution admission and open a business write.
 
-    The executor's own binding has ended by the time a failure is handled, so
-    a write that changes learning state rebinds and rechecks the admission.
+    The executor's own binding has ended by the time a failure is handled; the
+    write is fenced against the revision that execution ran under, so a seal or
+    reopen since then refuses it.
     """
     from reflexio.server.services.durable_learning.learning_admission import (
         LearningWork,
+        failed_learning_work_scope,
         learning_business_write,
-        learning_work_scope,
     )
 
     work = LearningWork(
         storage.org_id, window.project_id, window.user_id, "window", window.window_id
     )
-    with learning_work_scope(storage, work), learning_business_write(storage):
+    with failed_learning_work_scope(storage, work), learning_business_write(storage):
         yield
 
 

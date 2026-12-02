@@ -232,11 +232,26 @@ def evidence_selection_repair_scope(
     try:
         yield validate
     except LiteLLMClientError as error:
-        if capacity_error is not None:
+        # A correction the provider never answered (outage, timeout, transport)
+        # proves nothing about capacity: keep that failure retryable. A
+        # correction that did answer and still failed is the capacity overrun.
+        if capacity_error is not None and not _provider_unavailable(error):
             raise capacity_error from error
         raise
     finally:
         extraction_provider_guard.reset(token)
+
+
+def _provider_unavailable(error: BaseException) -> bool:
+    from reflexio.server.llm.failure import (
+        OutageWait,
+        Transient,
+        classify_llm_failure,
+    )
+
+    return isinstance(
+        classify_llm_failure(error, consult_breaker=False), OutageWait | Transient
+    )
 
 
 def _protected_validator(
