@@ -500,3 +500,36 @@ def test_corrections_compete_on_coverage_before_the_limit(
     world.pending(second, content=f"Drinks black coffee daily. {filler}")
     (first,) = search(storage, "black coffee daily", top_k=1)
     assert first.profile_id == "profile-c"
+
+
+@pytest.mark.usefixtures("customer_search")
+def test_coverage_uses_the_index_stemming(
+    world: SearchWorld, storage: SQLiteStorage
+) -> None:
+    world.add_profile("profile-shoes", "Likes running shoes.", [world.anchor])
+    world.pending(world.load(), content="Runs and swims daily.")
+    (first,) = search(storage, "running swimming", top_k=1)
+    assert first.profile_id == PROFILE
+
+
+@pytest.mark.usefixtures("customer_search")
+def test_a_served_marker_is_never_stored(
+    world: SearchWorld, storage: SQLiteStorage
+) -> None:
+    world.pending(world.load())
+    (served,) = search(storage, "coffee")
+    assert served.custom_features is not None
+    assert PROVISIONAL_PROFILE_FEATURE in served.custom_features
+    # A client writes the served profile back unchanged, then edits it.
+    storage.add_user_profile(USER, [served])
+    (stored,) = storage.get_user_profile(USER)
+    assert PROVISIONAL_PROFILE_FEATURE not in (stored.custom_features or {})
+    edited = stored.model_copy(
+        update={
+            "content": "Drinks coffee, edited.",
+            "custom_features": served.custom_features,
+        }
+    )
+    assert storage.update_user_profile_by_id(USER, PROFILE, edited)
+    (stored,) = storage.get_user_profile(USER)
+    assert PROVISIONAL_PROFILE_FEATURE not in (stored.custom_features or {})

@@ -27,6 +27,21 @@ def provisional_profile_marker(proposal_id: str | UUID) -> dict[str, str]:
     return {"status": "provisional", "proposal_id": str(proposal_id)}
 
 
+def without_provisional_marker(features: dict | None) -> dict | None:
+    """Return ``features`` as a stored profile may hold them: never marked.
+
+    The marker describes one search response. A client that writes a served
+    profile back must not make the stored row read as provisional.
+    """
+    if not features or PROVISIONAL_PROFILE_FEATURE not in features:
+        return features
+    return {
+        key: value
+        for key, value in features.items()
+        if key != PROVISIONAL_PROFILE_FEATURE
+    }
+
+
 def profile_tuning_operation_id(packet_id: str) -> UUID:
     """Return the publication operation ID that one decision packet owns."""
     return uuid5(NAMESPACE_URL, "reflexio:profile-tuner:" + packet_id)

@@ -8,6 +8,7 @@ used by both this bucket and ProfileStore) and is imported here.
 
 import json
 import logging
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -43,12 +44,13 @@ from .._base import (
     _true_rrf_merge,
     _unicode_lexical_candidate_limit,
     _unicode_lexical_fts_query,
-    _unicode_lexical_score,
     _uses_unicode_lexical_fallback,
     _vector_rank_rows,
 )
 from .._profile_tuning import ServableProfileTuning
 from .._profiles import _build_tags_sql
+from .._search_ranking import _FTS5_OPERATORS as _FTS_OPERATORS
+from .._search_ranking import _TOKEN_RE as _FTS_TOKEN_RE
 
 logger = logging.getLogger(__name__)
 
@@ -286,7 +288,10 @@ class ProfileSearchMixin:
             # is seen by all of these reads or by none of them.
             with self._read_snapshot():
                 overlays = self._servable_profile_tunings(req.user_id, now=current_ts)
-                rows = self._ranked_profile_rows(search, overlays)
+                if overlays:
+                    rows = self._ranked_profile_rows(search, overlays)
+            if not overlays:
+                rows = self._ranked_profile_rows(search, {})
 
         profiles = [_row_to_profile(r) for r in rows]
         logger.info("Profile search: %d profiles before post-filtering", len(profiles))
@@ -347,6 +352,42 @@ class ProfileSearchMixin:
                 yield
             finally:
                 self.conn.rollback()
+
+    def _term_coverage(
+        self,
+        table: str,
+        key_column: str,
+        rows: list[Any],
+        row_key: str,
+        query: str,
+    ) -> list[float]:
+        """Share of the query's terms each row matches in its own FTS index.
+
+        Each term is matched by the index itself, so the tokenizer and Porter
+        stemming are the ones the lexical leg used. Indexed content only: the
+        ``content`` column of ``profiles_fts``, the one of the pending index.
+        """
+        terms = sorted(
+            {
+                token.lower()
+                for token in _FTS_TOKEN_RE.findall(unicodedata.normalize("NFKC", query))
+                if token not in _FTS_OPERATORS
+            }
+        )
+        if not rows or not terms:
+            return [0.0] * len(rows)
+        keys = json.dumps([row[row_key] for row in rows])
+        hits: dict[Any, int] = {}
+        for term in terms:
+            search_runtime.checkpoint()
+            matched = self._fetchall(
+                f"SELECT {key_column} FROM {table} WHERE {table} MATCH ? "  # noqa: S608
+                f"AND {key_column} IN (SELECT value FROM json_each(?))",
+                ('content: "' + term.replace('"', '""') + '"', keys),
+            )
+            for (key,) in matched:
+                hits[key] = hits.get(key, 0) + 1
+        return [hits.get(row[row_key], 0) / len(terms) for row in rows]
 
     def _ranked_profile_rows(  # noqa: C901
         self,
@@ -419,7 +460,8 @@ class ProfileSearchMixin:
             params_list: list[object] = [fts_query, *lexical_params, overfetch]
             fts_rows = self._fetchall(sql, tuple(params_list))
             if overlays:
-                pending_sql = f"""SELECT p.* FROM profile_tuning_pending_fts f
+                pending_sql = f"""SELECT p.*, a.attempt_id AS overlay_attempt_id
+                              FROM profile_tuning_pending_fts f
                               JOIN profile_tuning_attempts a ON a.attempt_id = f.rowid
                               JOIN profiles p ON p.profile_id = a.profile_id
                               AND p.user_id = a.user_id
@@ -432,7 +474,19 @@ class ProfileSearchMixin:
                     pending_sql, (fts_query, pending_ids, *params)
                 )
                 fts_rows = _merge_by_coverage(
-                    fts_rows, overlay(pending_rows), query, overfetch
+                    fts_rows,
+                    self._term_coverage(
+                        "profiles_fts", "profile_id", fts_rows, "profile_id", query
+                    ),
+                    overlay(pending_rows),
+                    self._term_coverage(
+                        "profile_tuning_pending_fts",
+                        "rowid",
+                        pending_rows,
+                        "overlay_attempt_id",
+                        query,
+                    ),
+                    overfetch,
                 )
             if _uses_unicode_lexical_fallback(query):
                 unicode_sql = f"""SELECT p.* FROM profiles_unicode_fts uf
@@ -455,12 +509,11 @@ class ProfileSearchMixin:
                               AND p.user_id = a.user_id
                               WHERE profile_tuning_pending_unicode_fts MATCH ?
                               AND {pending_where}
-                              ORDER BY bm25(profile_tuning_pending_unicode_fts)
-                              LIMIT ?"""
+                              ORDER BY bm25(profile_tuning_pending_unicode_fts)"""
                     unicode_candidates += overlay(
                         self._fetchall(
                             pending_unicode_sql,
-                            (unicode_query, pending_ids, *params, unicode_limit),
+                            (unicode_query, pending_ids, *params),
                         )
                     )
                 unicode_rows = _rank_unicode_lexical_rows(
@@ -567,26 +620,29 @@ def _serve_overlay(row: Any, overlays: dict[str, ServableProfileTuning]) -> Any:
 
 
 def _merge_by_coverage(
-    profile_rows: list[Any], pending_rows: list[Any], query: str, limit: int
+    profile_rows: list[Any],
+    profile_coverage: list[float],
+    pending_rows: list[Any],
+    pending_coverage: list[float],
+    limit: int,
 ) -> list[Any]:
     """Place pending-index hits among profile-index hits by query-term coverage.
 
     BM25 from two FTS tables is not comparable (the pending table's corpus is
     a handful of proposals), and a rank fusion would tie the best hit of each
-    and always keep the profile hit first. Profile hits keep their BM25 order;
-    each pending hit, best coverage first, goes before the first profile hit
-    whose coverage is strictly lower. Each row is scored once.
+    and always keep the profile hit first. Coverage is the share of query
+    terms each row matches in its own index, with the same tokenizer and
+    stemming (``_term_coverage``). Profile hits keep their BM25 order; each
+    pending hit, best coverage first, goes before the first profile hit whose
+    coverage is strictly lower.
     """
-
-    def scored(rows: list[Any]) -> list[tuple[float, Any]]:
-        return [(_unicode_lexical_score(row["content"], query), row) for row in rows]
-
     # Best coverage first; the sort is stable, so BM25 order breaks ties.
-    pending = sorted(scored(pending_rows), key=lambda item: -item[0])
-    search_runtime.checkpoint()
+    pending = sorted(
+        zip(pending_coverage, pending_rows, strict=True), key=lambda item: -item[0]
+    )
     merged: list[Any] = []
     next_pending = 0
-    for score, row in scored(profile_rows):
+    for score, row in zip(profile_coverage, profile_rows, strict=True):
         while next_pending < len(pending) and pending[next_pending][0] > score:
             merged.append(pending[next_pending][1])
             next_pending += 1

@@ -22,6 +22,9 @@ from reflexio.server.services.embedding_text import (
     embedding_text,
     profile_semantic_features,
 )
+from reflexio.server.services.offline_tuner.profile.records import (
+    without_provisional_marker,
+)
 from reflexio.server.services.profile.lifecycle_deadlines import profile_version
 from reflexio.server.services.storage.lifecycle_filters import (
     GC_ELIGIBLE_STATUSES,
@@ -315,7 +318,9 @@ class ProfileStoreMixin:
                             profile.generated_from_request_id,
                             profile.profile_time_to_live.value,
                             profile.expiration_timestamp,
-                            _json_dumps(profile.custom_features),
+                            _json_dumps(
+                                without_provisional_marker(profile.custom_features)
+                            ),
                             _json_dumps(profile.embedding),
                             profile.source,
                             profile.status.value if profile.status else None,
@@ -444,7 +449,9 @@ class ProfileStoreMixin:
                     new_profile.generated_from_request_id,
                     new_profile.profile_time_to_live.value,
                     new_profile.expiration_timestamp,
-                    _json_dumps(new_profile.custom_features),
+                    _json_dumps(
+                        without_provisional_marker(new_profile.custom_features)
+                    ),
                     _json_dumps(new_profile.embedding),
                     new_profile.source,
                     new_profile.status.value if new_profile.status else None,
