@@ -58,3 +58,72 @@ def test_skip_keeps_the_backlog_age_of_a_sibling_waiting_on_a_provider(storage):
     storage.skip_extraction_window(window, token, "input_budget_exceeded", "E@x.py:1")
     row = storage.conn.execute("SELECT pending_since FROM learning_work").fetchone()
     assert row["pending_since"] == 5
+
+
+def test_skipped_inputs_stay_out_of_overlap_after_a_short_window(storage):
+    def next_window():
+        user, token = storage.claim_extraction("overlap-test", 300)
+        window = storage.prepare_extraction(user, token)
+        assert window is not None
+        return window, token
+
+    publish(storage, 4, request_id="first", width=4, stride=2)
+    skipped, token = next_window()
+    storage.skip_extraction_window(skipped, token, "input_budget_exceeded", "E@x.py:1")
+    storage.release_user_extraction("u", token)
+    publish(storage, 1, request_id="short", width=4, stride=2, force=True)
+    short, token = next_window()
+    assert [m["request_id"] for m in short.manifest] == ["short"]
+    with storage.commit_scope():
+        storage.complete_extraction(short, token, {})
+        storage.ack_extraction_effects(short.window_id)
+    publish(storage, 2, request_id="later", width=4, stride=2)
+    later, _ = next_window()
+    assert all(m["seq"] > skipped.end_seq for m in later.manifest)
+    assert [m["request_id"] for m in later.manifest] == ["short", "later", "later"]
+
+
+def test_a_nested_skip_reason_in_pending_effects_is_not_a_skip(storage):
+    publish(storage, 2, request_id="plan", width=2, stride=1)
+    user, token = storage.claim_extraction("nested-test", 300)
+    window = storage.prepare_extraction(user, token)
+    assert window is not None
+    with storage.commit_scope():
+        storage.complete_extraction(
+            window,
+            token,
+            {"plan": [{"custom_features": {"skip_reason": "user text"}}]},
+        )
+    assert storage.extraction_status("u", "plan") == {
+        "status": "done",
+        "reason": "covered",
+    }
+
+
+def test_an_unowned_legacy_window_is_not_skipped(storage):
+    """Its org_id is immutable and history accepts only ACK/retire shapes."""
+    publish(storage, 2, request_id="legacy", width=2, stride=1)
+    user, token = storage.claim_extraction("legacy-test", 300)
+    window = storage.prepare_extraction(user, token)
+    assert window is not None
+    storage.conn.execute("DROP TRIGGER publication_window_scope_guard")
+    storage.conn.execute(
+        "UPDATE extraction_windows SET org_id=NULL WHERE window_id=?",
+        (window.window_id,),
+    )
+    storage.conn.commit()
+    before = storage.conn.execute(
+        "SELECT completed_seq,window_id,attempts FROM extraction_cursors"
+    ).fetchall()
+    assert not storage.skip_extraction_window(
+        window, token, "input_budget_exceeded", "E@x.py:1"
+    )
+    row = storage.conn.execute(
+        "SELECT completed,effects FROM extraction_windows WHERE window_id=?",
+        (window.window_id,),
+    ).fetchone()
+    assert row["completed"] == 0 and row["effects"] is None
+    after = storage.conn.execute(
+        "SELECT completed_seq,window_id,attempts FROM extraction_cursors"
+    ).fetchall()
+    assert [tuple(r) for r in after] == [tuple(r) for r in before]

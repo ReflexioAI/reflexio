@@ -136,8 +136,9 @@ class _Storage:
 
     def skip_extraction_window(
         self, window: Window, token: str, reason: str, error: str
-    ) -> None:
+    ) -> bool:
         self.calls.append(("skip_extraction_window", reason, error))
+        return True
 
     def retry_extraction(
         self, window: Window, token: str, error: str, **kwargs: Any
@@ -904,3 +905,33 @@ def test_transition_hold_precedes_input_disposition_without_retry(
         == "transition_held"
     )
     assert storage.calls == [("yield_extraction_turn", "u1")]
+
+
+def test_a_window_storage_will_not_skip_is_held_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unowned legacy window: storage refuses the skip, the hold persists."""
+
+    class _Refusing(_Storage):
+        def skip_extraction_window(
+            self, window: Window, token: str, reason: str, error: str
+        ) -> bool:
+            super().skip_extraction_window(window, token, reason, error)
+            return False
+
+    health: list[tuple[str, dict[str, str]]] = []
+    monkeypatch.setattr(
+        worker_module,
+        "record_health",
+        lambda name, **labels: health.append((name, labels)),
+    )
+    storage = _Refusing()
+    outcome = DurableLearningWorker._handle_window_failure(
+        cast(BaseStorage, storage), _window(), "tok", InputBudgetExceededError("x")
+    )
+    assert outcome == "input_budget_failure"
+    assert storage.calls == [
+        ("skip_extraction_window", EXCEEDED, "InputBudgetExceededError@unknown"),
+        ("fail_extraction_input_budget", EXCEEDED, False),
+    ]
+    assert health == [("worker.input_budget_failures", {"reason": EXCEEDED})]

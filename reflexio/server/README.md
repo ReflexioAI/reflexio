@@ -746,7 +746,11 @@ failures park again. Immediate incompatible-output holds keep their existing
 stricter recovery path. A capacity hold (`input_budget_exceeded`) is not held:
 `skip_extraction_window` closes the window unlearned and unbilled under the same
 lease fence, logs `event=extraction_window_skipped`, counts
-`worker.windows_skipped`, and the request's learning status reports `skipped`. Other users and sibling extractors retain their
+`worker.windows_skipped`, and the request's learning status reports `skipped`.
+The next window takes no overlap context from a skipped window. A legacy window
+with no recorded owner (`org_id` NULL) is still held for the operator retire,
+because closed-window history accepts such a window only in the ACK and retire
+shapes. Other users and sibling extractors retain their
 normal turns.
 
 Learning transition checks serialize user-work → transition → downstream run/window

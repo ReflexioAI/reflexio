@@ -98,7 +98,7 @@ def _run(pipeline, monkeypatch, respond):
         _SKIPPED_CHECKPOINTS[window.window_id] = run.generation_request_snapshot[
             "overflow"
         ]["checkpoint"]
-        skip(window, token, reason, error)
+        return skip(window, token, reason, error)
 
     monkeypatch.setattr(storage, "skip_extraction_window", capture_then_skip)
     assert client.post(

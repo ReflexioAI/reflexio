@@ -81,8 +81,9 @@ class _Recorder:
 
     def skip_extraction_window(
         self, window: Window, token: str, reason: str, error: str
-    ) -> None:
+    ) -> bool:
         self.skipped.append(reason)
+        return True
 
     def __getattr__(self, name: str) -> Any:
         # Every other storage action is accepted and ignored: the guard is

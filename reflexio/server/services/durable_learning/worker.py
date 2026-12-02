@@ -443,10 +443,13 @@ class DurableLearningWorker:
 
         A capacity hold (``input_budget_exceeded``) is not persisted: resending
         the window cannot fit, so it is skipped and the user's later inputs run
-        (:meth:`_skip_window`). Every other hold keeps the cursor.
+        (:meth:`_skip_window`). Every other hold, and a legacy window storage
+        will not skip, keeps the cursor.
         """
-        if hold.label in SKIPPABLE_HOLDS:
-            return DurableLearningWorker._skip_window(storage, window, token, exc, hold)
+        if hold.label in SKIPPABLE_HOLDS and DurableLearningWorker._skip_window(
+            storage, window, token, exc, hold
+        ):
+            return "skipped"
         parked = storage.fail_extraction_input_budget(
             window, token, hold.reason, park=hold.park
         )
@@ -482,14 +485,16 @@ class DurableLearningWorker:
         token: str,
         exc: Exception,
         hold: HoldInput,
-    ) -> str:
+    ) -> bool:
         """Close a window the input budget can never fit; nothing is learned.
 
         Only the class and source coordinates are logged and stored; messages
-        may contain customer content.
+        may contain customer content. False when storage keeps the window (an
+        unowned legacy window), which is then held as before.
         """
         error = f"{type(exc).__name__}@{exception_locator(exc)}"
-        storage.skip_extraction_window(window, token, hold.reason, error)
+        if not storage.skip_extraction_window(window, token, hold.reason, error):
+            return False
         logger.warning(
             "event=extraction_window_skipped kind=%s reason=%s error=%s inputs=%d",
             window.kind,
@@ -498,7 +503,7 @@ class DurableLearningWorker:
             sum(1 for m in window.manifest if m["seq"] > window.predecessor),
         )
         record_health("worker.windows_skipped", reason=hold.reason)
-        return "skipped"
+        return True
 
     @staticmethod
     def _retry_window(

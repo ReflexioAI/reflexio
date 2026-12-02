@@ -55,7 +55,8 @@ def _page(
                 f"(SELECT MIN(w2.end_seq) FROM {windows} w2 WHERE w2.user_id=p.user_id "
                 f"AND w2.project_id=? AND w2.kind='{kind}' AND w2.completed=1 "
                 "AND w2.end_seq>=p.surviving),p.surviving) "
-                "AND w.predecessor<p.surviving AND CAST(w.effects AS TEXT) LIKE ? "
+                "AND w.predecessor<p.surviving AND w.effects_done=1 "
+                "AND CAST(w.effects AS TEXT) LIKE ? "
                 f"LIMIT 1) AS {kind}_skipped",
             )
         )

@@ -177,7 +177,7 @@ def test_http_oversized_answer_preserves_qualifier_and_fails_without_dispatch(
         skipped_checkpoints.append(
             run.generation_request_snapshot["overflow"]["checkpoint"]
         )
-        skip(window, token, reason, error)
+        return skip(window, token, reason, error)
 
     monkeypatch.setattr(storage, "skip_extraction_window", capture_then_skip)
     worker.drain_org("stream-test", 1, 300)

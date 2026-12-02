@@ -58,6 +58,8 @@ _WINDOW_COMPUTE_ADMITTED = "interrupted_compute"
 SKIPPABLE_HOLDS = frozenset({"input_budget_exceeded"})
 # Matches a skipped window's ``effects`` text on every backend: ``json.dumps``
 # and PostgreSQL's ``jsonb`` text both render a key as ``"key": "value"``.
+# Only compact (``effects_done=1``) effects are matched: a pending write plan
+# can carry arbitrary nested keys, a delivered or skipped summary cannot.
 SKIP_EFFECTS_PATTERN = '%"skip_reason": "%'
 # A policy mismatch parks as a configuration error, held directly or by the
 # retry ceiling; ``reset_legacy_extraction_policy`` applies to no other hold.
@@ -950,10 +952,14 @@ class ExtractionStreamStore:
             db, user_id, kind, after, width, project_id=project_id, context=True
         )
         needed = max(stride, width - len(context)) if cursor["started"] else width
-        if context and self._skipped_at(db, user_id, kind, project_id, after):
-            # A skipped window's inputs could not fit; showing its tail to the
-            # next window as overlap context could make that window fail too.
-            context = []
+        if context:
+            # A skipped window's inputs could not fit; showing them to a later
+            # window as overlap context could make that window fail too.
+            floor = self._last_skipped_end(
+                db, user_id, kind, project_id, int(context[0]["ingestion_seq"]), after
+            )
+            if floor is not None:
+                context = [row for row in context if int(row["ingestion_seq"]) > floor]
         new = self._inputs(db, user_id, kind, after, width, project_id=project_id)
         # A force barrier covers all preceding work, including full windows.
         end_expr = db.admission_value("max_seq")
@@ -1006,22 +1012,23 @@ class ExtractionStreamStore:
         return window, 0
 
     @staticmethod
-    def _skipped_at(
-        db: StreamSQL, user_id: str, kind: str, project_id: str, end_seq: int
-    ) -> bool:
-        """Whether the completed window ending at ``end_seq`` was skipped.
+    def _last_skipped_end(
+        db: StreamSQL, user_id: str, kind: str, project_id: str, low: int, high: int
+    ) -> int | None:
+        """The latest ``end_seq`` in ``[low, high]`` of a skipped window, if any.
 
-        One indexed point read on the completed-window index; ``effects`` is
-        read as text so every backend filters it without a JSON function.
+        The range is the candidate overlap context, so it spans at most one
+        window size of inputs on the completed-window index. ``effects`` is read
+        as text so every backend filters it without a JSON function.
         """
-        return bool(
-            db.query(
-                f"SELECT 1 AS skipped FROM {db.table('extraction_windows')} "
-                "WHERE user_id=? AND kind=? AND project_id=? AND completed=1 "
-                "AND end_seq=? AND CAST(effects AS TEXT) LIKE ? LIMIT 1",
-                (user_id, kind, project_id, end_seq, SKIP_EFFECTS_PATTERN),
-            )
+        rows = db.query(
+            f"SELECT end_seq FROM {db.table('extraction_windows')} "
+            "WHERE user_id=? AND kind=? AND project_id=? AND completed=1 "
+            "AND end_seq>=? AND end_seq<=? AND effects_done=1 "
+            "AND CAST(effects AS TEXT) LIKE ? ORDER BY end_seq DESC LIMIT 1",
+            (user_id, kind, project_id, low, high, SKIP_EFFECTS_PATTERN),
         )
+        return int(rows[0]["end_seq"]) if rows else None
 
     def prepare_extraction(self, user_id: str, token: str) -> Window | None:
         from .learning_transition import fence_learning_transition_db
@@ -1738,7 +1745,7 @@ class ExtractionStreamStore:
 
     def skip_extraction_window(
         self, window: Window, token: str, reason: str, error: str
-    ) -> None:
+    ) -> bool:
         """Close a window the input budget can never fit, so later inputs run.
 
         Called by the worker for a capacity hold (``input_budget_exceeded``)
@@ -1752,11 +1759,20 @@ class ExtractionStreamStore:
         as ``skipped`` rather than covered, and so the next window is selected
         without this window's tail as overlap context (``_select``).
 
+        A legacy window with no recorded owner (``org_id`` NULL, immutable) is
+        not skipped: closed-window history validates such a window only in the
+        exact ACK and retire shapes. It returns False having written nothing,
+        and the caller holds it as before, for the operator retire.
+
         Args:
             window (Window): The active window being skipped.
             token (str): The caller's user lease.
             reason (str): The hold reason; only ``input_budget_exceeded``.
             error (str): ``<ExceptionClass>@<locator>``; never a message.
+
+        Returns:
+            bool: True when the window was skipped; False for an unowned legacy
+                window, which is left untouched.
 
         Raises:
             ValueError: For any other reason.
@@ -1768,6 +1784,13 @@ class ExtractionStreamStore:
             raise LeaseLostError("Extraction project scope changed")
         with self.commit_scope(), self._stream_sql() as db:
             self._fence(db, window.user_id, token)
+            owner = db.query(
+                f"SELECT org_id FROM {db.table('extraction_windows')} "
+                "WHERE window_id=? AND user_id=? LIMIT 1",
+                (window.window_id, window.user_id),
+            )
+            if owner and owner[0]["org_id"] is None:
+                return False
             self._close_unextracted(
                 db,
                 window,
@@ -1777,6 +1800,7 @@ class ExtractionStreamStore:
                 cursor_conflict=LeaseLostError("Extraction cursor was superseded"),
                 window_conflict=LeaseLostError("Skipped window is not active"),
             )
+            return True
 
     def _close_unextracted(
         self,
@@ -2009,8 +2033,8 @@ class ExtractionStreamStore:
                 "AND project_id=? AND completed=1 AND end_seq>=? AND end_seq<=COALESCE("
                 f"(SELECT MIN(end_seq) FROM {table} WHERE user_id=? AND kind=? "
                 "AND project_id=? AND completed=1 AND end_seq>=?),?) "
-                "AND predecessor<? AND CAST(effects AS TEXT) LIKE ? "
-                "ORDER BY end_seq LIMIT 1",
+                "AND predecessor<? AND effects_done=1 "
+                "AND CAST(effects AS TEXT) LIKE ? ORDER BY end_seq LIMIT 1",
                 (
                     user_id,
                     kind,
