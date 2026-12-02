@@ -49,6 +49,11 @@ from .models import ContractError, Input, Maintenance, Observation, Review, Sour
 
 KEY = "procedural_playbook_v1"
 PREPARATION_VERSION = 5
+# Model calls ("draws") a stage gets in total, across worker turns, before its
+# saved invalid declaration is replayed as the method outcome. One bad answer
+# is usually a one-off, so a later turn asks again; the bound keeps a stage the
+# model cannot answer from spending attempts forever.
+MAX_STEP_DRAWS = 3
 
 
 class ProceduralOutput(BaseModel):
@@ -287,23 +292,16 @@ class JournalClient:
             },
         )
         self.coordinator.validate_current_parent()
-        from .transport import UNCLASSIFIED_DELIVERY, retained_failure
+        from .transport import retained_failure
 
         failed = self.coordinator.checkpoint[KEY].get("failed_steps", {}).get(key)
+        # A record saved before draws were counted stands for one draw.
+        draws = 0 if failed is None else failed.get("draws", 1)
+        # The model's own "incomplete" declaration is an answer, not a slip, so
+        # it replays at once; any other invalid declaration after the bound.
         if failed is not None and (
-            failed["error_type"] == "ContractError"
-            and failed["reason"] == UNCLASSIFIED_DELIVERY
+            failed["error_type"] == "IncompleteBatchError" or draws >= MAX_STEP_DRAWS
         ):
-            # Saved before an output-limit cut-off was told apart from a
-            # finished reply without a tool call; most were cut-offs, which are
-            # not method outcomes. Release it once: a reply that again ends
-            # without a tool call is saved under INCOMPLETE_DELIVERY, which is
-            # never released.
-            checkpoint = self.coordinator.checkpoint
-            del checkpoint[KEY]["failed_steps"][key]
-            self.coordinator.save_checkpoint(checkpoint)
-            failed = None
-        if failed is not None:
             raise retained_failure(failed["error_type"], failed["reason"])
         saved = self.coordinator.completed_step(key)
         if saved is None:
@@ -323,8 +321,8 @@ class JournalClient:
                     on_reasoning_exhausted=lambda: self._record_exhausted(key),
                 )
             except (ContractError, ValidationError) as error:
-                # Incomplete/invalid terminal declarations are method outcomes,
-                # not an invitation to redraw them on the next worker turn.
+                # Saved with its draw count: a later turn asks again until
+                # MAX_STEP_DRAWS, then replays this record without a model call.
                 # Native provider outages, turn suspensions and guard refusals
                 # remain owned by their existing resumable error handling.
                 checkpoint = self.coordinator.checkpoint
@@ -332,6 +330,7 @@ class JournalClient:
                     "stage": stage,
                     "error_type": type(error).__name__,
                     "reason": str(error)[:4000],
+                    "draws": draws + 1,
                 }
                 self.coordinator.save_checkpoint(checkpoint)
                 raise
@@ -343,6 +342,9 @@ class JournalClient:
             self.coordinator.complete_step(
                 key, adapter.dump_python(value, mode="json"), provenance
             )
+            # Saved with the checkpoint below; a leftover record is harmless,
+            # since its draw count is under the bound and the step is complete.
+            self.coordinator.checkpoint[KEY].get("failed_steps", {}).pop(key, None)
             self.latest_provenance = provenance
         else:
             value = adapter.validate_python(saved["output"])

@@ -46,7 +46,6 @@ from reflexio.server.services.playbook.procedural.transport import (
     BATCH_TOOL,
     INCOMPLETE_DELIVERY,
     MAX_CALLS,
-    UNCLASSIFIED_DELIVERY,
     IncompleteBatchError,
     ProceduralOutputTruncatedError,
     StageClient,
@@ -579,7 +578,7 @@ def test_a_finished_reply_without_a_tool_call_stays_a_method_failure() -> None:
     native.generate_chat_response_with_provenance.side_effect = stopped
     with pytest.raises(ContractError) as raised:
         _source(client)
-    assert str(raised.value) == INCOMPLETE_DELIVERY != UNCLASSIFIED_DELIVERY
+    assert str(raised.value) == INCOMPLETE_DELIVERY
     assert native.generate_chat_response_with_provenance.call_count == 1
 
 

@@ -14,10 +14,13 @@ having no new rows. The native publisher owns locks, atomic writes, lineage,
 billing and post-commit aggregation. It validates the exact retained reviewed
 plan and original source/historical witnesses before writing. No model
 reconciliation or post-review DocumentExpander runs after this selected method.
-Typed terminal model-contract failures are retained and re-raised, including
-explicit incomplete batches; restarting a worker cannot redraw them as a repair.
-A replayed retained failure parks the window at once (retry-exhausted hold,
-ordinary re-arm) instead of spending its remaining attempts on replays.
+Typed terminal model-contract failures are retained with a draw count. An
+invalid declaration is asked again on later worker turns until the stage has
+had `MAX_STEP_DRAWS` (3) model calls in total, then replayed without a model
+call; an explicit incomplete batch is the model's answer and replays at once.
+A record saved before draws were counted stands for one draw. A replayed
+retained failure parks the window at once (retry-exhausted hold, ordinary
+re-arm) instead of spending its remaining attempts on replays.
 A reply cut off by its output limit is not a method outcome and is never
 retained. Where the stage's route documents a thinking-off request
 (MiniMax-M3, `REASONING_EXHAUSTED_RETRY_MODELS`), the step is first recorded
