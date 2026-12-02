@@ -78,6 +78,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from reflexio.server import search_runtime
+from reflexio.server.exception_detail import exception_detail
 from reflexio.server.llm.call_deadline import model_deadline
 from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.services.durable_learning.learning_admission import (
@@ -985,8 +986,8 @@ class SQLiteProfileTuningMixin:
                         ).rowcount
                 except Exception as exc:  # noqa: BLE001 - retried at the next beat
                     logger.warning(
-                        "event=profile_tuner_send_hold_renew_failed error_class=%s",
-                        type(exc).__name__,
+                        "event=profile_tuner_send_hold_renew_failed %s",
+                        exception_detail(exc),
                     )
                     continue
                 if renewed != 1:
@@ -1019,8 +1020,8 @@ class SQLiteProfileTuningMixin:
                 )
         except Exception as exc:  # noqa: BLE001 - a dead sender's hold is swept
             logger.warning(
-                "event=profile_tuner_send_hold_release_failed error_class=%s",
-                type(exc).__name__,
+                "event=profile_tuner_send_hold_release_failed %s",
+                exception_detail(exc),
             )
         # Only after the row is gone: a row never outlives a live lock unseen.
         _drop_sidecar(hold)
