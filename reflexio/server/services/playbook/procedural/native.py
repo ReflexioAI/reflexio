@@ -49,10 +49,12 @@ from .models import ContractError, Input, Maintenance, Observation, Review, Sour
 
 KEY = "procedural_playbook_v1"
 PREPARATION_VERSION = 5
-# Times ("draws") a stage is asked in total, across worker turns, before its
-# saved invalid declaration is replayed as the method outcome. One bad answer
-# is usually a one-off, so a later turn asks again; the bound keeps a stage the
-# model cannot answer from spending attempts forever.
+# Invalid declarations ("draws") a stage may return, across worker turns,
+# before the last one is replayed as the method outcome. One bad answer is
+# usually a one-off, so a later turn asks again. Only a saved invalid
+# declaration counts: an ask interrupted, suspended or refused by the provider
+# is not the model's answer. The operation's six-call allowance is the hard
+# bound on what asking again can cost.
 MAX_STEP_DRAWS = 3
 
 
