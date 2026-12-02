@@ -846,6 +846,96 @@ def test_cli_checkpoint_rejects_stale_claim_and_checkpoint_revision(
     assert len(calls) == 2
 
 
+def test_checkpoint_observed_usage_reasoning_is_optional_and_monotonic(
+    pipeline, monkeypatch, tmp_path
+):
+    """A checkpoint saved without reasoning stays valid and may gain it later.
+
+    Once recorded, the cumulative reasoning count can neither shrink nor be
+    dropped, like the billed counters beside it.
+    """
+    from copy import deepcopy
+
+    from reflexio.server.llm._litellm_types import (
+        ExtractionInputIntegrityError,
+        ProviderRequestGuardError,
+    )
+    from reflexio.server.services.durable_learning.user_lease import (
+        adopt_agent_run_for_execution,
+        owned_user_work_context,
+    )
+
+    engine, storage, window, token, client, calls, _, wire = cli_setup(
+        pipeline, monkeypatch, tmp_path
+    )
+
+    def outage(params, timeout):
+        if "source_observations" in yaml.safe_load(params["messages"][1]["content"]):
+            calls.append(params)
+            raise ProviderRequestGuardError("synthetic suspension")
+        return wire(params, timeout)
+
+    monkeypatch.setattr(client, "_completion_with_hard_timeout", outage)
+    with pytest.raises(ProviderRequestGuardError):
+        WindowExecutor(engine.request_context, client).execute(window, token)
+    old = storage.get_agent_run(f"window:{window.window_id}")
+    assert old is not None
+    checkpoint = old.generation_request_snapshot["procedural_execution"]
+    # Saved before reasoning was recorded: exactly the four billed fields.
+    assert set(checkpoint["observed_usage"]) == {
+        "prompt_tokens",
+        "completion_tokens",
+        "cache_read_input_tokens",
+        "cache_write_input_tokens",
+    }
+    storage.release_user_extraction(window.user_id, token)
+    user, replacement = storage.claim_extraction("replacement-owner", 600)
+    assert user == window.user_id
+    with owned_user_work_context(storage, user, replacement, 300):
+        current = adopt_agent_run_for_execution(storage, old)
+        gained = deepcopy(checkpoint)
+        gained["revision"] += 1
+        gained["observed_usage"]["reasoning_tokens"] = 5
+        saved = storage.checkpoint_procedural_execution(
+            current, expected=checkpoint, save=gained
+        )
+        assert saved["observed_usage"]["reasoning_tokens"] == 5
+        for regressed in (4, None):
+            value = deepcopy(saved)
+            value["revision"] += 1
+            if regressed is None:
+                del value["observed_usage"]["reasoning_tokens"]
+            else:
+                value["observed_usage"]["reasoning_tokens"] = regressed
+            with pytest.raises(ExtractionInputIntegrityError, match="decrease"):
+                storage.checkpoint_procedural_execution(
+                    current, expected=saved, save=value
+                )
+    after = storage.get_agent_run(old.id)
+    assert after is not None
+    assert after.generation_request_snapshot["procedural_execution"] == saved
+
+    # A later release also recorded the count on a retained turn. This image
+    # holds NEW counts back, but resuming must carry both forward: dropping
+    # either is rejected as decreased usage or rewritten retained work.
+    snapshot = after.generation_request_snapshot
+    snapshot["procedural_execution"]["trace"]["turns"][0]["reasoning_tokens"] = 9
+    with storage._stream_sql() as db:
+        db.query(
+            "UPDATE _agent_runs SET generation_request_snapshot=? WHERE id=?",
+            (json.dumps(snapshot), old.id),
+        )
+    window = storage.prepare_extraction(user, replacement)
+    with pytest.raises(ProviderRequestGuardError, match="synthetic suspension"):
+        WindowExecutor(engine.request_context, client).execute(window, replacement)
+    resumed = storage.get_agent_run(old.id)
+    assert resumed is not None
+    checkpoint = resumed.generation_request_snapshot["procedural_execution"]
+    assert checkpoint["revision"] > saved["revision"]
+    assert checkpoint["observed_usage"]["reasoning_tokens"] == 5
+    assert checkpoint["trace"]["turns"][0]["reasoning_tokens"] == 9
+
+
 @pytest.mark.parametrize("cached_replay", [False, True])
 @pytest.mark.parametrize("extra_prior_usage", [False, True])
 @pytest.mark.parametrize("extra_current_usage", [False, True])
@@ -858,6 +948,9 @@ def test_mixed_transport_resume_and_ack_keep_cumulative_usage_exactly_once(
     cached_replay,
 ):
     from reflexio.models.config_schema import LLMConfig
+    from reflexio.server.llm import token_accounting
+
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
     from reflexio.server import metering_events
     from reflexio.server.llm._litellm_types import ProviderRequestGuardError
     from reflexio.server.services.durable_learning.user_lease import (
@@ -933,6 +1026,7 @@ def test_mixed_transport_resume_and_ack_keep_cumulative_usage_exactly_once(
                             "total_tokens": 16,
                             "cache_read_input_tokens": 4,
                             "cache_creation_input_tokens": 2,
+                            "completion_tokens_details": {"reasoning_tokens": 3},
                         }
                     ),
                 )
@@ -991,6 +1085,10 @@ def test_mixed_transport_resume_and_ack_keep_cumulative_usage_exactly_once(
     assert prior_observed["completion_tokens"] == (25 if extra_prior_usage else 20)
     assert prior_observed["cache_read_input_tokens"] == (4 if extra_prior_usage else 0)
     assert prior_observed["cache_write_input_tokens"] == (2 if extra_prior_usage else 0)
+    # Reasoning is retained only when a provider reported it, never as 0.
+    assert ("reasoning_tokens" in prior_observed) is extra_prior_usage
+    assert prior_observed.get("reasoning_tokens") == (3 if extra_prior_usage else None)
+    assert all("reasoning_tokens" not in turn for turn in trace["turns"])
     window = storage.prepare_extraction(window.user_id, token)
     if cached_replay:
         from reflexio.server.services.playbook.service import PlaybookGenerationService
@@ -1031,6 +1129,8 @@ def test_mixed_transport_resume_and_ack_keep_cumulative_usage_exactly_once(
     assert effects["billing"]["cache_write_input_tokens"] == (
         2 if extra_prior_usage else 0
     )
+    # Recording only: the billing snapshot's facts are unchanged.
+    assert "reasoning_tokens" not in effects["billing"]
     events = []
     monkeypatch.setattr(
         metering_events,

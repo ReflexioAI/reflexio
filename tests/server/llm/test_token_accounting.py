@@ -11,10 +11,15 @@ import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+from reflexio.server.llm import token_accounting
 from reflexio.server.llm.token_accounting import (
+    USAGE_RECORD_FIELDS,
     RunTokenCapture,
     RunTokenTotals,
     begin_run_token_capture,
+    is_usage_record,
+    recordable_reasoning_tokens,
+    reported_reasoning_tokens,
     run_token_capture,
     sum_trace_tokens,
 )
@@ -213,3 +218,127 @@ def test_copied_context_shares_the_capture_object() -> None:
 
     assert capture.totals.prompt_tokens == 7
     assert capture.completions == 1
+
+
+# ---------------------------------------------------------------------------
+# reasoning_tokens: recorded when reported, absent (never 0) when not
+# ---------------------------------------------------------------------------
+
+_BILLED = {
+    "prompt_tokens": 10,
+    "completion_tokens": 8,
+    "cache_read_input_tokens": 0,
+    "cache_write_input_tokens": 0,
+}
+
+
+def test_reported_reasoning_tokens_reads_object_and_dict_usage() -> None:
+    """The count is read from either usage shape, at either nesting level."""
+    as_object = SimpleNamespace(
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=7)
+    )
+    as_dict = {"completion_tokens_details": {"reasoning_tokens": 7}}
+    assert reported_reasoning_tokens(as_object) == 7
+    assert reported_reasoning_tokens(as_dict) == 7
+    assert (
+        reported_reasoning_tokens(
+            SimpleNamespace(completion_tokens_details={"reasoning_tokens": 0})
+        )
+        == 0
+    )
+
+
+def test_reported_reasoning_tokens_is_none_when_unreported_or_invalid() -> None:
+    """Missing, null, bool or negative counts are unreported, never 0."""
+    for usage in (
+        None,
+        SimpleNamespace(),
+        SimpleNamespace(completion_tokens_details=None),
+        SimpleNamespace(completion_tokens_details=SimpleNamespace()),
+        {"completion_tokens_details": {"reasoning_tokens": None}},
+        {"completion_tokens_details": {"reasoning_tokens": True}},
+        {"completion_tokens_details": {"reasoning_tokens": -1}},
+        {"completion_tokens_details": {"reasoning_tokens": 3.0}},
+    ):
+        assert reported_reasoning_tokens(usage) is None, usage
+
+
+def test_reasoning_stays_none_until_a_completion_reports_it() -> None:
+    """Unreported reasoning is not summed as 0; reported counts accumulate."""
+    totals = RunTokenTotals()
+    totals.add(prompt_tokens=1, completion_tokens=2)
+    assert totals.reasoning_tokens is None
+    totals.add(prompt_tokens=1, completion_tokens=5, reasoning_tokens=4)
+    totals.add(prompt_tokens=1, completion_tokens=3, reasoning_tokens=None)
+    totals.add(prompt_tokens=1, completion_tokens=6, reasoning_tokens=0)
+    assert totals.reasoning_tokens == 4
+    assert totals.completion_tokens == 16
+
+
+def test_capture_forwards_reasoning_tokens() -> None:
+    """A run capture records the reported reasoning share of its completions."""
+    capture = RunTokenCapture()
+    capture.observe(prompt_tokens=5, completion_tokens=9, reasoning_tokens=8)
+    assert capture.totals.reasoning_tokens == 8
+
+
+def test_new_counts_are_held_back_until_the_floor_is_lifted(monkeypatch) -> None:
+    """While previous readers may resume a window, no NEW count is recorded.
+
+    A previous image refuses a fifth usage key, so a reported count reaches
+    logs only. Lifting the floor lets it into durable records.
+    """
+    usage = {"completion_tokens_details": {"reasoning_tokens": 6}}
+    assert recordable_reasoning_tokens(usage) is None
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
+    assert recordable_reasoning_tokens(usage) == 6
+    assert recordable_reasoning_tokens({"completion_tokens_details": {}}) is None
+
+
+def test_usage_record_omits_unreported_reasoning() -> None:
+    """The durable record is exactly the billed fields when nothing was reported."""
+    totals = RunTokenTotals(prompt_tokens=10, completion_tokens=8)
+    assert totals.usage_record() == _BILLED
+    assert tuple(totals.usage_record()) == USAGE_RECORD_FIELDS
+    totals.add(prompt_tokens=0, completion_tokens=0, reasoning_tokens=6)
+    assert totals.usage_record() == {**_BILLED, "reasoning_tokens": 6}
+
+
+def test_usage_record_carries_a_count_already_on_disk_forward() -> None:
+    """Whatever the floor, a record that holds a count keeps it on re-save.
+
+    A window saved by a later release and resumed by this one must not lose
+    the count: the checkpoint store rejects a cumulative field that shrinks.
+    """
+    loaded = RunTokenTotals(**{**_BILLED, "reasoning_tokens": 6})
+    loaded.add(prompt_tokens=1, completion_tokens=1)
+    assert loaded.usage_record() == {
+        **_BILLED,
+        "prompt_tokens": 11,
+        "completion_tokens": 9,
+        "reasoning_tokens": 6,
+    }
+
+
+def test_is_usage_record_accepts_old_and_new_records() -> None:
+    """Records saved before reasoning was recorded stay valid beside new ones."""
+    assert is_usage_record(_BILLED)
+    assert is_usage_record({**_BILLED, "reasoning_tokens": 0})
+    assert is_usage_record({**_BILLED, "reasoning_tokens": 7})
+
+
+def test_is_usage_record_rejects_malformed_records() -> None:
+    """Missing billed fields, unknown keys, and non-count values are refused."""
+    missing = dict(_BILLED)
+    del missing["cache_write_input_tokens"]
+    for record in (
+        None,
+        [],
+        missing,
+        {**_BILLED, "unknown_tokens": 1},
+        {**_BILLED, "reasoning_tokens": None},
+        {**_BILLED, "reasoning_tokens": True},
+        {**_BILLED, "reasoning_tokens": -1},
+        {**_BILLED, "prompt_tokens": 1.0},
+    ):
+        assert not is_usage_record(record), record

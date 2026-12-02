@@ -40,7 +40,11 @@ from reflexio.server.llm.input_budget import (
     extraction_usage_observer,
     extraction_use_model_capacity,
 )
-from reflexio.server.llm.token_accounting import RunTokenTotals, sum_trace_tokens
+from reflexio.server.llm.token_accounting import (
+    RunTokenTotals,
+    is_usage_record,
+    sum_trace_tokens,
+)
 from reflexio.server.llm.tools import ToolLoopTrace
 from reflexio.server.services.extraction.input_preparation import (
     PreparedExtractionInput,
@@ -87,8 +91,8 @@ def legacy_observed_usage(payload: dict[str, Any] | None) -> dict[str, int] | No
         for turn in trace.turns
     ):
         return None
-    totals = asdict(sum_trace_tokens(trace))
-    if any(type(value) is not int or value < 0 for value in totals.values()):
+    totals = sum_trace_tokens(trace).usage_record()
+    if not is_usage_record(totals):
         raise ExtractionInputIntegrityError("Invalid observed historical usage")
     return totals
 
@@ -160,11 +164,7 @@ class OverflowCoordinator:
         if turn_seconds <= 0:
             raise ValueError("Extraction turn budget must be positive")
         legacy = manifest.get("legacy_observed_usage")
-        if legacy is not None and (
-            not isinstance(legacy, dict)
-            or set(legacy) != set(asdict(RunTokenTotals()))
-            or any(type(value) is not int or value < 0 for value in legacy.values())
-        ):
+        if legacy is not None and not is_usage_record(legacy):
             raise ExtractionInputIntegrityError("Invalid observed historical usage")
         self.storage, self.window, self.token = storage, window, token
         self.source_digest = source_digest
@@ -1048,7 +1048,8 @@ class OverflowCoordinator:
         change: dict[str, Any] = {
             "observed_attempt": {
                 "id": attempt_id,
-                "usage": asdict(totals),
+                # Reasoning is recorded only when the provider reported it.
+                "usage": totals.usage_record(),
                 "model_provenance": asdict(provenance),
             }
         }
