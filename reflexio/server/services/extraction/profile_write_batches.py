@@ -52,11 +52,10 @@ _ops_logger = logging.getLogger("reflexio.ops")
 class ProfileWriteTruncatedError(RuntimeError):
     """A single-profile write was cut off by its output limit.
 
-    Not yet a capacity verdict, and so not a reason to skip the window: such a
+    Not a capacity verdict, and so not a reason to skip the window: such a
     cut-off is often transient for a reasoning model. The window fails as an
-    ordinary charged retry, which resends that same single-profile request;
-    the overflow coordinator bounds it at ``MAX_TRUNCATED_REQUEST_DISPATCHES``
-    and only then refuses it as ``OutputTruncatedRequestError``.
+    ordinary charged retry that resends the same single-profile request, so
+    one that never fits parks at the window attempt ceiling for an operator.
     """
 
 
