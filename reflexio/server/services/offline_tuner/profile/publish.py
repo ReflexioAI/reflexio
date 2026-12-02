@@ -236,6 +236,8 @@ def profile_tuning_successor(
             "source_span": source_span,
             "embedding": [float(value) for value in embedding],
             "expanded_terms": None,
+            # Derived from the old content: the tagging pass reclassifies.
+            "tags": None,
             "status": None,
             "merged_into": None,
             "superseded_by": None,
@@ -312,21 +314,24 @@ def confirm_profile_tuning(
     operation_id = UUID(str(proposal_id))
     try:
         # One writer scope holds everything, the lease claim and release
-        # included: a replay, an unknown or closed proposal and every hold
-        # answer before the claim (claiming records user state), no clear can
+        # included: every refusal, a changed proposal among them, answers
+        # before the claim (claiming records user state), no clear can
         # commit between those checks and the claim, and a lease found lost
         # on release rolls the publication back rather than following it.
         with storage.commit_scope():
             refused = _confirm_refusal(storage, user_id, operation_id, configurator)
             if refused is not None:
                 return refused
+            at = int(time.time()) if now is None else now
+            prepared = _prepare_in_scope(storage, user_id, operation_id, at)
+            if isinstance(prepared, ProfileTuningReview):
+                return prepared
             # The lease keeps an extraction already computing against the
             # predecessor from committing a second replacement after this one.
             with user_extraction_lease(
                 cast("BaseStorage", storage), user_id, max_wait_seconds=0
             ):
-                at = int(time.time()) if now is None else now
-                return _publish_in_scope(storage, user_id, operation_id, at)
+                return _publish_in_scope(storage, user_id, operation_id, *prepared)
     except SubjectWriteBarrierError:
         return _conflict("subject_erasing")
     except LearningTransitionBlockedError:
@@ -371,12 +376,13 @@ def _confirm_refusal(
     return None
 
 
-def _publish_in_scope(
+def _prepare_in_scope(
     storage: ProfileTuningPublisherStorage,
     user_id: str,
     operation_id: UUID,
     now: int,
-) -> ProfileTuningReview:
+) -> tuple[MultiSourceProfileCorrection, UserProfile] | ProfileTuningReview:
+    """The locked proposal and its successor, or why it cannot publish."""
     pending = storage.get_pending_profile_tuning(
         user_id=user_id, proposal_id=operation_id, lock=True
     )
@@ -406,6 +412,16 @@ def _publish_in_scope(
         )
     except ValueError:
         return _conflict("proposal_changed")
+    return correction, successor
+
+
+def _publish_in_scope(
+    storage: ProfileTuningPublisherStorage,
+    user_id: str,
+    operation_id: UUID,
+    correction: MultiSourceProfileCorrection,
+    successor: UserProfile,
+) -> ProfileTuningReview:
     # The lease must still be ours when the writes commit.
     fence_explicit_extraction(cast("BaseStorage", storage))
     storage.add_user_profile(

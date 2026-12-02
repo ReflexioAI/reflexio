@@ -395,6 +395,11 @@ def test_answers_needing_no_write_claim_no_lease(
     assert _confirm(storage, correction.operation_id, enabled=False).conflict == (
         "offline_tuner_disabled"
     )
+    storage.conn.execute(
+        "UPDATE profiles SET notes = 'edited' WHERE profile_id = ?", (PROFILE,)
+    )
+    storage.conn.commit()
+    assert _confirm(storage, correction.operation_id).conflict == "proposal_changed"
     assert _reject(storage, correction.operation_id, "user-b").outcome == "not_found"
     assert _lease_state(storage) == lease
 
@@ -854,6 +859,7 @@ def _predecessor(**update: Any) -> UserProfile:
         source="chat",
         source_interaction_ids=[1],
         notes="kept",
+        tags=["drinks"],
         **update,
     )
 
@@ -886,6 +892,7 @@ def test_successor_keeps_the_predecessor_and_cites_its_evidence() -> None:
         "chat",
     )
     assert successor.notes == "kept"
+    assert successor.tags is None
     assert successor.source_interaction_ids == [10, 11]
     assert successor.generated_from_request_id == "r-new"
     assert successor.last_modified_timestamp == 200
