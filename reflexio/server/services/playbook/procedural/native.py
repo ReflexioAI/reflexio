@@ -306,6 +306,9 @@ class JournalClient:
         failed = self.coordinator.checkpoint[KEY].get("failed_steps", {}).get(key)
         # A record saved before draws were counted stands for one draw.
         draws = 0 if failed is None else failed.get("draws", 1)
+        # A redraw already admitted (and interrupted, e.g. before its
+        # thinking-off resend) resumes under the physical call limit alone.
+        admitted = failed is not None and failed.get("admitted", False)
         used = max(self.delegate.calls, self.delegate.physical_calls)
         # The model's own "incomplete" declaration is an answer, not a slip, so
         # it replays at once; any other invalid declaration after the bound, or
@@ -317,10 +320,14 @@ class JournalClient:
             and (
                 failed["error_type"] == "IncompleteBatchError"
                 or draws >= MAX_STEP_DRAWS
-                or used + 1 + STAGES_AFTER[stage] > MAX_CALLS
+                or (not admitted and used + 1 + STAGES_AFTER[stage] > MAX_CALLS)
             )
         ):
             raise retained_failure(failed["error_type"], failed["reason"])
+        if saved is None and failed is not None and not admitted:
+            checkpoint = self.coordinator.checkpoint
+            checkpoint[KEY]["failed_steps"][key]["admitted"] = True
+            self.coordinator.save_checkpoint(checkpoint)
         if saved is None:
             exhausted = self.coordinator.checkpoint[KEY].get(
                 "reasoning_exhausted_steps", []

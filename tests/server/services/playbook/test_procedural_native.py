@@ -589,6 +589,36 @@ def test_a_source_redraw_keeps_one_call_for_each_later_stage():
     assert delegate.ask.call_count == 2
 
 
+def test_an_interrupted_redraw_resumes_without_a_second_reserve_check():
+    from reflexio.server.services.playbook.procedural.models import ContractError
+    from reflexio.server.services.playbook.procedural.transport import (
+        MAX_CALLS,
+        ProceduralOutputTruncatedError,
+    )
+
+    coordinator, delegate, data, _ = journal_fixture()
+    answer = delegate.ask.return_value
+    delegate.ask.side_effect = [
+        ContractError("Invalid declaration"),
+        # The admitted redraw stops before its thinking-off resend ...
+        ProceduralOutputTruncatedError("cut off"),
+        answer,
+    ]
+    journal = native.JournalClient(
+        coordinator, delegate, data, {1: ["Require approval."]}
+    )
+    with pytest.raises(ContractError):
+        journal.ask(*_source_options())
+    delegate.physical_calls = MAX_CALLS - 1 - 2
+    with pytest.raises(ProceduralOutputTruncatedError):
+        journal.ask(*_source_options())
+    # ... having spent a call, so a fresh reserve check would now refuse it.
+    delegate.physical_calls += 1
+    journal.ask(*_source_options())
+    assert delegate.ask.call_count == 3
+    assert coordinator.checkpoint[native.KEY]["failed_steps"] == {}
+
+
 def test_a_completed_stage_wins_over_a_leftover_failure_record():
     coordinator, delegate, data, _ = journal_fixture()
     journal = native.JournalClient(

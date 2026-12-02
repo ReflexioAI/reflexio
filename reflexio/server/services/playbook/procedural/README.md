@@ -231,10 +231,17 @@ another repair cycle on retry.
 
 Malformed/incomplete terminal output and an exhausted six-dispatch allowance
 remain failed operations. The existing window scheduler retries with backoff,
-then parks that cursor after 12 charged window attempts. Cached terminal failure
-receipts never authorize another model draw. Later conversations on the same
+then parks that cursor after 12 charged window attempts; a replayed retained
+failure parks it at once. Later conversations on the same
 user/project/playbook cursor wait behind that parked window; sibling cursors
 retain their ordinary scheduling.
+
+Rearming a window parked on a retained invalid declaration gives it another
+draw while the stage has draws left (`MAX_STEP_DRAWS`) and the allowance holds
+a call for it and each later stage; records saved before draws were counted
+stand for one draw. Rearm such a window rather than retiring it. A window
+parked on an explicit incomplete batch, a stage at its draw bound, or a spent
+allowance replays again on rearm: retire it as below.
 
 Use `plan_input_budget_recovery(storage, window_id, action="retire")` in the
 existing input-recovery owner, review its organization/project/window and held
@@ -242,6 +249,6 @@ state, then call `apply_input_budget_recovery(storage, receipt)` with that exact
 receipt under the existing operator authority. A stale receipt must be refused.
 Retirement advances the cursor without learning or billing the failed window;
 it does not manufacture successful output or refund its consumed calls. A later
-window is a distinct operation with its own admission. Rearming alone preserves
-the terminal receipt and spent quota and therefore does not resolve a terminal
-method failure. There is no automatic skip or partial-manual continuation.
+window is a distinct operation with its own admission. Rearming preserves the
+failure record and spent quota, so it resolves only the redrawable case above.
+There is no automatic skip or partial-manual continuation.
