@@ -1475,17 +1475,18 @@ def _entity_key(kind: str, item: Any) -> EntityKey | None:
     """Return the session-dedup key for a (possibly score-wrapped) item.
 
     A provisional profile (a pending correction served under its
-    predecessor's ``profile_id``) is keyed by its proposal under its own kind,
-    so a session already shown the predecessor is shown the corrected text
-    once, the same proposal is not shown twice, and no canonical profile ID
-    can collide with it.
+    predecessor's ``profile_id``) is keyed under its own kind by its proposal
+    and that ``profile_id``. A session already shown the predecessor is shown
+    the corrected text once, the same proposal is not shown twice, no
+    canonical profile ID can collide with it, and a marker on one profile can
+    never suppress another.
     """
     entity = _unwrap_item(item)
     raw_id = getattr(entity, _ENTITY_ID_ATTRS[kind], None)
     if raw_id in (None, "", 0):
         return None
     if kind == "profile" and (proposal_id := _provisional_proposal_id(entity)):
-        return ("profile_correction", proposal_id)
+        return ("profile_correction", f"{proposal_id}:{raw_id}")
     return (kind, str(raw_id))
 
 
@@ -1497,7 +1498,9 @@ def _provisional_proposal_id(profile: Any) -> str | None:
         if isinstance(features, dict)
         else None
     )
-    proposal_id = marker.get("proposal_id") if isinstance(marker, dict) else None
+    if not isinstance(marker, dict) or marker.get("status") != "provisional":
+        return None
+    proposal_id = marker.get("proposal_id")
     return str(proposal_id) if proposal_id else None
 
 
