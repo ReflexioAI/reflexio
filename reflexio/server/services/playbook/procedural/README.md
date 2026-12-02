@@ -231,10 +231,14 @@ another repair cycle on retry.
 
 ### Parked terminal failures
 
-Malformed/incomplete terminal output and an exhausted six-dispatch allowance
-remain failed operations. The existing window scheduler retries with backoff,
-then parks that cursor after 12 charged window attempts; a replayed retained
-failure parks it at once. Later conversations on the same
+Malformed/incomplete terminal output remains a failed operation. The existing
+window scheduler retries with backoff, then parks that cursor after 12 charged
+window attempts; a replayed retained failure parks it at once. An exhausted
+six-dispatch allowance (`ProceduralAllowanceExhaustedError`) or a stage cut off
+by its output limit (`ProceduralOutputTruncatedError`) is a capacity hold
+instead: the worker skips that window automatically, keeping the spent calls
+journaled. Cached terminal failure receipts never authorize another model draw.
+Later conversations on the same
 user/project/playbook cursor wait behind that parked window; sibling cursors
 retain their ordinary scheduling.
 
@@ -255,4 +259,5 @@ Retirement advances the cursor without learning or billing the failed window;
 it does not manufacture successful output or refund its consumed calls. A later
 window is a distinct operation with its own admission. Rearming preserves the
 failure record and spent quota, so it resolves only the redrawable case above.
-There is no automatic skip or partial-manual continuation.
+Terminal method failures have no automatic skip or partial-manual continuation;
+only capacity holds are skipped automatically.

@@ -167,15 +167,30 @@ def test_http_oversized_answer_preserves_qualifier_and_fails_without_dispatch(
     with storage._stream_sql() as db:
         db.query("UPDATE learning_work SET due_at=0")
         db.query("UPDATE extraction_cursors SET retry_at=0")
+    # The window is skipped (capacity), which retires its checkpoint; keep the
+    # checkpoint as it stood when the answer was refused.
+    skipped_checkpoints = []
+    skip = storage.skip_extraction_window
+
+    def capture_then_skip(window, token, reason, error):
+        run = storage.get_agent_run(f"window:{window.window_id}")
+        skipped_checkpoints.append(
+            run.generation_request_snapshot["overflow"]["checkpoint"]
+        )
+        skip(window, token, reason, error)
+
+    monkeypatch.setattr(storage, "skip_extraction_window", capture_then_skip)
     worker.drain_org("stream-test", 1, 300)
     assert client.get(
         "/api/learning_status", params={"request_id": request_id}
-    ).json() == {"status": "failed", "reason": "input_budget_exceeded"}
+    ).json() == {"status": "skipped", "reason": "input_budget_exceeded"}
     failed = storage.get_agent_run(parent_id)
     assert failed is not None
     manifest = failed.generation_request_snapshot["overflow"]
     assert manifest["attempts"] == attempts
-    witness = manifest["checkpoint"]["answer_witnesses"][pending[0]["id"]]
+    assert manifest["checkpoint"] == {"stage": "retired"}
+    [checkpoint] = skipped_checkpoints
+    witness = checkpoint["answer_witnesses"][pending[0]["id"]]
     assert witness["result"] == answer and witness["result"]["answer"].endswith(tail)
     assert storage.count_all_profiles() == 0
     with storage._stream_sql() as db:
@@ -184,11 +199,10 @@ def test_http_oversized_answer_preserves_qualifier_and_fails_without_dispatch(
             "SELECT completed,outcome,effects FROM extraction_windows WHERE window_id=?",
             (parent_id.removeprefix("window:"),),
         )[0]
-        assert (
-            not window["completed"]
-            and window["outcome"] is None
-            and window["effects"] is None
-        )
+        assert window["completed"] and window["outcome"] is None
+        effects = json.loads(window["effects"])
+        assert effects["skip_reason"] == "input_budget_exceeded"
+        assert effects["billing"] is None
     worker.drain_org("stream-test", 5, 300)
     assert dispatch.call_count == 1
     current = storage.get_agent_run(parent_id)

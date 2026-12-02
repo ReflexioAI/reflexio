@@ -186,17 +186,20 @@ quotation, notes and reader-perspective fields through consolidation.
 
 New image-bearing windows keep the established native multimodal path. Existing
 textual manifests cannot switch protocols or erase quota. Configuration failures
-remain visible and retry with existing backoff after correction; capacity/quota
-failures stay held. Full human answers that exceed the complete-prompt target
+remain visible and retry with existing backoff after correction; a capacity/quota
+failure skips its window (`skip_extraction_window`): the cursor moves past it
+with nothing published or billed, spent attempts stay journaled, and the
+request reports `skipped`. Full human answers that exceed the complete-prompt target
 fail before dispatch without clipping, publication or an automatic retry loop.
 A response cut off by its output limit (`finish_reason="length"`) is counted
 against its exact request fingerprint in the checkpoint. After
 `MAX_TRUNCATED_REQUEST_DISPATCHES` (4) such dispatches, the same request is
-refused before dispatch (`OutputTruncatedRequestError`) and the window is held as
-`input_budget_exceeded`, instead of resending it until the 128-attempt budget is
+refused before dispatch (`OutputTruncatedRequestError`) and the window is skipped
+as `input_budget_exceeded`, instead of resending it until the 128-attempt budget is
 spent. Truncation by a reasoning model is often transient, so a request that
-finishes within those dispatches proceeds normally. A re-armed window is held again unless the request changed (model, output
-cap or input).
+finishes within those dispatches proceeds normally. A window parked this way by
+an older release and re-armed is held again unless the request changed (model,
+output cap or input).
 
 A profile chunk child (the legacy overflow protocol's `StructuredProfilesOutput`
 step) writes its profiles in batches (`profile_write_batches.py`) instead of one
@@ -303,9 +306,10 @@ without completing a window or increasing its failure count. Protected-pass,
 gate and presentation helpers have deterministic provider verification; this
 does not establish real-model evidence-selection quality.
 
-Budget/configuration failures hold incomplete coverage for explicit recovery,
+Configuration failures hold incomplete coverage for explicit recovery,
 preserve the original inputs and quota, and report a controlled `failed` learning
-status. They cannot publish partial output or continually spend provider calls.
+status. Capacity failures (`input_budget_exceeded`) instead skip the window and
+report `skipped`; see the input-budget notes above. They cannot publish partial output or continually spend provider calls.
 The healthy sibling cursor and other users remain runnable. An all-false gate
 finalizes its otherwise empty parent inside the same fenced coverage commit.
 

@@ -116,7 +116,7 @@ export class ReflexioClient {
     return this.request("POST", "api/finalize_session", { body: params, ...options });
   }
 
-  /** Learning status of a published request: pending, processing, done or not_tracked. */
+  /** Learning status of a published request: pending, processing, done, skipped, failed or not_tracked. */
   async getLearningStatus(requestId: string, options?: RequestOptions): Promise<LearningStatusResponse> {
     return this.request("GET", "api/learning_status", { query: { request_id: requestId }, ...options });
   }

@@ -774,8 +774,11 @@ class ReflexioClient:
                 paths) or known by the caller.
 
         Returns:
-            One of: ``"pending"`` | ``"processing"`` | ``"done"`` | ``"not_tracked"``.
-            Older servers may also return ``"failed"``.
+            One of: ``"pending"`` | ``"processing"`` | ``"done"`` |
+            ``"skipped"`` | ``"failed"`` | ``"not_tracked"``. ``"skipped"`` is
+            final: a window too large for the input budget was closed without
+            learning from it so later inputs proceed. Older servers never
+            return ``"skipped"``.
 
         Raises:
             httpx.HTTPStatusError: 404 when the request_id is not known to the

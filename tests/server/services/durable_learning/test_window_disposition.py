@@ -134,6 +134,11 @@ class _Storage:
         self.calls.append(("fail_extraction_input_budget", reason, park))
         return self._input_parked
 
+    def skip_extraction_window(
+        self, window: Window, token: str, reason: str, error: str
+    ) -> None:
+        self.calls.append(("skip_extraction_window", reason, error))
+
     def retry_extraction(
         self, window: Window, token: str, error: str, **kwargs: Any
     ) -> bool:
@@ -176,6 +181,22 @@ def _parked_input(error: str, label: str = CONFIG) -> tuple[int, str]:
         E,
         f"Extraction input parked kind=profile reason={label} status_reason={CONFIG} "
         f"error={error} at=unknown",
+    )
+
+
+def _skipped(error: str) -> tuple[Any, ...]:
+    """A capacity hold: the window is skipped, never parked or held."""
+    return (
+        "skipped",
+        [("skip_extraction_window", EXCEEDED, f"{error}@unknown")],
+        [("worker.windows_skipped", {"reason": EXCEEDED})],
+        [
+            (
+                W,
+                "event=extraction_window_skipped kind=profile "
+                f"reason={EXCEEDED} error={error}@unknown inputs=0",
+            )
+        ],
     )
 
 
@@ -457,11 +478,7 @@ CASES: list[Case] = [
         lambda: _from(
             InputBudgetExceededError("x"), ExtractionInputIntegrityError("x")
         ),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "InputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("InputBudgetExceededError"),
     ),
     Case(
         "protected-quote-ambiguity-is-integrity",
@@ -484,58 +501,34 @@ CASES: list[Case] = [
     Case(
         "exceeded",
         lambda: InputBudgetExceededError("x"),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "InputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("InputBudgetExceededError"),
     ),
     Case(
         "output-truncated-is-exceeded",
         lambda: OutputTruncatedRequestError("x"),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "OutputTruncatedRequestError")],
-        storage={"input_parked": True},
+        *_skipped("OutputTruncatedRequestError"),
     ),
     Case(
         "provider-input-overflow-is-exceeded",
         lambda: ProviderInputOverflowError({"model": "m"}),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "ProviderInputOverflowError")],
-        storage={"input_parked": True},
+        *_skipped("ProviderInputOverflowError"),
     ),
     Case(
         "extraction-input-exceeded",
         lambda: ExtractionInputBudgetExceededError("x"),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "ExtractionInputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("ExtractionInputBudgetExceededError"),
     ),
     Case(
         "overflow-attempts-exceeded",
         lambda: OverflowAttemptBudgetExceededError("x"),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "OverflowAttemptBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("OverflowAttemptBudgetExceededError"),
     ),
     Case(
         "outermost-budget-link-wins-exceeded",
         lambda: _from(
             InputBudgetExceededError("x"), InputBudgetConfigurationError("x")
         ),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "InputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("InputBudgetExceededError"),
     ),
     Case(
         "outermost-budget-link-wins-configuration",
@@ -550,11 +543,7 @@ CASES: list[Case] = [
     Case(
         "exceeded-from-saved-output-does-not-park",
         lambda: _from(InputBudgetExceededError("x"), SavedOutputIncompatibleError("x")),
-        "input_budget_failure",
-        [("fail_extraction_input_budget", EXCEEDED, False)],
-        [(_INPUT_FAILURES[0], {"reason": EXCEEDED})],
-        [_held(EXCEEDED, "InputBudgetExceededError")],
-        storage={"input_parked": True},
+        *_skipped("InputBudgetExceededError"),
     ),
     Case(
         "input-budget-beats-outage",

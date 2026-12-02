@@ -98,7 +98,8 @@ def _prepared_presentation_text() -> str:
     return presentation.text
 
 
-@pytest.mark.parametrize("configuration_error", [False, True])
+# A capacity failure skips its window instead: test_skip_capacity_window_integration.
+@pytest.mark.parametrize("configuration_error", [True])
 def test_input_budget_failure_reports_failed_without_immediate_replay_or_losing_inputs(
     pipeline, monkeypatch, configuration_error
 ):
@@ -3598,24 +3599,26 @@ def test_http_capacity_rejection_freezes_one_smaller_plan_without_refunding_work
         db.query("UPDATE extraction_cursors SET retry_at=0")
     worker.drain_org("stream-test", 1, 300)
     after = storage.get_agent_run(parent_id).generation_request_snapshot["overflow"]
-    assert after["checkpoint"]["repartition"] == plan
     assert after["attempts"][: len(original_attempts)] == original_attempts
-    assert all(
-        after["checkpoint"]["completed_steps"][key] == value
-        for key, value in original_receipts.items()
-    )
     assert len(after["attempts"]) == dispatch.call_count <= 128
     assert accepted.count(rejected[0]) == 0
     assert len(rejected) == len(set(rejected))
     if reject_again:
+        # A second capacity rejection skips the window; its spent attempts stay.
+        assert after["checkpoint"] == {"stage": "retired"}
         assert storage.extraction_status("u", "repartition") == {
-            "status": "failed",
+            "status": "skipped",
             "reason": "input_budget_exceeded",
         }
         before = dispatch.call_count
         worker.drain_org("stream-test", 1, 300)
         assert dispatch.call_count == before
     else:
+        assert after["checkpoint"]["repartition"] == plan
+        assert all(
+            after["checkpoint"]["completed_steps"][key] == value
+            for key, value in original_receipts.items()
+        )
         assert storage.extraction_status("u", "repartition")["status"] == "done"
         assert after["checkpoint"]["source_coverage"] == plan["chunk_digests"]
     assert len(storage.get_user_interaction("u")) == 10

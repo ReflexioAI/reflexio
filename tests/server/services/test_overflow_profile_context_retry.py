@@ -145,17 +145,18 @@ def test_context_change_cannot_bypass_unknown_continuation_or_quota(
     _make_due(storage)
     assert worker.drain_org(storage.org_id, 1, 300) == 0
     cursor, current, _ = _state(storage, window_id)
-    assert cursor["completed_seq"] == 0 and cursor["window_id"] == window_id
     assert dispatch.call_count == calls
     assert (
         current.generation_request_snapshot["overflow"]["attempts"]
         == manifest["attempts"]
     )
-    assert cursor["last_error"] == (
-        "input_budget_exceeded"
-        if hold == "quota"
-        else "input_budget_configuration_error"
-    )
+    if hold == "quota":
+        # Spent quota is a capacity hold: the window is skipped, not parked.
+        assert cursor["completed_seq"] > 0 and cursor["window_id"] is None
+        assert cursor["last_error"] is None
+    else:
+        assert cursor["completed_seq"] == 0 and cursor["window_id"] == window_id
+        assert cursor["last_error"] == "input_budget_configuration_error"
 
 
 def test_unchanged_legacy_context_acquires_instruction_witness(pipeline, monkeypatch):

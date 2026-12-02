@@ -30,8 +30,10 @@ Precedence, highest first:
   malformed) is held exactly the same way under the internal label
   ``input_integrity_error``. A capacity overrun (``InputBudgetExceededError``,
   ``ExtractionInputBudgetExceededError``,
-  ``OverflowAttemptBudgetExceededError``) is ``input_budget_exceeded`` and is
-  held without replay.
+  ``OverflowAttemptBudgetExceededError``) is ``input_budget_exceeded``: the
+  worker skips that window without replay (``skip_extraction_window``), so the
+  user's later inputs are learned. It is the only label that skips; every
+  other hold keeps the cursor.
 
   The label is internal (logs, metrics). :attr:`HoldInput.reason` is what
   storage persists in ``extraction_cursors.last_error`` and what the public

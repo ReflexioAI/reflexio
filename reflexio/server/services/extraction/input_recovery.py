@@ -28,7 +28,9 @@ from reflexio.server.work_scope import current_project_id
 # Only parked holds (``retry_at=inf``) qualify; a configuration failure that is
 # still retrying on backoff is not held and needs no re-arm. A cursor parked by
 # the retry ceiling (``is_retry_exhausted``) qualifies too, as hold
-# ``retry_exhausted``.
+# ``retry_exhausted``. The worker no longer parks ``input_budget_exceeded``
+# (it skips the window); that hold remains recoverable for cursors an earlier
+# release parked.
 RECOVERABLE_HOLDS = frozenset(
     {"input_budget_exceeded", "input_budget_configuration_error"}
 )

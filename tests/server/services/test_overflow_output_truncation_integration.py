@@ -5,6 +5,7 @@ import logging
 import re
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -19,10 +20,21 @@ from tests.server.services.test_durable_window_pipeline import pipeline as pipel
 from tests.server.services.test_overflow_policy_revalidation import (
     _make_due,
     _respond,
-    _state,
+)
+from tests.server.services.test_overflow_policy_revalidation import (
+    _state as _current_state,
 )
 
 _TURNS = 8
+# The checkpoint of each window the worker skipped, as it stood just before the
+# skip closed it (closing replaces it with ``{"stage": "retired"}``).
+_SKIPPED_CHECKPOINTS: dict[str, dict[str, Any]] = {}
+
+
+def _state(storage, window_id) -> tuple[Any, Any, dict[str, Any]]:
+    cursor, run, checkpoint = _current_state(storage, window_id)
+    skipped = _SKIPPED_CHECKPOINTS.get(window_id)
+    return cursor, run, checkpoint if skipped is None else skipped
 
 
 def _extraction_request(params) -> bool:
@@ -78,6 +90,17 @@ def _run(pipeline, monkeypatch, respond):
     )
     dispatch = Mock(side_effect=respond)
     monkeypatch.setattr(LiteLLMClient, "_completion_with_hard_timeout", dispatch)
+    _SKIPPED_CHECKPOINTS.clear()
+    skip = storage.skip_extraction_window
+
+    def capture_then_skip(window, token, reason, error):
+        run = storage.get_agent_run(f"window:{window.window_id}")
+        _SKIPPED_CHECKPOINTS[window.window_id] = run.generation_request_snapshot[
+            "overflow"
+        ]["checkpoint"]
+        skip(window, token, reason, error)
+
+    monkeypatch.setattr(storage, "skip_extraction_window", capture_then_skip)
     assert client.post(
         "/api/publish_interaction", json=payload("truncated", force=True)
     ).json()["success"]
@@ -87,7 +110,8 @@ def _run(pipeline, monkeypatch, respond):
         worker.drain_org(storage.org_id, 1, 300)
     with storage._stream_sql(read_only=True) as db:
         window_id = db.query(
-            "SELECT window_id FROM extraction_cursors WHERE user_id='u' AND kind='profile'"
+            "SELECT window_id FROM extraction_windows "
+            "WHERE user_id='u' AND kind='profile' ORDER BY end_seq LIMIT 1"
         )[0]["window_id"]
     return storage, window_id, dispatch
 
@@ -113,7 +137,7 @@ def _request_counts(dispatch) -> dict[str, int]:
     return counts
 
 
-def test_truncated_request_is_held_after_bounded_dispatches(
+def test_truncated_request_is_skipped_after_bounded_dispatches(
     pipeline, monkeypatch, caplog
 ):
     storage, window_id, dispatch = _run(
@@ -131,10 +155,11 @@ def test_truncated_request_is_held_after_bounded_dispatches(
     assert max(checkpoint["truncated_requests"].values()) == (
         MAX_TRUNCATED_REQUEST_DISPATCHES
     )
-    assert cursor["retry_at"] == float("inf")
-    assert cursor["last_error"] == "input_budget_exceeded"
+    # The capacity hold skips the window rather than parking it.
+    assert window_id in _SKIPPED_CHECKPOINTS
+    assert cursor["window_id"] is None and cursor["last_error"] is None
     assert storage.extraction_status("u", "truncated") == {
-        "status": "failed",
+        "status": "skipped",
         "reason": "input_budget_exceeded",
     }
     assert storage.count_all_profiles() == 0
@@ -252,7 +277,7 @@ def test_thinking_disabled_resend_has_its_own_truncation_budget(pipeline, monkey
         MAX_TRUNCATED_REQUEST_DISPATCHES
     )
     assert len(checkpoint["reasoning_exhausted_requests"]) == len(thinking_on)
-    assert cursor["last_error"] == "input_budget_exceeded"
+    assert window_id in _SKIPPED_CHECKPOINTS and cursor["window_id"] is None
 
 
 def test_thinking_disabled_resend_answer_flows_through(pipeline, monkeypatch, caplog):

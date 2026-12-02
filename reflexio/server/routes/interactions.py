@@ -167,6 +167,7 @@ async def publish_user_interaction(
     ),
 ) -> PublishUserInteractionResponse:
     from reflexio.server.services.durable_learning.waiting import (
+        TERMINAL_LEARNING_STATUSES,
         AdmissionDeadlineExceededError,
         acquire_ingestion,
         acquire_waiter,
@@ -317,11 +318,11 @@ async def publish_user_interaction(
                 status = await asyncio.to_thread(
                     storage.extraction_status, payload.user_id, payload.request_id
                 )
-                if status["status"] == "done":
+                if status["status"] in TERMINAL_LEARNING_STATUSES:
                     counts = await asyncio.to_thread(
                         storage.extraction_counts, payload.user_id, payload.request_id
                     )
-                    response.learning_status = "done"
+                    response.learning_status = status["status"]
                     response.learning_reason = status["reason"]
                     response.profiles_added = counts["profile"]
                     response.playbooks_added = counts["playbook"]

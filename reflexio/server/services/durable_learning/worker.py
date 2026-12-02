@@ -43,6 +43,7 @@ from reflexio.server.services.storage.storage_base import AgentRunRecord, BaseSt
 from reflexio.server.services.storage.storage_base._extraction_stream import (
     MAX_EXTRACTION_WINDOW_ATTEMPTS,
     PROVIDER_WAIT_PREFIX,
+    SKIPPABLE_HOLDS,
     LeaseLostError,
     Window,
     WindowEffectsDeletedError,
@@ -438,7 +439,14 @@ class DurableLearningWorker:
         exc: Exception,
         hold: HoldInput,
     ) -> str:
-        """Persist ``hold.reason``; log and count the accurate ``hold.label``."""
+        """Persist ``hold.reason``; log and count the accurate ``hold.label``.
+
+        A capacity hold (``input_budget_exceeded``) is not persisted: resending
+        the window cannot fit, so it is skipped and the user's later inputs run
+        (:meth:`_skip_window`). Every other hold keeps the cursor.
+        """
+        if hold.label in SKIPPABLE_HOLDS:
+            return DurableLearningWorker._skip_window(storage, window, token, exc, hold)
         parked = storage.fail_extraction_input_budget(
             window, token, hold.reason, park=hold.park
         )
@@ -466,6 +474,31 @@ class DurableLearningWorker:
             )
         record_health("worker.input_budget_failures", reason=hold.label)
         return "input_budget_failure"
+
+    @staticmethod
+    def _skip_window(
+        storage: BaseStorage,
+        window: Window,
+        token: str,
+        exc: Exception,
+        hold: HoldInput,
+    ) -> str:
+        """Close a window the input budget can never fit; nothing is learned.
+
+        Only the class and source coordinates are logged and stored; messages
+        may contain customer content.
+        """
+        error = f"{type(exc).__name__}@{exception_locator(exc)}"
+        storage.skip_extraction_window(window, token, hold.reason, error)
+        logger.warning(
+            "event=extraction_window_skipped kind=%s reason=%s error=%s inputs=%d",
+            window.kind,
+            hold.reason,
+            error,
+            sum(1 for m in window.manifest if m["seq"] > window.predecessor),
+        )
+        record_health("worker.windows_skipped", reason=hold.reason)
+        return "skipped"
 
     @staticmethod
     def _retry_window(

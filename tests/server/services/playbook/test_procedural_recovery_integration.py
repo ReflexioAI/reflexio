@@ -196,7 +196,49 @@ def test_operator_retirement_preserves_terminal_failure_and_unblocks_future_wind
     )
 
 
-@pytest.mark.parametrize("failure_kind", ["capacity", "presentation"])
+def test_compiler_capacity_hold_skips_the_window_keeping_its_attempt(
+    pipeline, monkeypatch
+):
+    """A capacity hold is not parked for an operator: the window is skipped."""
+    from reflexio.server.llm import input_budget
+    from tests.server.services.playbook.test_procedural_window_integration import setup
+
+    _, storage, window, token, client, calls, _ = setup(pipeline, monkeypatch)
+    worker = pipeline[1]
+    storage.release_user_extraction(window.user_id, token)
+    monkeypatch.setattr(
+        "reflexio.lib._base.create_generation_litellm_client", lambda _: client
+    )
+    original_guard = input_budget.check_request_input_budget
+
+    def capacity(request, **kwargs):
+        original_guard(request, **kwargs)
+        if "source_observations" in yaml.safe_load(request["messages"][1]["content"]):
+            raise input_budget.InputBudgetExceededError(
+                "synthetic pre-dispatch compiler hold"
+            )
+
+    monkeypatch.setattr(
+        "reflexio.server.services.extraction.overflow_coordinator.check_request_input_budget",
+        capacity,
+    )
+    for _ in range(3):
+        _drain_once(worker, storage)
+        if _cursor(storage)["window_id"] is None:
+            break
+    cursor = _cursor(storage)
+    assert cursor["completed_seq"] == window.end_seq
+    assert cursor["window_id"] is None and cursor["last_error"] is None
+    skipped = storage.get_agent_run(f"window:{window.window_id}")
+    assert skipped is not None and skipped.status == AgentRunStatus.CANCELLED
+    # The reader call already spent stays journaled; nothing is published.
+    assert len(calls) == 1
+    assert len(skipped.generation_request_snapshot["overflow"]["attempts"]) == 1
+    assert storage.get_user_playbooks(user_id="u", agent_version="v") == []
+    assert storage.pending_extraction_effects(limit=10) == []
+
+
+@pytest.mark.parametrize("failure_kind", ["presentation"])
 def test_compiler_input_hold_rearms_without_rerolling_reader_or_refunding_attempts(
     pipeline, monkeypatch, failure_kind
 ):

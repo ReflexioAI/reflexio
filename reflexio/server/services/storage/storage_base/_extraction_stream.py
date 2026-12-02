@@ -53,6 +53,9 @@ RETRY_EXHAUSTED_PREFIX = "retry_exhausted:"
 PROVIDER_WAIT_PREFIX = "provider_wait:"
 # A write-ahead debit, not a separate retry counter or configuration choice.
 _WINDOW_COMPUTE_ADMITTED = "interrupted_compute"
+# The only hold the worker closes instead of parking: a window the input
+# budget can never fit (``skip_extraction_window``). Every other hold parks.
+SKIPPABLE_HOLDS = frozenset({"input_budget_exceeded"})
 # A policy mismatch parks as a configuration error, held directly or by the
 # retry ceiling; ``reset_legacy_extraction_policy`` applies to no other hold.
 LEGACY_POLICY_HOLDS = frozenset(
@@ -1682,7 +1685,8 @@ class ExtractionStreamStore:
         cancelled and its staged quotations and continuations are dropped; the
         consumed attempt journal stays as content-free audit data. The caller
         must hold the ordinary user lease and name the exact parked state it
-        inspected. No automatic worker calls this operation.
+        inspected. The worker closes a capacity hold the same way, without a
+        parked state, through ``skip_extraction_window``.
         """
         if not expected_last_error:
             raise OverflowCheckpointConflictError("Retire names no parked hold")
@@ -1690,86 +1694,156 @@ class ExtractionStreamStore:
             raise LeaseLostError("Extraction project scope changed")
         with self.commit_scope(), self._stream_sql() as db:
             self._fence(db, window.user_id, token)
-            now = db.now()
-            if not db.query(
-                f"UPDATE {db.table('extraction_cursors')} SET completed_seq=?,started=1,"
-                "window_id=NULL,attempts=0,retry_at=0,last_error=NULL,last_turn=? "
-                "WHERE user_id=? AND kind=? AND project_id=? AND window_id=? "
-                "AND completed_seq=? AND attempts=? AND retry_at=? AND last_error=? "
-                "RETURNING user_id",
-                (
-                    window.end_seq,
-                    now,
-                    window.user_id,
-                    window.kind,
-                    window.project_id,
-                    window.window_id,
-                    window.predecessor,
-                    expected_attempts,
-                    float("inf"),
-                    expected_last_error,
+            self._close_unextracted(
+                db,
+                window,
+                token,
+                {"retired": True},
+                hold=(
+                    "AND attempts=? AND retry_at=? AND last_error=?",
+                    (expected_attempts, float("inf"), expected_last_error),
                 ),
-            ):
-                raise OverflowCheckpointConflictError(
+                cursor_conflict=OverflowCheckpointConflictError(
                     "Retire hold changed or was already released"
-                )
-            summary = {
-                "version": 1,
-                "skipped": True,
-                "retired": True,
-                "billing": None,
-                "request_ids": list(
-                    dict.fromkeys(
-                        m["request_id"]
-                        for m in window.manifest
-                        if m["seq"] > window.predecessor
-                    )
                 ),
-            }
-            if not db.query(
-                f"UPDATE {db.table('extraction_windows')} SET completed=1,completed_at=?,"
-                "effects=?,effects_done=1,derived_claimed=1,outcome=NULL,manifest='[]' "
-                "WHERE window_id=? AND user_id=? AND completed=0 AND invalidated=0 "
-                "RETURNING window_id",
-                (now, json.dumps(summary), window.window_id, window.user_id),
-            ):
-                raise OverflowCheckpointConflictError("Retire window is not active")
-            run_id = f"window:{window.window_id}"
-            runs = db.query(
-                f"SELECT generation_request_snapshot FROM {db.table('_agent_runs')} "
-                "WHERE id=? AND org_id=? AND user_id=?" + db.lock(),
-                (run_id, self.org_id, window.user_id),
+                window_conflict=OverflowCheckpointConflictError(
+                    "Retire window is not active"
+                ),
             )
-            if runs:
-                snapshot = decoded(runs[0]["generation_request_snapshot"])
-                if isinstance(snapshot, dict) and isinstance(
-                    snapshot.get("overflow"), dict
-                ):
-                    snapshot["overflow"]["checkpoint"] = {"stage": "retired"}
-                db.query(
-                    f"UPDATE {db.table('_agent_runs')} SET generation_request_snapshot=?,"
-                    "service_config_snapshot='{}',agent_context_snapshot='',"
-                    "committed_output=NULL,status='cancelled',claimed_by=NULL,"
-                    "claimed_at=NULL,updated_at=CURRENT_TIMESTAMP "
-                    "WHERE id=? AND org_id=? AND user_id=? "
-                    "AND status NOT IN ('finalized','cancelled','expired')",
-                    (
-                        json.dumps(snapshot, separators=(",", ":")),
-                        run_id,
-                        self.org_id,
-                        window.user_id,
-                    ),
+
+    def skip_extraction_window(
+        self, window: Window, token: str, reason: str, error: str
+    ) -> None:
+        """Close a window the input budget can never fit, so later inputs run.
+
+        Called by the worker for a capacity hold (``input_budget_exceeded``)
+        instead of parking the cursor: resending the same window cannot fit, so
+        holding it only blocks the user's later learning. The window is closed
+        exactly as ``retire_extraction_window`` closes one -- cursor advanced,
+        nothing published or billed, the parent run cancelled with its spent
+        attempt journal kept -- under the same lease fence, in one transaction.
+        Old readers see an ordinary completed window. Its ``effects`` record
+        ``skip_reason`` and ``error`` so the learning status reports the request
+        as ``skipped`` rather than covered.
+
+        Args:
+            window (Window): The active window being skipped.
+            token (str): The caller's user lease.
+            reason (str): The hold reason; only ``input_budget_exceeded``.
+            error (str): ``<ExceptionClass>@<locator>``; never a message.
+
+        Raises:
+            ValueError: For any other reason.
+            LeaseLostError: The lease or the cursor's active window changed.
+        """
+        if reason not in SKIPPABLE_HOLDS:
+            raise ValueError("Only a capacity hold skips its window")
+        if window.project_id != (current_project_id() or ""):
+            raise LeaseLostError("Extraction project scope changed")
+        with self.commit_scope(), self._stream_sql() as db:
+            self._fence(db, window.user_id, token)
+            self._close_unextracted(
+                db,
+                window,
+                token,
+                {"skip_reason": reason, "error": error},
+                hold=("", ()),
+                cursor_conflict=LeaseLostError("Extraction cursor was superseded"),
+                window_conflict=LeaseLostError("Skipped window is not active"),
+            )
+
+    def _close_unextracted(
+        self,
+        db: StreamSQL,
+        window: Window,
+        token: str,
+        summary: dict[str, Any],
+        *,
+        hold: tuple[str, tuple[Any, ...]],
+        cursor_conflict: Exception,
+        window_conflict: Exception,
+    ) -> None:
+        """Advance the cursor past ``window`` without extracting it.
+
+        The one body shared by retire and skip. The caller holds the fence and
+        the commit scope; ``hold`` adds the caller's cursor precondition.
+        """
+        now = db.now()
+        hold_sql, hold_params = hold
+        if not db.query(
+            f"UPDATE {db.table('extraction_cursors')} SET completed_seq=?,started=1,"
+            "window_id=NULL,attempts=0,retry_at=0,last_error=NULL,last_turn=? "
+            "WHERE user_id=? AND kind=? AND project_id=? AND window_id=? "
+            f"AND completed_seq=? {hold_sql} RETURNING user_id",
+            (
+                window.end_seq,
+                now,
+                window.user_id,
+                window.kind,
+                window.project_id,
+                window.window_id,
+                window.predecessor,
+                *hold_params,
+            ),
+        ):
+            raise cursor_conflict
+        effects = {
+            "version": 1,
+            "skipped": True,
+            **summary,
+            "billing": None,
+            "request_ids": list(
+                dict.fromkeys(
+                    m["request_id"]
+                    for m in window.manifest
+                    if m["seq"] > window.predecessor
                 )
-            # Same backlog-clock rule as a completion: progress restarts it
-            # unless a sibling cursor is still failing.
+            ),
+        }
+        if not db.query(
+            f"UPDATE {db.table('extraction_windows')} SET completed=1,completed_at=?,"
+            "effects=?,effects_done=1,derived_claimed=1,outcome=NULL,manifest='[]' "
+            "WHERE window_id=? AND user_id=? AND completed=0 AND invalidated=0 "
+            "RETURNING window_id",
+            (now, json.dumps(effects), window.window_id, window.user_id),
+        ):
+            raise window_conflict
+        run_id = f"window:{window.window_id}"
+        runs = db.query(
+            f"SELECT generation_request_snapshot FROM {db.table('_agent_runs')} "
+            "WHERE id=? AND org_id=? AND user_id=?" + db.lock(),
+            (run_id, self.org_id, window.user_id),
+        )
+        if runs:
+            snapshot = decoded(runs[0]["generation_request_snapshot"])
+            if isinstance(snapshot, dict) and isinstance(
+                snapshot.get("overflow"), dict
+            ):
+                snapshot["overflow"]["checkpoint"] = {"stage": "retired"}
             db.query(
-                f"UPDATE {db.table('learning_work')} SET due_at=0,"
-                "pending_since=CASE WHEN pending_since>0 AND NOT EXISTS ("
-                f"SELECT 1 FROM {db.table('extraction_cursors')} WHERE user_id=? AND attempts>0"
-                ") THEN ? ELSE pending_since END "
-                "WHERE org_id=? AND user_id=? AND lease_token=?",
-                (window.user_id, now, self.org_id, window.user_id, token),
+                f"UPDATE {db.table('_agent_runs')} SET generation_request_snapshot=?,"
+                "service_config_snapshot='{}',agent_context_snapshot='',"
+                "committed_output=NULL,status='cancelled',claimed_by=NULL,"
+                "claimed_at=NULL,updated_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND org_id=? AND user_id=? "
+                "AND status NOT IN ('finalized','cancelled','expired')",
+                (
+                    json.dumps(snapshot, separators=(",", ":")),
+                    run_id,
+                    self.org_id,
+                    window.user_id,
+                ),
             )
+        # Same backlog-clock rule as a completion: progress restarts it
+        # unless a sibling cursor is still failing.
+        db.query(
+            f"UPDATE {db.table('learning_work')} SET due_at=0,"
+            "pending_since=CASE WHEN pending_since>0 AND NOT EXISTS ("
+            f"SELECT 1 FROM {db.table('extraction_cursors')} WHERE user_id=? AND attempts>0"
+            ") THEN ? ELSE pending_since END "
+            "WHERE org_id=? AND user_id=? AND lease_token=?",
+            (window.user_id, now, self.org_id, window.user_id, token),
+        )
 
     def suspend_extraction(self, window: Window, token: str) -> None:
         """Yield saved work without advancing coverage or counting a failure."""
@@ -1875,6 +1949,56 @@ class ExtractionStreamStore:
         # supply both values with their consolidated snapshot statement.
         return CoverageSnapshot(admission, surviving, cursors, None, None)
 
+    def _skipped_coverage(
+        self,
+        db: StreamSQL,
+        user_id: str,
+        admission: dict[str, Any],
+        surviving: int,
+        kinds: Sequence[str],
+    ) -> str | None:
+        """The skip reason of a window that closed part of this request unlearned.
+
+        Read only once every required cursor covers the request. Per kind, at
+        most one row: the completed windows whose new inputs overlap the
+        request's arrival range ``[min_seq, surviving]`` are an ``end_seq``
+        range on the completed-window index, bounded above by the first window
+        reaching ``surviving``. ``effects`` is read as text so every backend
+        filters it without a JSON function.
+        """
+        table = db.table("extraction_windows")
+        project = current_project_id() or ""
+        low = int(admission["min_seq"])
+        for kind in kinds:
+            rows = db.query(
+                f"SELECT effects FROM {table} WHERE user_id=? AND kind=? "
+                "AND project_id=? AND completed=1 AND end_seq>=? AND end_seq<=COALESCE("
+                f"(SELECT MIN(end_seq) FROM {table} WHERE user_id=? AND kind=? "
+                "AND project_id=? AND completed=1 AND end_seq>=?),?) "
+                "AND predecessor<? AND CAST(effects AS TEXT) LIKE ? "
+                "ORDER BY end_seq LIMIT 1",
+                (
+                    user_id,
+                    kind,
+                    project,
+                    low,
+                    user_id,
+                    kind,
+                    project,
+                    surviving,
+                    surviving,
+                    surviving,
+                    '%"skip_reason": "%',
+                ),
+            )
+            if rows:
+                effects = decoded(rows[0]["effects"])
+                reason = (
+                    effects.get("skip_reason") if isinstance(effects, dict) else None
+                )
+                return reason if isinstance(reason, str) else "input_budget_exceeded"
+        return None
+
     def _coverage_ready(
         self, db: StreamSQL, user_id: str, cursor: dict[str, Any]
     ) -> bool:
@@ -1904,6 +2028,11 @@ class ExtractionStreamStore:
             if int(by_kind[kind]["completed_seq"]) < int(surviving)
         ]
         if not pending:
+            skipped = self._skipped_coverage(
+                db, user_id, admission, surviving, required
+            )
+            if skipped is not None:
+                return {"status": "skipped", "reason": skipped}
             return {
                 "status": "done",
                 "reason": "covered" if required else "not_applicable",

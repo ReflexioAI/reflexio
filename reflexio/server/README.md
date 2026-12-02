@@ -742,8 +742,11 @@ mismatch, share the 12-attempt window ceiling. They park as `retry_exhausted`
 with the original configuration reason in the stored error suffix. The existing
 fenced recovery receipt gives a corrected configuration one more attempt without
 resetting frozen evidence, output, provider quota or billing receipts; unchanged
-failures park again. Immediate input-budget/incompatible-output holds keep their
-existing stricter recovery path. Other users and sibling extractors retain their
+failures park again. Immediate incompatible-output holds keep their existing
+stricter recovery path. A capacity hold (`input_budget_exceeded`) is not held:
+`skip_extraction_window` closes the window unlearned and unbilled under the same
+lease fence, logs `event=extraction_window_skipped`, counts
+`worker.windows_skipped`, and the request's learning status reports `skipped`. Other users and sibling extractors retain their
 normal turns.
 
 Learning transition checks serialize user-work → transition → downstream run/window
