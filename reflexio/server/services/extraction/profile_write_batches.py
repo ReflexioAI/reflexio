@@ -40,7 +40,6 @@ from reflexio.server.llm.failure import output_was_truncated
 from reflexio.server.llm.input_budget import (
     ExtractionInputIntegrityError,
     InputBudgetExceededError,
-    OutputTruncatedRequestError,
 )
 from reflexio.server.llm.tools import ToolLoopResult
 from reflexio.server.services.profile.profile_generation_service_utils import (
@@ -48,6 +47,18 @@ from reflexio.server.services.profile.profile_generation_service_utils import (
 )
 
 _ops_logger = logging.getLogger("reflexio.ops")
+
+
+class ProfileWriteTruncatedError(RuntimeError):
+    """A single-profile write was cut off by its output limit.
+
+    Not yet a capacity verdict, and so not a reason to skip the window: such a
+    cut-off is often transient for a reasoning model. The window fails as an
+    ordinary charged retry, which resends that same single-profile request;
+    the overflow coordinator bounds it at ``MAX_TRUNCATED_REQUEST_DISPATCHES``
+    and only then refuses it as ``OutputTruncatedRequestError``.
+    """
+
 
 # Output cap of every profile-write request where the provider default would
 # apply (MiniMax: 8,192). An operator-configured cap, a custom endpoint and a
@@ -227,7 +238,7 @@ class ProfileWriteBatches:
     def shrink(self) -> None:
         """Ask for fewer profiles after a reply cut off by its output limit."""
         if self.size == 1:
-            raise OutputTruncatedRequestError(
+            raise ProfileWriteTruncatedError(
                 "A single profile does not fit the profile write output limit"
             )
         self.size = max(1, self.size // 2)

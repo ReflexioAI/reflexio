@@ -213,8 +213,11 @@ trailing instruction: at most
 with fewer profiles than asked, or none new, completes the child; exact repeats
 are kept once, and each profile keeps the model of the batch that wrote it. A reply cut
 off by its output limit halves the batch, so the retry is a different request;
-one cut off at a single profile raises `OutputTruncatedRequestError` and holds
-the window instead of spending further steps. Accepted batches make progress and
+one cut off at a single profile raises `ProfileWriteTruncatedError` instead of
+spending further steps. That is an ordinary charged window retry, not a capacity
+skip: the retry resends the single-profile request, and only after
+`MAX_TRUNCATED_REQUEST_DISPATCHES` cut-offs does the coordinator refuse it as
+`OutputTruncatedRequestError`, which skips the window. Accepted batches make progress and
 spend no child step; `PROFILE_WRITE_MAX_BATCHES` (16) bounds them. The batch
 state (`active_child.profile_batches`) is saved after each accepted batch, so a
 resumed child never re-requests a batch it holds; the child still completes once

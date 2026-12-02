@@ -188,9 +188,10 @@ def test_request_that_finishes_after_transient_truncation_is_learned(
 
     A profile chunk child never resends a cut-off request unchanged: it halves
     its batch (``profile_write_batches``) and fails fast once a single profile
-    is cut off. A re-armed window then resends that single-profile request,
-    which the coordinator still bounds at ``MAX_TRUNCATED_REQUEST_DISPATCHES``
-    and which here finishes within that bound.
+    is cut off, as an ordinary window retry (not a capacity skip). The retry
+    resends that single-profile request, which the coordinator still bounds at
+    ``MAX_TRUNCATED_REQUEST_DISPATCHES`` and which here finishes within that
+    bound.
     """
     truncate = _failing_extraction("length", "")
     sent: dict[str, int] = {}
@@ -211,13 +212,11 @@ def test_request_that_finishes_after_transient_truncation_is_learned(
     assert MAX_TRUNCATED_REQUEST_DISPATCHES > 2
     assert storage.extraction_status("u", "truncated")["status"] == "done"
     assert storage.count_all_profiles() > 0
-    # The fail-fast hold, and the single-profile request it re-armed with.
+    # The fail-fast retry, and the single-profile request it resent.
     assert "event=profile_write_batch_truncated" in caplog.text
     assert "next_size=1" in caplog.text
-    assert (
-        "error=OutputTruncatedRequestError at=extraction/profile_write_batches.py"
-        in caplog.text
-    )
+    assert "error_type=ProfileWriteTruncatedError" in caplog.text
+    assert "event=extraction_window_skipped" not in caplog.text
 
 
 def _thinking_disabled(params) -> bool:
