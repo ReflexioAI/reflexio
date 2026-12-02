@@ -202,11 +202,13 @@ A profile chunk child (the legacy overflow protocol's `StructuredProfilesOutput`
 step) writes its profiles in batches (`profile_write_batches.py`) instead of one
 reply that grows with the number of facts. Each request carries the child's seed
 conversation unchanged, its own output cap `PROFILE_WRITE_MAX_TOKENS` (16,384) in
-place of the provider default (MiniMax: 8,192; an operator-configured cap, a
-custom endpoint and an advertised model maximum are unchanged), and one
+place of the provider default (MiniMax: 8,192), never above the model's
+advertised output maximum (an operator-configured cap, a custom endpoint and an
+advertised model maximum are unchanged), and one
 trailing instruction: at most
 `PROFILE_WRITE_BATCH_SIZE` (8) profiles, none of those already returned. A reply
-with fewer profiles than asked, or none new, completes the child. A reply cut
+with fewer profiles than asked, or none new, completes the child; exact repeats
+are kept once, and each profile keeps the model of the batch that wrote it. A reply cut
 off by its output limit halves the batch, so the retry is a different request;
 one cut off at a single profile raises `OutputTruncatedRequestError` and holds
 the window instead of spending further steps. Accepted batches make progress and

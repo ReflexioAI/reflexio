@@ -6,6 +6,7 @@ from reflexio.server.llm._litellm_text_generation import (
     _provider_default_max_tokens,
 )
 from reflexio.server.llm._litellm_types import (
+    ModelProvenance,
     StructuredOutputParseError,
     StructuredOutputRepairError,
 )
@@ -51,6 +52,43 @@ def test_repeated_profiles_are_kept_once_and_end_the_write():
     assert [p["content"] for p in state.profiles] == ["fact 0", "fact 1"]
 
 
+def test_a_repeat_that_adds_a_storage_instruction_is_kept():
+    state = ProfileWriteBatches(size=2)
+    state.accept(_reply(0))
+    with_deadline = StructuredProfilesOutput.model_validate(
+        {
+            "profiles": [
+                {
+                    "content": "fact 0",
+                    "source_span": "quote 0",
+                    "explicit_storage_deadline": {
+                        "deadline_utc": "2027-01-01T00:00:00Z",
+                        "source_quote": "quote 0",
+                    },
+                }
+            ]
+        }
+    )
+    state.accept(with_deadline)
+    profiles = state.output().profiles or []
+    assert len(profiles) == 2
+    assert profiles[1].explicit_storage_deadline is not None
+
+
+def test_each_profile_keeps_the_model_that_wrote_it():
+    state = ProfileWriteBatches(size=1)
+    fallback = ModelProvenance(model_name="fallback", provider="b")
+    primary = ModelProvenance(model_name="primary", provider="a")
+    assert not state.accept(_reply(0), fallback)
+    assert state.accept(_reply(), primary)  # the empty final page
+    output, child, authored = state.completion(None, primary)
+    assert [p.content for p in output.profiles or []] == ["fact 0"]
+    assert authored == [fallback]
+    assert child == fallback
+    restored = ProfileWriteBatches.restore(state.snapshot())
+    assert restored.provenances() == [fallback]
+
+
 def test_suffix_lists_written_profiles_and_the_current_size():
     state = ProfileWriteBatches(size=4)
     assert "Earlier replies" not in state.request_suffix()[0]["content"]
@@ -89,6 +127,8 @@ def test_restore_round_trips_and_refuses_tampered_state():
         {**state.snapshot(), "size": PROFILE_WRITE_BATCH_SIZE + 1},
         {**state.snapshot(), "extra": 1},
         {**state.snapshot(), "profiles": [{"content": None}]},
+        {**state.snapshot(), "models": []},
+        {**state.snapshot(), "models": [{"unknown": 1}] * 4},
         [],
     ):
         with pytest.raises(ExtractionInputIntegrityError):
@@ -139,3 +179,19 @@ def test_step_cap_raises_only_the_provider_default():
     # its advertised maximum (or configured cap) still decides.
     assert _provider_default_max_tokens("minimax/MiniMax-M3", 1_024) == 8_192
     assert _provider_default_max_tokens("openai/gpt-4o", 16_384) is None
+
+
+def test_a_later_transport_failure_is_not_read_as_truncation():
+    """The thinking-off resend that follows a cut-off can itself time out."""
+    try:
+        raise StructuredOutputParseError("cut off", finish_reason="length")
+    except StructuredOutputParseError:
+        try:
+            raise TimeoutError("resend timed out")
+        except TimeoutError as latest:
+            assert not output_was_truncated(latest)
+
+
+def test_step_cap_respects_the_advertised_output_maximum():
+    # A MiniMax fallback that advertises 8,192 keeps 8,192.
+    assert _provider_default_max_tokens("minimax/MiniMax-M2.5", 16_384) == 8_192

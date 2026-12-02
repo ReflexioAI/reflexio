@@ -238,10 +238,22 @@ def provider_temperature(model: str, requested: float | None) -> float | None:
 
 
 def _provider_default_max_tokens(model: str, floor: int | None) -> int | None:
-    """The provider-level default output cap, raised to ``floor`` for one request."""
+    """The provider-level default output cap, raised to ``floor`` for one request.
+
+    Never above the model's advertised output maximum (a fallback such as
+    ``minimax/MiniMax-M2.5`` advertises 8,192), and never below the default.
+    """
     default = default_max_tokens_for_model(model)
-    if default is None or floor is None:
+    if default is None or floor is None or floor <= default:
         return default
+    import litellm
+
+    try:
+        advertised = litellm.get_model_info(model).get("max_output_tokens")
+    except Exception:  # unmapped model: no advertised maximum to respect
+        advertised = None
+    if type(advertised) is int and advertised > 0:
+        floor = min(floor, advertised)
     return max(default, floor)
 
 

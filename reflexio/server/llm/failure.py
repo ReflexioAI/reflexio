@@ -188,7 +188,13 @@ def output_was_truncated(exc: BaseException) -> bool:
     reply was itself cut off (``StructuredOutputRepairError.finish_reason ==
     "length"``) classifies as ``RepairExhausted``. A caller that can respond to
     a cut-off by asking for less output needs to know that either way.
+
+    Availability still wins, as in the verdict: when the latest call failed in
+    transport (for example the thinking-disabled resend that follows a cut-off
+    timed out), an earlier ``length`` link left in the chain is not the outcome.
     """
+    if isinstance(classify_llm_failure(exc), OutageWait | Transient):
+        return False
     return any(
         _is_truncated(link)
         or (

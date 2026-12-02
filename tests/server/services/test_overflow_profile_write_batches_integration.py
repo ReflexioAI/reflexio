@@ -173,13 +173,16 @@ def test_batched_write_completes_and_publishes_each_profile_once(pipeline, monke
     assert "active_child" not in checkpoint
     assert checkpoint["stage"] == "extracted"
     receipts = [
-        receipt["output"]["output"]["profiles"]
+        receipt["output"]
         for receipt in checkpoint["completed_steps"].values()
         if isinstance(receipt.get("output"), dict)
         and isinstance(receipt["output"].get("output"), dict)
         and "profiles" in receipt["output"]["output"]
     ]
-    assert [len(profiles) for profiles in receipts] == [len(_POOL)]
+    assert [len(receipt["output"]["profiles"]) for receipt in receipts] == [len(_POOL)]
+    # Each profile carries the model of the batch that wrote it.
+    assert len(receipts[0]["candidate_models"]) == len(_POOL)
+    assert len(checkpoint["candidate_models"]) == len(_POOL)
 
 
 def test_unbatched_reply_reproduces_the_production_failure(monkeypatch):

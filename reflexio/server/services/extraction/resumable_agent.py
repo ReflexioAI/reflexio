@@ -167,6 +167,9 @@ class AgentRunResult:
     # The run was left RESUMING to wait out a provider outage. Decided once,
     # here: the circuit may close before the worker looks again.
     provider_wait: bool = False
+    # Serving model of each output candidate, in output order, when a child
+    # wrote its answer in batches that different models may have served.
+    candidate_provenance: list[ModelProvenance] | None = None
 
     @property
     def failure_label(self) -> str:
@@ -793,6 +796,16 @@ class ResumableExtractionAgent:
                 and structured_output_validator(output)
             ):
                 raise ExtractionInputIntegrityError("Saved profile quotes changed")
+            candidate_provenance = None
+            if "candidate_models" in payload:
+                models = payload["candidate_models"]
+                if not isinstance(models, list) or len(models) != len(
+                    getattr(output, "profiles", None) or []
+                ):
+                    raise ExtractionInputIntegrityError(
+                        "Saved profile write attribution changed"
+                    )
+                candidate_provenance = [ModelProvenance(**model) for model in models]
             return AgentRunResult(
                 run_id=run.id,
                 output=output,
@@ -802,6 +815,7 @@ class ResumableExtractionAgent:
                 finished_reason="structured_output",
                 model_provenance=ModelProvenance(**saved["model_provenance"]),
                 execution_run=coordinator.saved_run,
+                candidate_provenance=candidate_provenance,
             )
         if cache_only:
             raise ExtractionInputIntegrityError("Profile package child is unfinished")
@@ -994,15 +1008,15 @@ class ResumableExtractionAgent:
             raise InputBudgetExceededError(
                 "Overflow extraction child step budget exhausted"
             )
-        output = result.structured_output
-        if batches is not None:
-            output = batches.output()
-            if structured_output_validator is not None and structured_output_validator(
-                output
-            ):
-                raise ExtractionInputIntegrityError(
-                    "Profile write batches lack visible original evidence"
-                )
+        output, provenance, candidate_provenance = (
+            batches.completion(structured_output_validator, result.provenance)
+            if batches is not None
+            else (
+                result.structured_output,
+                result.provenance or ModelProvenance(),
+                None,
+            )
+        )
         if output is None:
             raise ExtractionInputIntegrityError(
                 "Overflow extraction child lacks output"
@@ -1015,8 +1029,9 @@ class ResumableExtractionAgent:
                 "output": output.model_dump(mode="json"),
                 "trace": trace.model_dump(mode="json"),
                 **({"attempt_ids": child_attempts} if preparation is not None else {}),
+                **({"candidate_models": batches.models} if batches is not None else {}),
             },
-            result.provenance or ModelProvenance(),
+            provenance,
         )
         return AgentRunResult(
             run_id=run.id,
@@ -1025,8 +1040,9 @@ class ResumableExtractionAgent:
             messages=conversation,
             trace=trace,
             finished_reason=result.finished_reason,
-            model_provenance=result.provenance,
+            model_provenance=provenance if batches is not None else result.provenance,
             execution_run=coordinator.saved_run,
+            candidate_provenance=candidate_provenance,
         )
 
     def resume(

@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from reflexio.server.llm._litellm_types import ModelProvenance
 from reflexio.server.llm.failure import output_was_truncated
 from reflexio.server.llm.input_budget import (
     ExtractionInputIntegrityError,
@@ -65,11 +67,10 @@ PROFILE_WRITE_BATCH_SIZE = 8
 PROFILE_WRITE_MAX_BATCHES = 16
 
 
-def _identity(profile: dict[str, Any]) -> tuple[str, str]:
-    def norm(value: Any) -> str:
-        return " ".join(str(value or "").split())
-
-    return norm(profile.get("content")), norm(profile.get("source_span"))
+def _identity(profile: dict[str, Any]) -> str:
+    # The exact record: a repeat that adds a storage deadline, forget quote or
+    # note is a different profile and is kept for consolidation to merge.
+    return json.dumps(profile, sort_keys=True, ensure_ascii=False)
 
 
 @dataclass
@@ -79,6 +80,8 @@ class ProfileWriteBatches:
     size: int = PROFILE_WRITE_BATCH_SIZE
     batches: int = 0
     profiles: list[dict[str, Any]] = field(default_factory=list)
+    # Serving model of each profile's batch, parallel to ``profiles``.
+    models: list[dict[str, Any]] = field(default_factory=list)
     last_returned: int = field(default=0, compare=False)
 
     @classmethod
@@ -88,21 +91,34 @@ class ProfileWriteBatches:
             return cls()
         if (
             not isinstance(saved, dict)
-            or set(saved) != {"size", "batches", "profiles"}
+            or set(saved) != {"size", "batches", "profiles", "models"}
             or type(saved["size"]) is not int
             or not 1 <= saved["size"] <= PROFILE_WRITE_BATCH_SIZE
             or type(saved["batches"]) is not int
             or not 0 <= saved["batches"] <= PROFILE_WRITE_MAX_BATCHES
             or not isinstance(saved["profiles"], list)
             or not all(isinstance(item, dict) for item in saved["profiles"])
+            or not isinstance(saved["models"], list)
+            or len(saved["models"]) != len(saved["profiles"])
         ):
             raise ExtractionInputIntegrityError("Saved profile write batches changed")
-        state = cls(saved["size"], saved["batches"], list(saved["profiles"]))
+        state = cls(
+            saved["size"],
+            saved["batches"],
+            list(saved["profiles"]),
+            list(saved["models"]),
+        )
         state.output()  # refuse a saved profile the schema no longer accepts
+        state.provenances()
         return state
 
     def snapshot(self) -> dict[str, Any]:
-        return {"size": self.size, "batches": self.batches, "profiles": self.profiles}
+        return {
+            "size": self.size,
+            "batches": self.batches,
+            "profiles": self.profiles,
+            "models": self.models,
+        }
 
     def request_suffix(self) -> list[dict[str, Any]]:
         """The one message appended to the child's conversation for a request."""
@@ -125,7 +141,9 @@ class ProfileWriteBatches:
             )
         return [{"role": "user", "content": text}]
 
-    def accept(self, output: BaseModel | None) -> bool:
+    def accept(
+        self, output: BaseModel | None, provenance: ModelProvenance | None = None
+    ) -> bool:
         """Record one validated reply; return whether the child has finished."""
         if not isinstance(output, StructuredProfilesOutput):
             raise ExtractionInputIntegrityError("Profile write reply schema changed")
@@ -138,6 +156,7 @@ class ProfileWriteBatches:
             if identity not in seen:
                 seen.add(identity)
                 self.profiles.append(profile)
+                self.models.append(asdict(provenance or ModelProvenance()))
                 added += 1
         self.batches += 1
         finished = len(batch) < self.size or added == 0
@@ -157,7 +176,7 @@ class ProfileWriteBatches:
         """
         if completed:
             before = len(self.profiles)
-            finished = self.accept(result.structured_output)
+            finished = self.accept(result.structured_output, result.provenance)
             _ops_logger.info(
                 "event=profile_write_batch %s batch=%d returned=%d added=%d "
                 "total=%d size=%d finished=%s",
@@ -195,6 +214,34 @@ class ProfileWriteBatches:
                 "A single profile does not fit the profile write output limit"
             )
         self.size = max(1, self.size // 2)
+
+    def completion(
+        self,
+        validator: Callable[[BaseModel], Sequence[str]] | None,
+        final_provenance: ModelProvenance | None,
+    ) -> tuple[StructuredProfilesOutput, ModelProvenance, list[ModelProvenance]]:
+        """The child's output: the validated union and who wrote each profile.
+
+        The final page may be empty, so the child as a whole is attributed to
+        the model that wrote its last profile, and each profile to its batch.
+        """
+        output = self.output()
+        if validator is not None and validator(output):
+            raise ExtractionInputIntegrityError(
+                "Profile write batches lack visible original evidence"
+            )
+        authored = self.provenances()
+        provenance = authored[-1] if authored else final_provenance or ModelProvenance()
+        return output, provenance, authored
+
+    def provenances(self) -> list[ModelProvenance]:
+        """The serving model of each profile, in ``output()`` order."""
+        try:
+            return [ModelProvenance(**model) for model in self.models]
+        except TypeError as error:
+            raise ExtractionInputIntegrityError(
+                "Saved profile write batches changed"
+            ) from error
 
     def output(self) -> StructuredProfilesOutput:
         try:
