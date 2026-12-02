@@ -121,7 +121,14 @@ class ProfileWriteBatches:
         }
 
     def request_suffix(self) -> list[dict[str, Any]]:
-        """The one message appended to the child's conversation for a request."""
+        """The one message appended to the child's conversation for a request.
+
+        Refuses once the batch allowance is spent. The check sits here, before
+        the next dispatch, so the last accepted page is saved first and a
+        re-armed child holds again without paying for it twice.
+        """
+        if self.batches >= PROFILE_WRITE_MAX_BATCHES:
+            raise InputBudgetExceededError("Profile write exceeded its batch allowance")
         text = (
             f"Write the profiles in batches. Return at most {self.size} profiles "
             "in this reply, most important first. Keep every profile complete: "
@@ -170,10 +177,7 @@ class ProfileWriteBatches:
                 self.models.append(asdict(provenance or ModelProvenance()))
                 added += 1
         self.batches += 1
-        finished = len(batch) < self.size or added == 0
-        if not finished and self.batches >= PROFILE_WRITE_MAX_BATCHES:
-            raise InputBudgetExceededError("Profile write exceeded its batch allowance")
-        return finished
+        return len(batch) < self.size or added == 0
 
     def record_turn(
         self, result: ToolLoopResult, *, completed: bool, log_context: str

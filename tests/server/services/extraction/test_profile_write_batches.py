@@ -109,12 +109,18 @@ def test_shrink_halves_then_fails_fast_at_one_profile():
         state.shrink()
 
 
-def test_batch_allowance_is_bounded():
+def test_batch_allowance_is_bounded_before_the_next_dispatch():
     state = ProfileWriteBatches(size=1)
-    for index in range(PROFILE_WRITE_MAX_BATCHES - 1):
+    for index in range(PROFILE_WRITE_MAX_BATCHES):
+        state.request_suffix()
         assert not state.accept(_reply(index))
+    # The last accepted page is kept (and saved by the caller); the refusal
+    # comes before another request, also after a restore.
+    assert len(state.profiles) == PROFILE_WRITE_MAX_BATCHES
     with pytest.raises(InputBudgetExceededError):
-        state.accept(_reply(PROFILE_WRITE_MAX_BATCHES))
+        state.request_suffix()
+    with pytest.raises(InputBudgetExceededError):
+        ProfileWriteBatches.restore(state.snapshot()).request_suffix()
 
 
 def test_restore_round_trips_and_refuses_tampered_state():
