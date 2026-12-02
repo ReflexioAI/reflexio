@@ -218,13 +218,13 @@ def test_a_turn_decides_one_profile_on_the_configured_model_then_rests(
 ) -> None:
     context, provider, _world = _install(tmp_path, monkeypatch, contexts, route)
     handed: list[Any] = []
-    real_settle = profile_step.settle_profile_decision
+    real_settle = profile_step.publish_profile_decision
 
     def settle(store: Any, selected: Any, outcome: Any, **kwargs: Any) -> bool:
         handed.append(outcome)
         return real_settle(store, selected, outcome, **kwargs)
 
-    monkeypatch.setattr(profile_step, "settle_profile_decision", settle)
+    monkeypatch.setattr(profile_step, "publish_profile_decision", settle)
 
     first = _turn(context)
 

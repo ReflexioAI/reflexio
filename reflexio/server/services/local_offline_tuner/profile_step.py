@@ -23,8 +23,8 @@ the local runner's frame around them:
   packets already decided on an earlier day, are skipped without a model
   call; the cursor moves past a target once its packet is settled, and stays
   before it when the reservation was released, so the packet is retried.
-* **The publisher seam.** A decided answer is settled through
-  ``settle_profile_decision``.
+* **The publisher seam.** A decided answer is published through
+  ``offline_tuner.profile.publish.publish_profile_decision``.
 
 Nothing here reads the environment or names a provider, host or model: the
 client is the organization's generation client, built from the org config.
@@ -34,12 +34,12 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import partial
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.services.durable_learning.learning_admission import (
@@ -55,9 +55,11 @@ from reflexio.server.services.offline_tuner.profile.dispatch import (
     ProfileTuningDispatchResult,
     dispatch_profile_tuning,
 )
+from reflexio.server.services.offline_tuner.profile.publish import (
+    publish_profile_decision,
+)
 from reflexio.server.services.offline_tuner.profile.records import (
     DailyProfileTuningProgress,
-    MultiSourceProfileCorrection,
     ProfileTuningDispatchUnavailableError,
     ProfileTuningInput,
     ProfileTuningTarget,
@@ -115,35 +117,6 @@ class ProfileReplyRateLimitedError(RuntimeError):
     """
 
     status_code = 429
-
-
-def settle_profile_decision(
-    store: ProfileTuningStore,
-    selected: ProfileTuningInput,
-    outcome: Literal["preserve", "failed"] | MultiSourceProfileCorrection,
-    *,
-    embedding: Sequence[float] | None = None,
-    served_model: str | None = None,
-) -> bool:
-    """Hand one decided answer onward: the seam the profile publisher fills.
-
-    Settles it in the store for now: a correction becomes ``pending`` and a
-    ``preserve`` is terminal.
-
-    Args:
-        store (ProfileTuningStore): The dataset's tuner store.
-        selected (ProfileTuningInput): The decided input.
-        outcome (Literal["preserve", "failed"] | MultiSourceProfileCorrection):
-            The decision.
-        embedding (Sequence[float] | None): The correction's vector.
-        served_model (str | None): The model the provider reported.
-
-    Returns:
-        bool: Whether the packet was settled.
-    """
-    return store.finish_profile_tuning(
-        selected, outcome, embedding=embedding, served_model=served_model
-    )
 
 
 def _utc_day(now: int) -> date:
@@ -410,7 +383,7 @@ def _dispatch(
             configurator=admitted.configurator,
             should_stop=stop_requested,
             call_gate=call_gate,
-            settle=partial(settle_profile_decision, admitted.store),
+            settle=partial(publish_profile_decision, admitted.store),
         )
     gate = gate_code[0] if gate_code and result.outcome == "released" else None
     return _Dispatched(result, gate, bool(sent), bool(stale))
@@ -628,5 +601,4 @@ __all__ = [
     "check_local_profile_turn",
     "profile_backlog",
     "run_local_profile_tuner_once",
-    "settle_profile_decision",
 ]
