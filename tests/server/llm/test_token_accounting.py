@@ -18,6 +18,7 @@ from reflexio.server.llm.token_accounting import (
     RunTokenTotals,
     begin_run_token_capture,
     is_usage_record,
+    recordable_reasoning_tokens,
     reported_reasoning_tokens,
     run_token_capture,
     sum_trace_tokens,
@@ -281,26 +282,42 @@ def test_capture_forwards_reasoning_tokens() -> None:
     assert capture.totals.reasoning_tokens == 8
 
 
-def test_usage_record_holds_reasoning_back_until_the_floor_allows_it() -> None:
-    """Until readers everywhere tolerate the key, records keep four fields.
+def test_new_counts_are_held_back_until_the_floor_is_lifted(monkeypatch) -> None:
+    """While previous readers may resume a window, no NEW count is recorded.
 
-    A previous image resuming the window refuses a fifth usage key, so the
-    known count stays in memory (and in logs) but is not written yet.
+    A previous image refuses a fifth usage key, so a reported count reaches
+    logs only. Lifting the floor lets it into durable records.
     """
-    totals = RunTokenTotals(prompt_tokens=10, completion_tokens=8)
-    totals.add(prompt_tokens=0, completion_tokens=0, reasoning_tokens=6)
-    assert totals.reasoning_tokens == 6
-    assert totals.usage_record() == _BILLED
-
-
-def test_usage_record_omits_unreported_reasoning(monkeypatch) -> None:
-    """The durable record is exactly the billed fields when nothing was reported."""
+    usage = {"completion_tokens_details": {"reasoning_tokens": 6}}
+    assert recordable_reasoning_tokens(usage) is None
     monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
+    assert recordable_reasoning_tokens(usage) == 6
+    assert recordable_reasoning_tokens({"completion_tokens_details": {}}) is None
+
+
+def test_usage_record_omits_unreported_reasoning() -> None:
+    """The durable record is exactly the billed fields when nothing was reported."""
     totals = RunTokenTotals(prompt_tokens=10, completion_tokens=8)
     assert totals.usage_record() == _BILLED
     assert tuple(totals.usage_record()) == USAGE_RECORD_FIELDS
     totals.add(prompt_tokens=0, completion_tokens=0, reasoning_tokens=6)
     assert totals.usage_record() == {**_BILLED, "reasoning_tokens": 6}
+
+
+def test_usage_record_carries_a_count_already_on_disk_forward() -> None:
+    """Whatever the floor, a record that holds a count keeps it on re-save.
+
+    A window saved by a later release and resumed by this one must not lose
+    the count: the checkpoint store rejects a cumulative field that shrinks.
+    """
+    loaded = RunTokenTotals(**{**_BILLED, "reasoning_tokens": 6})
+    loaded.add(prompt_tokens=1, completion_tokens=1)
+    assert loaded.usage_record() == {
+        **_BILLED,
+        "prompt_tokens": 11,
+        "completion_tokens": 9,
+        "reasoning_tokens": 6,
+    }
 
 
 def test_is_usage_record_accepts_old_and_new_records() -> None:

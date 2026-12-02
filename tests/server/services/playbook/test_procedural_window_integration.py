@@ -915,6 +915,26 @@ def test_checkpoint_observed_usage_reasoning_is_optional_and_monotonic(
     assert after is not None
     assert after.generation_request_snapshot["procedural_execution"] == saved
 
+    # A later release also recorded the count on a retained turn. This image
+    # holds NEW counts back, but resuming must carry both forward: dropping
+    # either is rejected as decreased usage or rewritten retained work.
+    snapshot = after.generation_request_snapshot
+    snapshot["procedural_execution"]["trace"]["turns"][0]["reasoning_tokens"] = 9
+    with storage._stream_sql() as db:
+        db.query(
+            "UPDATE _agent_runs SET generation_request_snapshot=? WHERE id=?",
+            (json.dumps(snapshot), old.id),
+        )
+    window = storage.prepare_extraction(user, replacement)
+    with pytest.raises(ProviderRequestGuardError, match="synthetic suspension"):
+        WindowExecutor(engine.request_context, client).execute(window, replacement)
+    resumed = storage.get_agent_run(old.id)
+    assert resumed is not None
+    checkpoint = resumed.generation_request_snapshot["procedural_execution"]
+    assert checkpoint["revision"] > saved["revision"]
+    assert checkpoint["observed_usage"]["reasoning_tokens"] == 5
+    assert checkpoint["trace"]["turns"][0]["reasoning_tokens"] == 9
+
 
 @pytest.mark.parametrize("cached_replay", [False, True])
 @pytest.mark.parametrize("extra_prior_usage", [False, True])

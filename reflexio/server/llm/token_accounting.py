@@ -52,9 +52,10 @@ USAGE_RECORD_FIELDS = (
 #: the field existed) keep exactly :data:`USAGE_RECORD_FIELDS`.
 REASONING_TOKENS = "reasoning_tokens"
 
-#: Whether durable records (:meth:`RunTokenTotals.usage_record`, a dumped
-#: ``ToolLoopTurn``) WRITE :data:`REASONING_TOKENS`. Readers accept it either
-#: way; this pins only what is written.
+#: Whether a NEWLY observed reasoning count enters durable records (overflow
+#: attempt ``usage``, procedural ``observed_usage``, trace turns). Readers
+#: accept the key either way, and a count already on disk is always carried
+#: forward: this gates only new counts, never what a record already holds.
 #:
 #: **A compatibility floor, not a feature switch.** A record written here is
 #: read back by whichever image resumes the window: mid-rollout, or after a
@@ -65,7 +66,8 @@ REASONING_TOKENS = "reasoning_tokens"
 #: procedural checkpoint then rejects as rewritten retained work. Tolerance
 #: alone cannot protect this first addition, because the image that must
 #: tolerate it is the one already deployed (the same reasoning as
-#: ``window_codec._PERSISTED_TOKEN_FIELDS``).
+#: ``window_codec._PERSISTED_TOKEN_FIELDS``). While the floor holds, the count
+#: is still logged on every call (``Token usage ... reasoning: N``).
 #:
 #: Removal condition: once every image that can resume a window -- serving,
 #: rolling back to, or self-hosted -- includes the tolerant readers shipped
@@ -73,15 +75,20 @@ REASONING_TOKENS = "reasoning_tokens"
 PERSIST_REASONING_TOKENS = False
 
 
-def persists_reasoning_tokens() -> bool:
-    """Whether durable records currently write :data:`REASONING_TOKENS`.
+def recordable_reasoning_tokens(usage: Any) -> int | None:
+    """The reported reasoning count, if new counts may enter durable records.
 
-    Read at call time so tests can exercise both sides of the floor.
+    Use for values that will be accumulated or persisted; use
+    :func:`reported_reasoning_tokens` for logs and in-memory diagnostics.
+
+    Args:
+        usage: The response's ``usage`` (object or dict), or None.
 
     Returns:
-        bool: The current :data:`PERSIST_REASONING_TOKENS`.
+        int | None: The reported count, or None when unreported or while
+        :data:`PERSIST_REASONING_TOKENS` holds new counts back.
     """
-    return PERSIST_REASONING_TOKENS
+    return reported_reasoning_tokens(usage) if PERSIST_REASONING_TOKENS else None
 
 
 def reported_reasoning_tokens(usage: Any) -> int | None:
@@ -194,14 +201,13 @@ class RunTokenTotals:
         """Serialise for a durable usage record; see :func:`is_usage_record`.
 
         ``reasoning_tokens`` is written only when known, so an unreported count
-        is absent rather than a fabricated 0, and only once
-        :data:`PERSIST_REASONING_TOKENS` allows it.
+        is absent rather than a fabricated 0.
 
         Returns:
             dict[str, int]: The record.
         """
         record = {name: getattr(self, name) for name in USAGE_RECORD_FIELDS}
-        if self.reasoning_tokens is not None and persists_reasoning_tokens():
+        if self.reasoning_tokens is not None:
             record[REASONING_TOKENS] = self.reasoning_tokens
         return record
 

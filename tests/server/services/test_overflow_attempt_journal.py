@@ -57,6 +57,22 @@ USAGE = {
 }
 
 
+def _predecessor_accepts_usage(usage):
+    """The attempt-usage rule of every release before reasoning was recorded.
+
+    Frozen from ``validate_extraction_overflow_manifest`` at 5bb9558c, where the
+    exact key set came from the then four-field ``RunTokenTotals``. Frozen here
+    rather than imported, because the live class now has a fifth field. An
+    image with this rule is what resumes a window mid-rollout or after a
+    rollback, so a record it refuses must not be written while it can run.
+    """
+    return usage is None or (
+        isinstance(usage, dict)
+        and set(usage) == set(USAGE)
+        and all(type(value) is int and value >= 0 for value in usage.values())
+    )
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [("version", True), ("version", 1.0), ("attempt_limit", 128.0)],
@@ -286,6 +302,16 @@ def test_attempt_usage_records_reasoning_only_when_reported(
         manifest = after.generation_request_snapshot["overflow"]
         assert manifest["attempts"][0] == old
         assert manifest["attempts"][1]["usage"] == expected_usage
+        # Under the compatibility floor a previous image can resume this
+        # journal; only lifting the floor writes what it would refuse.
+        recorded = manifest["attempts"][1]["usage"]
+        assert _predecessor_accepts_usage(recorded) is (
+            "reasoning_tokens" not in recorded
+        )
+        if not persist:
+            assert all(
+                _predecessor_accepts_usage(a["usage"]) for a in manifest["attempts"]
+            )
         # The saved journal, old and new attempts together, reloads and sums.
         assert validate_extraction_overflow_manifest(manifest) is manifest
         reloaded = OverflowCoordinator(

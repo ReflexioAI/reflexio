@@ -690,13 +690,13 @@ def test_a_cut_off_stage_turn_keeps_the_reported_reasoning_count(
     The truncated reply reports its reasoning share, so its turn records it;
     the thinking-off resend reports none, so its turn records none (not 0).
     """
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
     client, requests, replies = minimax_client
     truncated = _minimax_reply("length")
     truncated["usage"]["completion_tokens_details"] = {"reasoning_tokens": 16_300}
     replies.extend([truncated, _minimax_reply("tool_calls")])
     assert _review(client, on_reasoning_exhausted=MagicMock()) == []
     assert [turn.reasoning_tokens for turn in client.trace.turns] == [16_300, None]
-    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
     dumped = client.trace.model_dump(mode="json")["turns"]
     assert dumped[0]["reasoning_tokens"] == 16_300
     assert "reasoning_tokens" not in dumped[1]

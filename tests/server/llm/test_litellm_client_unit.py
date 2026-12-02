@@ -42,6 +42,7 @@ from reflexio.models.config_schema import (
 )
 from reflexio.models.structured_output import find_schema_keyword
 from reflexio.server import error_reporting
+from reflexio.server.llm import token_accounting
 from reflexio.server.llm._litellm_subprocess import _snapshot_completion_response
 from reflexio.server.llm._litellm_text_generation import (
     _run_isolated_completion,
@@ -3752,12 +3753,18 @@ class TestLogTokenUsage:
 
         assert capture.totals.cache_read_input_tokens == 800
 
-    def test_reported_reasoning_reaches_capture_and_log_line(self, client, caplog):
-        """The reasoning share of the output is recorded and logged when reported.
+    @pytest.mark.parametrize("persist", [False, True])
+    def test_reported_reasoning_reaches_log_line_and_capture(
+        self, client, caplog, monkeypatch, persist
+    ):
+        """The reasoning share of the output is logged on every reported call.
 
         That count is what tells an output-limit cut-off spent on hidden
-        reasoning (MiniMax-M3) from one spent on the answer.
+        reasoning (MiniMax-M3) from one spent on the answer. It enters the
+        run capture (and so durable records) only once the compatibility
+        floor is lifted.
         """
+        monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", persist)
         capture = begin_run_token_capture()
         response = self._response(200, 8192)
         response.usage.completion_tokens_details = SimpleNamespace(
@@ -3766,12 +3773,13 @@ class TestLogTokenUsage:
         with caplog.at_level(logging.INFO):
             client._log_token_usage({"model": "minimax/MiniMax-M3"}, response)
 
-        assert capture.totals.reasoning_tokens == 8000
+        assert capture.totals.reasoning_tokens == (8000 if persist else None)
         assert capture.totals.completion_tokens == 8192
         assert "output: 8192, total: 8392, reasoning: 8000" in caplog.text
 
-    def test_unreported_reasoning_is_absent_not_zero(self, client, caplog):
+    def test_unreported_reasoning_is_absent_not_zero(self, client, caplog, monkeypatch):
         """A provider that reports no count leaves it unknown in both places."""
+        monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
         capture = begin_run_token_capture()
         response = self._response(200, 50)
         response.usage.completion_tokens_details = None

@@ -33,7 +33,7 @@ from reflexio.server.llm.input_budget import (
     OutputTruncatedRequestError,
 )
 from reflexio.server.llm.litellm_client import LiteLLMClient, ToolCallingChatResponse
-from reflexio.server.llm.token_accounting import reported_reasoning_tokens
+from reflexio.server.llm.token_accounting import recordable_reasoning_tokens
 from reflexio.server.llm.tools import (
     ToolLoopTrace,
     ToolLoopTurn,
@@ -709,7 +709,7 @@ class StageClient:
                 prompt_tokens=_used(usage, "prompt_tokens"),
                 completion_tokens=_used(usage, "completion_tokens"),
                 total_tokens=_used(usage, "total_tokens"),
-                reasoning_tokens=reported_reasoning_tokens(usage),
+                reasoning_tokens=recordable_reasoning_tokens(usage),
             )
         )
         return response.value

@@ -1231,8 +1231,14 @@ def test_tool_loop_logs_non_outage_llm_error_at_warning(
     assert _tool_loop_error_levels(monkeypatch, caplog, error) == [logging.WARNING]
 
 
-def test_tool_loop_turn_records_reported_reasoning_tokens(monkeypatch):
-    """A turn keeps the provider's reasoning count beside its other usage."""
+@pytest.mark.parametrize("persist", [False, True])
+def test_tool_loop_turn_records_reported_reasoning_tokens(monkeypatch, persist):
+    """A turn keeps the provider's reasoning count beside its other usage.
+
+    Held back while the compatibility floor stands: a previous image would
+    drop the key and then reject the retained turn as rewritten.
+    """
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", persist)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.delenv("CLAUDE_SMART_USE_LOCAL_CLI", raising=False)
     tc = MagicMock()
@@ -1272,14 +1278,12 @@ def test_tool_loop_turn_records_reported_reasoning_tokens(monkeypatch):
         ctx=ctx,
     )
     [turn] = result.trace.turns
-    assert turn.reasoning_tokens == 41
-    # Held back from durable dumps until previous readers tolerate it.
-    assert "reasoning_tokens" not in turn.model_dump()
-    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
-    assert turn.model_dump()["reasoning_tokens"] == 41
+    assert turn.reasoning_tokens == (41 if persist else None)
+    assert turn.model_dump().get("reasoning_tokens") == (41 if persist else None)
+    assert ("reasoning_tokens" in turn.model_dump()) is persist
 
 
-def test_tool_loop_turn_omits_unreported_reasoning_from_its_dump(monkeypatch):
+def test_tool_loop_turn_omits_unreported_reasoning_from_its_dump():
     """Turns saved before reasoning was recorded round-trip byte-identically.
 
     Procedural checkpoints compare retained turns by value, so an unreported
@@ -1296,7 +1300,11 @@ def test_tool_loop_turn_omits_unreported_reasoning_from_its_dump(monkeypatch):
         "total_tokens": 120,
         "cost_usd": None,
     }
-    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
     trace = ToolLoopTrace.model_validate({"turns": [saved], "finished": False})
     assert trace.turns[0].reasoning_tokens is None
     assert trace.model_dump(mode="json")["turns"] == [saved]
+    # A turn saved WITH a count (by a later release) keeps it on re-dump,
+    # whatever the floor: only new counts are held back.
+    later = {**saved, "reasoning_tokens": 9}
+    trace = ToolLoopTrace.model_validate({"turns": [later], "finished": False})
+    assert trace.model_dump(mode="json")["turns"] == [later]

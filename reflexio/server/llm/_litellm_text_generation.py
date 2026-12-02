@@ -126,6 +126,7 @@ from reflexio.server.llm.model_defaults import (
 from reflexio.server.llm.provider_circuit import circuit_route, provider_circuit
 from reflexio.server.llm.token_accounting import (
     RunTokenTotals,
+    recordable_reasoning_tokens,
     reported_reasoning_tokens,
     run_token_capture,
 )
@@ -1576,6 +1577,7 @@ class TextGenerationMixin:
         # reasoning from one spent on the answer.
         reasoning = reported_reasoning_tokens(usage)
         reasoning_info = f", reasoning: {reasoning}" if reasoning is not None else ""
+        recordable_reasoning = recordable_reasoning_tokens(usage)
 
         # Accumulate into the run-scoped total, if a run installed one. This is
         # the single chokepoint: `_completion_with_hard_timeout` is the only
@@ -1606,7 +1608,7 @@ class TextGenerationMixin:
                     else getattr(details, "cached_tokens", None)
                 ),
                 cache_write_input_tokens=cache_creation,
-                reasoning_tokens=reasoning,
+                reasoning_tokens=recordable_reasoning,
             )
 
         observer = extraction_usage_observer.get()
@@ -1621,7 +1623,7 @@ class TextGenerationMixin:
                     else getattr(details, "cached_tokens", None)
                 ),
                 cache_write_input_tokens=cache_creation,
-                reasoning_tokens=reasoning,
+                reasoning_tokens=recordable_reasoning,
             )
             choices = getattr(response, "choices", None)
             finish_reason = (
