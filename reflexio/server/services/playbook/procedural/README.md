@@ -20,10 +20,12 @@ been asked `MAX_STEP_DRAWS` (3) times in total, each ask being a call plus at
 most one structural repair, while the operation's six-call allowance is not
 spent. Past either limit the record replays without a model call. Redraws
 share that allowance with later stages; one that spends their calls ends in
-the existing capacity hold, as a first draw needing repairs can. An explicit incomplete batch is the model's
-answer and replays at once. A completed stage is restored before any failure
-record is read.
-A record saved before draws were counted stands for one draw. A replayed
+the existing capacity hold, as a first draw needing repairs can. An explicit
+incomplete batch is the model's answer and replays at once. A completed stage
+is restored before any failure record is read. A record saved before draws
+were counted stands for one draw, except the legacy `UNCLASSIFIED_DELIVERY`
+reason (possibly an output cut-off), which is dropped and asked again rather
+than replayed. A replayed
 retained failure parks the window at once (retry-exhausted hold, ordinary
 re-arm) instead of spending its remaining attempts on replays.
 A reply cut off by its output limit is not a method outcome and is never
@@ -235,12 +237,14 @@ failure parks it at once. Later conversations on the same
 user/project/playbook cursor wait behind that parked window; sibling cursors
 retain their ordinary scheduling.
 
-Rearming a window parked on a retained invalid declaration gives it another
-draw while the stage has draws left (`MAX_STEP_DRAWS`) and the allowance is
-not spent; records saved before draws were counted
-stand for one draw. Rearm such a window rather than retiring it. A window
-parked on an explicit incomplete batch, a stage at its draw bound, or a spent
-allowance replays again on rearm: retire it as below.
+For a native-journal window (`checkpoint.procedural_playbook_v1`, adapter not
+`inline`), rearming after a retained invalid declaration gives it another draw
+while the stage has draws left (`MAX_STEP_DRAWS`) and the allowance is not
+spent; records saved before draws were counted stand for one draw. Rearm such a
+window rather than retiring it. A native window parked on an explicit
+incomplete batch, a stage at its draw bound, or a spent allowance replays again
+on rearm, and an inline (opaque-provider, `ContinuingClient`) window replays
+every retained failure at once: retire those as below.
 
 Use `plan_input_budget_recovery(storage, window_id, action="retire")` in the
 existing input-recovery owner, review its organization/project/window and held

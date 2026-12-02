@@ -292,12 +292,21 @@ class JournalClient:
             },
         )
         self.coordinator.validate_current_parent()
-        from .transport import MAX_CALLS, retained_failure
+        from .transport import MAX_CALLS, UNCLASSIFIED_DELIVERY, retained_failure
 
         # A completed stage wins over a failure record left by a redraw that
         # succeeded just before its worker stopped.
         saved = self.coordinator.completed_step(key)
         failed = self.coordinator.checkpoint[KEY].get("failed_steps", {}).get(key)
+        if failed is not None and failed["reason"] == UNCLASSIFIED_DELIVERY:
+            # Saved before an output-limit cut-off was told apart from a
+            # finished reply without a tool call; most were cut-offs, which are
+            # not method outcomes, so it is dropped rather than replayed. A
+            # recurrence is saved under its own reason and counts as a draw.
+            checkpoint = self.coordinator.checkpoint
+            del checkpoint[KEY]["failed_steps"][key]
+            self.coordinator.save_checkpoint(checkpoint)
+            failed = None
         # A record saved before draws were counted stands for one draw.
         draws = 0 if failed is None else failed.get("draws", 1)
         # The model's own "incomplete" declaration is an answer, not a slip, so

@@ -564,6 +564,40 @@ def test_a_spent_call_allowance_replays_the_failure_instead_of_holding():
     assert delegate.ask.call_count == 1
 
 
+def test_a_legacy_unclassified_delivery_is_dropped_not_replayed():
+    from reflexio.server.services.playbook.procedural.models import ContractError
+    from reflexio.server.services.playbook.procedural.transport import (
+        INCOMPLETE_DELIVERY,
+        MAX_CALLS,
+        UNCLASSIFIED_DELIVERY,
+    )
+
+    coordinator, delegate, data, _ = journal_fixture()
+    journal = native.JournalClient(
+        coordinator, delegate, data, {1: ["Require approval."]}
+    )
+    key = _source_key(coordinator, delegate)
+    seeded = coordinator.checkpoint
+    seeded[native.KEY]["failed_steps"] = {
+        key: {
+            "stage": "source",
+            "error_type": "ContractError",
+            "reason": UNCLASSIFIED_DELIVERY,
+        }
+    }
+    coordinator.save_checkpoint(seeded)
+    # Possibly an output cut-off, so it never replays, even with the
+    # allowance spent (the transport then decides, as for any first draw).
+    delegate.physical_calls = MAX_CALLS
+    delegate.ask.side_effect = ContractError(INCOMPLETE_DELIVERY)
+    with pytest.raises(ContractError, match="ended without"):
+        journal.ask(*_source_options())
+    assert delegate.ask.call_count == 1
+    saved = coordinator.checkpoint[native.KEY]["failed_steps"][key]
+    assert saved["reason"] == INCOMPLETE_DELIVERY
+    assert saved["draws"] == 1
+
+
 def test_a_completed_stage_wins_over_a_leftover_failure_record():
     coordinator, delegate, data, _ = journal_fixture()
     journal = native.JournalClient(

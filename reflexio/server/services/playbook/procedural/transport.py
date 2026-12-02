@@ -117,9 +117,13 @@ class IncompleteBatchError(ContractError):
 
 
 # Raised for a reply that ended without a complete tool call for any reason other
-# than the output limit.
+# than the output limit. Releases before the output limit was classified stored
+# every such reply under ``UNCLASSIFIED_DELIVERY`` instead; see native.py.
 INCOMPLETE_DELIVERY = (
     "Procedural delivery ended without a complete terminal tool-call response"
+)
+UNCLASSIFIED_DELIVERY = (
+    "Procedural delivery requires a complete terminal tool-call response"
 )
 
 
