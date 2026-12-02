@@ -21,7 +21,7 @@ from reflexio.server.llm.tools import (
     AsyncInfoTool,
     Tool,
     ToolLoopResult,  # noqa: F401
-    ToolLoopTrace,  # noqa: F401
+    ToolLoopTrace,
     ToolRegistry,
     format_failure_label,
     run_tool_loop,
@@ -1228,3 +1228,70 @@ def test_tool_loop_logs_non_outage_llm_error_at_warning(
     error = LiteLLMClientError("API call failed: bad request")
 
     assert _tool_loop_error_levels(monkeypatch, caplog, error) == [logging.WARNING]
+
+
+def test_tool_loop_turn_records_reported_reasoning_tokens(monkeypatch):
+    """A turn keeps the provider's reasoning count beside its other usage."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("CLAUDE_SMART_USE_LOCAL_CLI", raising=False)
+    tc = MagicMock()
+    tc.id = "tc_emit"
+    tc.function = MagicMock()
+    tc.function.name = "emit"
+    tc.function.arguments = json.dumps({"value": "hello"})
+    usage = {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "completion_tokens_details": {"reasoning_tokens": 41},
+    }
+    responses = [
+        ToolCallingChatResponse(
+            content=None, tool_calls=[tc], finish_reason="tool_calls", usage=usage
+        ),
+        ToolCallingChatResponse(content=None, tool_calls=None, finish_reason="stop"),
+    ]
+    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6"))
+    ctx = LoopCtx()
+    monkeypatch.setattr(
+        client,
+        "generate_chat_response_with_provenance",
+        MagicMock(
+            side_effect=[
+                CompletionResult(value=value, provenance=ModelProvenance())
+                for value in responses
+            ]
+        ),
+    )
+    result = run_tool_loop(
+        client=client,
+        messages=[{"role": "user", "content": "go"}],
+        registry=_make_registry(ctx),
+        model_role=ModelRole.EXTRACTION_AGENT,
+        ctx=ctx,
+    )
+    [turn] = result.trace.turns
+    assert turn.reasoning_tokens == 41
+    assert turn.model_dump()["reasoning_tokens"] == 41
+
+
+def test_tool_loop_turn_omits_unreported_reasoning_from_its_dump():
+    """Turns saved before reasoning was recorded round-trip byte-identically.
+
+    Procedural checkpoints compare retained turns by value, so an unreported
+    count must not appear as a new ``null`` key on re-serialization.
+    """
+    saved = {
+        "tool_name": "procedural_observe",
+        "args": {},
+        "result": {"structural_repair": False},
+        "latency_ms": 12,
+        "model": "minimax/MiniMax-M3",
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "total_tokens": 120,
+        "cost_usd": None,
+    }
+    trace = ToolLoopTrace.model_validate({"turns": [saved], "finished": False})
+    assert trace.turns[0].reasoning_tokens is None
+    assert trace.model_dump(mode="json")["turns"] == [saved]

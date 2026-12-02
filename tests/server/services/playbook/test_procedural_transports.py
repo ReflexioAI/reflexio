@@ -681,6 +681,25 @@ def test_a_review_cut_off_by_its_output_limit_is_resent_with_thinking_off(
     ]
 
 
+def test_a_cut_off_stage_turn_keeps_the_reported_reasoning_count(
+    minimax_client,
+) -> None:
+    """The retained turn says whether the cut-off was spent on reasoning.
+
+    The truncated reply reports its reasoning share, so its turn records it;
+    the thinking-off resend reports none, so its turn records none (not 0).
+    """
+    client, requests, replies = minimax_client
+    truncated = _minimax_reply("length")
+    truncated["usage"]["completion_tokens_details"] = {"reasoning_tokens": 16_300}
+    replies.extend([truncated, _minimax_reply("tool_calls")])
+    assert _review(client, on_reasoning_exhausted=MagicMock()) == []
+    assert [turn.reasoning_tokens for turn in client.trace.turns] == [16_300, None]
+    dumped = client.trace.model_dump(mode="json")["turns"]
+    assert dumped[0]["reasoning_tokens"] == 16_300
+    assert "reasoning_tokens" not in dumped[1]
+
+
 def test_a_recorded_exhaustion_sends_the_thinking_off_review_first(
     minimax_client,
 ) -> None:

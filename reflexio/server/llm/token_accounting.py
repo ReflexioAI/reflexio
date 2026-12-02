@@ -37,6 +37,67 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
+#: The fields every persisted usage record carries. A durable record (an
+#: overflow attempt's ``usage``, a procedural ``observed_usage``) is exactly
+#: these plus, optionally, :data:`REASONING_TOKENS`.
+USAGE_RECORD_FIELDS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "cache_read_input_tokens",
+    "cache_write_input_tokens",
+)
+
+#: The one optional usage-record field. Written only when a provider reported
+#: it, so records from providers that do not (and every record written before
+#: the field existed) keep exactly :data:`USAGE_RECORD_FIELDS`.
+REASONING_TOKENS = "reasoning_tokens"
+
+
+def reported_reasoning_tokens(usage: Any) -> int | None:
+    """Read a response's ``completion_tokens_details.reasoning_tokens``.
+
+    Accepts a provider usage object or its dict form, at either level. Returns
+    None when the provider did not report the count -- never a guessed 0.
+
+    Args:
+        usage: The response's ``usage`` (object or dict), or None.
+
+    Returns:
+        int | None: The reported nonnegative count, or None when unreported.
+    """
+    details = (
+        usage.get("completion_tokens_details")
+        if isinstance(usage, dict)
+        else getattr(usage, "completion_tokens_details", None)
+    )
+    raw = (
+        details.get(REASONING_TOKENS)
+        if isinstance(details, dict)
+        else getattr(details, REASONING_TOKENS, None)
+    )
+    return raw if type(raw) is int and raw >= 0 else None
+
+
+def is_usage_record(value: Any) -> bool:
+    """Whether ``value`` is a well-formed persisted usage record.
+
+    Exactly :data:`USAGE_RECORD_FIELDS`, optionally plus
+    :data:`REASONING_TOKENS`, every value a nonnegative ``int``. Records
+    written before reasoning was recorded have no such key and stay valid.
+
+    Args:
+        value: The decoded record.
+
+    Returns:
+        bool: True when the record is well formed.
+    """
+    return (
+        isinstance(value, dict)
+        and set(USAGE_RECORD_FIELDS) <= value.keys()
+        and value.keys() <= {*USAGE_RECORD_FIELDS, REASONING_TOKENS}
+        and all(type(amount) is int and amount >= 0 for amount in value.values())
+    )
+
 
 @dataclass(slots=True)
 class RunTokenTotals:
@@ -53,12 +114,20 @@ class RunTokenTotals:
 
     **Never add a cache field to ``prompt_tokens``**, and never sum the four
     fields into a "total": both double-count.
+
+    ``reasoning_tokens`` is likewise an inclusive sub-bucket, of
+    ``completion_tokens``: the hidden reasoning a provider counts against the
+    output limit. It is diagnostic, never a price input, and it is ``None``
+    until an observed completion actually reports it. Only reported counts are
+    summed, so across several completions it is the reasoning those providers
+    reported, never an estimate for the ones that reported none.
     """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cache_read_input_tokens: int = 0
     cache_write_input_tokens: int = 0
+    reasoning_tokens: int | None = None
 
     def add(
         self,
@@ -67,8 +136,9 @@ class RunTokenTotals:
         completion_tokens: int | None,
         cache_read_input_tokens: int | None = None,
         cache_write_input_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
     ) -> None:
-        """Accumulate token counts, treating None as 0.
+        """Accumulate token counts, treating None as 0 for the billed fields.
 
         Args:
             prompt_tokens: Prompt token count for one completion, or None.
@@ -77,11 +147,31 @@ class RunTokenTotals:
                 completion, or None. A sub-bucket of ``prompt_tokens``.
             cache_write_input_tokens: Prompt tokens written to the cache for this
                 completion, or None. A sub-bucket of ``prompt_tokens``.
+            reasoning_tokens: Reasoning tokens the provider reported for this
+                completion, or None when it reported none. A sub-bucket of
+                ``completion_tokens``; None leaves the total unchanged rather
+                than counting as 0.
         """
         self.prompt_tokens += int(prompt_tokens or 0)
         self.completion_tokens += int(completion_tokens or 0)
         self.cache_read_input_tokens += int(cache_read_input_tokens or 0)
         self.cache_write_input_tokens += int(cache_write_input_tokens or 0)
+        if reasoning_tokens is not None:
+            self.reasoning_tokens = (self.reasoning_tokens or 0) + int(reasoning_tokens)
+
+    def usage_record(self) -> dict[str, int]:
+        """Serialise for a durable usage record; see :func:`is_usage_record`.
+
+        ``reasoning_tokens`` is written only when known, so an unreported count
+        is absent rather than a fabricated 0.
+
+        Returns:
+            dict[str, int]: The record.
+        """
+        record = {name: getattr(self, name) for name in USAGE_RECORD_FIELDS}
+        if self.reasoning_tokens is not None:
+            record[REASONING_TOKENS] = self.reasoning_tokens
+        return record
 
 
 @dataclass(slots=True)
@@ -105,6 +195,7 @@ class RunTokenCapture:
         completion_tokens: int | None,
         cache_read_input_tokens: int | None = None,
         cache_write_input_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
     ) -> None:
         """Record one completion's usage, counting the observation itself."""
         self.completions += 1
@@ -113,6 +204,7 @@ class RunTokenCapture:
             completion_tokens=completion_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             cache_write_input_tokens=cache_write_input_tokens,
+            reasoning_tokens=reasoning_tokens,
         )
 
 

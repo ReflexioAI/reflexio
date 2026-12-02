@@ -15,6 +15,7 @@ from reflexio.server.llm._litellm_types import (
     ModelProvenance,
 )
 from reflexio.server.llm.token_accounting import (
+    USAGE_RECORD_FIELDS,
     RunTokenTotals,
     run_token_capture,
     sum_trace_tokens,
@@ -84,13 +85,15 @@ class ContinuingClient(StageClient):
             observed = RunTokenTotals(**asdict(self.earlier_usage))
             current_trace = asdict(sum_trace_tokens(self.trace))
             earlier_trace = asdict(self.earlier_trace_usage)
+            # A trace carries no reasoning count, so only the billed fields
+            # have a delta; retained reasoning stays as earlier observed.
             observed.add(
                 **{
-                    field: amount - earlier_trace[field]
-                    for field, amount in current_trace.items()
+                    field: current_trace[field] - earlier_trace[field]
+                    for field in USAGE_RECORD_FIELDS
                 }
             )
-        value["observed_usage"] = asdict(observed)
+        value["observed_usage"] = observed.usage_record()
         value["provenance"] = (
             asdict(self.latest_provenance) if self.latest_provenance else None
         )

@@ -14,6 +14,7 @@ import tempfile
 import time
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal, cast
 from unittest.mock import MagicMock, patch
 
@@ -3750,6 +3751,36 @@ class TestLogTokenUsage:
         client._log_token_usage({"model": "gpt-4o"}, response)
 
         assert capture.totals.cache_read_input_tokens == 800
+
+    def test_reported_reasoning_reaches_capture_and_log_line(self, client, caplog):
+        """The reasoning share of the output is recorded and logged when reported.
+
+        That count is what tells an output-limit cut-off spent on hidden
+        reasoning (MiniMax-M3) from one spent on the answer.
+        """
+        capture = begin_run_token_capture()
+        response = self._response(200, 8192)
+        response.usage.completion_tokens_details = SimpleNamespace(
+            reasoning_tokens=8000
+        )
+        with caplog.at_level(logging.INFO):
+            client._log_token_usage({"model": "minimax/MiniMax-M3"}, response)
+
+        assert capture.totals.reasoning_tokens == 8000
+        assert capture.totals.completion_tokens == 8192
+        assert "output: 8192, total: 8392, reasoning: 8000" in caplog.text
+
+    def test_unreported_reasoning_is_absent_not_zero(self, client, caplog):
+        """A provider that reports no count leaves it unknown in both places."""
+        capture = begin_run_token_capture()
+        response = self._response(200, 50)
+        response.usage.completion_tokens_details = None
+        with caplog.at_level(logging.INFO):
+            client._log_token_usage({"model": "gpt-4o"}, response)
+
+        assert capture.totals.reasoning_tokens is None
+        assert "Token usage" in caplog.text
+        assert "reasoning:" not in caplog.text
 
     def test_no_capture_installed_is_a_no_op(self, client):
         """Outside a generation run there is nothing to accumulate into.

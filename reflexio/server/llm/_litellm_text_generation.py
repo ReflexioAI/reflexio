@@ -124,7 +124,11 @@ from reflexio.server.llm.model_defaults import (
     resolve_model_name,
 )
 from reflexio.server.llm.provider_circuit import circuit_route, provider_circuit
-from reflexio.server.llm.token_accounting import RunTokenTotals, run_token_capture
+from reflexio.server.llm.token_accounting import (
+    RunTokenTotals,
+    reported_reasoning_tokens,
+    run_token_capture,
+)
 from reflexio.server.operational_metrics import record_health
 
 if TYPE_CHECKING:
@@ -740,8 +744,7 @@ def _stamp_parse_failure(
     exc.provenance = provenance
     usage = getattr(response, "usage", None)
     exc.completion_tokens = _token_count(getattr(usage, "completion_tokens", None))
-    details = getattr(usage, "completion_tokens_details", None)
-    exc.reasoning_tokens = _token_count(getattr(details, "reasoning_tokens", None))
+    exc.reasoning_tokens = reported_reasoning_tokens(usage)
     exc.max_tokens = _token_count(turn_params.get("max_tokens"))
     exc.content_len = len(content) if isinstance(content, str) else None
 
@@ -1568,6 +1571,11 @@ class TextGenerationMixin:
             cache_info = (
                 f", cache_write: {cache_creation or 0}, cache_read: {cache_read or 0}"
             )
+        # A sub-bucket of the output count, logged and recorded only when the
+        # provider reports it: it tells an output-limit cut-off spent on hidden
+        # reasoning from one spent on the answer.
+        reasoning = reported_reasoning_tokens(usage)
+        reasoning_info = f", reasoning: {reasoning}" if reasoning is not None else ""
 
         # Accumulate into the run-scoped total, if a run installed one. This is
         # the single chokepoint: `_completion_with_hard_timeout` is the only
@@ -1598,6 +1606,7 @@ class TextGenerationMixin:
                     else getattr(details, "cached_tokens", None)
                 ),
                 cache_write_input_tokens=cache_creation,
+                reasoning_tokens=reasoning,
             )
 
         observer = extraction_usage_observer.get()
@@ -1612,6 +1621,7 @@ class TextGenerationMixin:
                     else getattr(details, "cached_tokens", None)
                 ),
                 cache_write_input_tokens=cache_creation,
+                reasoning_tokens=reasoning,
             )
             choices = getattr(response, "choices", None)
             finish_reason = (
@@ -1636,11 +1646,12 @@ class TextGenerationMixin:
         cost_suffix = f", cost: ${cost:.6f}" if cost is not None else ""
 
         self.logger.info(
-            "Token usage - model: %s, input: %s, output: %s, total: %s%s%s",
+            "Token usage - model: %s, input: %s, output: %s, total: %s%s%s%s",
             params.get("model"),
             usage.prompt_tokens,
             usage.completion_tokens,
             usage.total_tokens,
+            reasoning_info,
             cache_info,
             cost_suffix,
         )

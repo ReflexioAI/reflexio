@@ -17,6 +17,7 @@ from reflexio.server.api_endpoints.request_context import RequestContext
 from reflexio.server.llm._litellm_types import ModelProvenance
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.llm.token_accounting import (
+    USAGE_RECORD_FIELDS,
     RunTokenTotals,
     begin_run_token_capture,
 )
@@ -811,10 +812,12 @@ class BaseGenerationService(
                 # Cached replay observes no current completions. Preserve its
                 # earlier observer-only/cache usage, plus any newly reported
                 # trace usage from a producer outside the native capture.
+                # Billed fields only: a trace fold has no reasoning count,
+                # and the retained reasoning is already in earlier_observed.
                 cumulative = asdict(self._last_token_totals or RunTokenTotals())
                 delta = {
-                    key: amount - asdict(earlier_trace)[key]
-                    for key, amount in cumulative.items()
+                    key: cumulative[key] - asdict(earlier_trace)[key]
+                    for key in USAGE_RECORD_FIELDS
                 }
                 if any(amount < 0 for amount in delta.values()):
                     from reflexio.server.llm.input_budget import (

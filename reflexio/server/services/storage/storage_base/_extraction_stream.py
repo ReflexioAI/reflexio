@@ -263,7 +263,7 @@ def _valid_overflow_provenance(provenance: Any) -> bool:
 
 def validate_extraction_overflow_manifest(manifest: Any) -> dict[str, Any]:
     """Reject damaged saved quota before mutation or provider admission."""
-    from reflexio.server.llm.token_accounting import RunTokenTotals
+    from reflexio.server.llm.token_accounting import is_usage_record
 
     if (
         not isinstance(manifest, dict)
@@ -304,7 +304,6 @@ def validate_extraction_overflow_manifest(manifest: Any) -> dict[str, Any]:
     attempts = manifest["attempts"]
     if len(attempts) > 128:
         raise OverflowCheckpointConflictError("Invalid extraction attempt journal")
-    usage_fields = {field.name for field in fields(RunTokenTotals)}
     identities: set[str] = set()
     for attempt in attempts:
         if (
@@ -318,11 +317,9 @@ def validate_extraction_overflow_manifest(manifest: Any) -> dict[str, Any]:
             raise OverflowCheckpointConflictError("Invalid extraction attempt journal")
         identities.add(attempt["id"])
         usage = attempt["usage"]
-        if usage is not None and (
-            not isinstance(usage, dict)
-            or set(usage) != usage_fields
-            or any(type(value) is not int or value < 0 for value in usage.values())
-        ):
+        # ``reasoning_tokens`` is optional: attempts journaled before it was
+        # recorded, or by a provider that does not report it, have none.
+        if usage is not None and not is_usage_record(usage):
             raise OverflowCheckpointConflictError("Invalid extraction attempt usage")
         provenance = attempt["model_provenance"]
         if provenance is not None and not _valid_overflow_provenance(provenance):
