@@ -237,6 +237,14 @@ def provider_temperature(model: str, requested: float | None) -> float | None:
     return requested
 
 
+def _provider_default_max_tokens(model: str, floor: int | None) -> int | None:
+    """The provider-level default output cap, raised to ``floor`` for one request."""
+    default = default_max_tokens_for_model(model)
+    if default is None or floor is None:
+        return default
+    return max(default, floor)
+
+
 class LadderBudgetExhaustedError(LiteLLMClientError):
     """The walk's wall-clock budget ran out before a turn could start.
 
@@ -1265,6 +1273,10 @@ class TextGenerationMixin:
         params["drop_params"] = True
 
         max_tokens = kwargs.pop("max_tokens", self.config.max_tokens)
+        # A request may raise the provider-level default for itself only; it
+        # never replaces a configured or explicit cap, and a custom endpoint
+        # (which inherits no provider default) is unaffected.
+        provider_default_floor = kwargs.pop("provider_default_max_tokens", None)
         explicit_output_policy = (
             max_tokens is not None or kwargs.get("max_completion_tokens") is not None
         )
@@ -1277,7 +1289,9 @@ class TextGenerationMixin:
         if max_tokens is None and not custom_extraction:
             # Provider-level guard: some providers (MiniMax-M3) stall into the
             # request timeout when max_tokens is omitted. See model_defaults.
-            max_tokens = default_max_tokens_for_model(actual_model)
+            max_tokens = _provider_default_max_tokens(
+                actual_model, provider_default_floor
+            )
         if max_tokens:
             params["max_tokens"] = max_tokens
         if self.config.top_p != 1.0:

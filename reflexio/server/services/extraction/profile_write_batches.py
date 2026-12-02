@@ -1,0 +1,224 @@
+"""Bounded replies for an overflow profile chunk child's profile write.
+
+A profile chunk child returns every profile its chunk and the shared protected
+record support in one structured reply. Reply length then grows with the number
+of facts: a profile carries ``content``, an exact ``source_span``, ``notes`` and
+``reader_angle`` (stored median about 2,300 characters, about 600 tokens), so an
+8,192-token provider default fits only about a dozen profiles, fewer once a
+reasoning model spends part of the cap thinking. A reply cut off there parses
+as nothing, and resending the unchanged request is cut off again.
+
+This module pages that answer instead. Each request carries the child's seed
+conversation unchanged plus one trailing instruction: write at most ``size``
+profiles, none of those already written. A reply with fewer than ``size``
+profiles, or with no new one, ends the child. A reply cut off by its output
+limit halves ``size`` for the next request, so a retry is never the identical
+request; one cut off at a single profile cannot be helped by asking for less
+and fails fast.
+
+The state is durable in the child's ``active_child`` checkpoint entry
+(``profile_batches``) and saved after every accepted batch, so a resumed child
+never re-requests a batch it already holds. Nothing here publishes: the child
+still completes once, with the union of its batches, and only the window commit
+publishes. Every accepted profile has already passed the child's evidence
+validator (each batch is a validated structured reply), and the union is
+validated again before the child completes.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+from reflexio.server.llm.failure import output_was_truncated
+from reflexio.server.llm.input_budget import (
+    ExtractionInputIntegrityError,
+    InputBudgetExceededError,
+    OutputTruncatedRequestError,
+)
+from reflexio.server.llm.tools import ToolLoopResult
+from reflexio.server.services.profile.profile_generation_service_utils import (
+    StructuredProfilesOutput,
+)
+
+_ops_logger = logging.getLogger("reflexio.ops")
+
+# Output cap of every profile-write request where the provider default would
+# apply (MiniMax: 8,192). An operator-configured cap, a custom endpoint and a
+# model's advertised maximum are left as they are. Sized for one full batch
+# plus the provider's hidden reasoning, which counts against the same cap.
+PROFILE_WRITE_MAX_TOKENS = 16_384
+
+# Profiles per reply. At the stored median of about 600 tokens per profile,
+# 8 profiles are about 4,800 tokens and a heavy batch (about 1,000 tokens per
+# profile) about 8,000, leaving at least half of PROFILE_WRITE_MAX_TOKENS for
+# reasoning and JSON framing. The 8,192 default that failed held about 12.
+PROFILE_WRITE_BATCH_SIZE = 8
+
+# Accepted batches per child. Accepted batches make progress, so they do not
+# spend the child's step budget; this bounds them instead (128 profiles at the
+# full batch size, far above any observed chunk).
+PROFILE_WRITE_MAX_BATCHES = 16
+
+
+def _identity(profile: dict[str, Any]) -> tuple[str, str]:
+    def norm(value: Any) -> str:
+        return " ".join(str(value or "").split())
+
+    return norm(profile.get("content")), norm(profile.get("source_span"))
+
+
+@dataclass
+class ProfileWriteBatches:
+    """Durable paging state of one profile chunk child."""
+
+    size: int = PROFILE_WRITE_BATCH_SIZE
+    batches: int = 0
+    profiles: list[dict[str, Any]] = field(default_factory=list)
+    last_returned: int = field(default=0, compare=False)
+
+    @classmethod
+    def restore(cls, saved: Any) -> ProfileWriteBatches:
+        """Rebuild saved state; a child saved before batching starts fresh."""
+        if saved is None:
+            return cls()
+        if (
+            not isinstance(saved, dict)
+            or set(saved) != {"size", "batches", "profiles"}
+            or type(saved["size"]) is not int
+            or not 1 <= saved["size"] <= PROFILE_WRITE_BATCH_SIZE
+            or type(saved["batches"]) is not int
+            or not 0 <= saved["batches"] <= PROFILE_WRITE_MAX_BATCHES
+            or not isinstance(saved["profiles"], list)
+            or not all(isinstance(item, dict) for item in saved["profiles"])
+        ):
+            raise ExtractionInputIntegrityError("Saved profile write batches changed")
+        state = cls(saved["size"], saved["batches"], list(saved["profiles"]))
+        state.output()  # refuse a saved profile the schema no longer accepts
+        return state
+
+    def snapshot(self) -> dict[str, Any]:
+        return {"size": self.size, "batches": self.batches, "profiles": self.profiles}
+
+    def request_suffix(self) -> list[dict[str, Any]]:
+        """The one message appended to the child's conversation for a request."""
+        text = (
+            f"Write the profiles in batches. Return at most {self.size} profiles "
+            "in this reply, most important first. Keep every profile complete: "
+            "do not shorten source_span, notes or reader_angle to fit more. "
+            f"A reply with fewer than {self.size} profiles ends the extraction."
+        )
+        if self.profiles:
+            written = json.dumps(
+                [profile.get("content") for profile in self.profiles],
+                ensure_ascii=False,
+            )
+            text += (
+                " Earlier replies already returned the profiles whose content "
+                f"is listed here; do not return them again: {written} "
+                f"Return the next at most {self.size} profiles that are not "
+                "listed. If none remain, return an empty profiles list."
+            )
+        return [{"role": "user", "content": text}]
+
+    def accept(self, output: BaseModel | None) -> bool:
+        """Record one validated reply; return whether the child has finished."""
+        if not isinstance(output, StructuredProfilesOutput):
+            raise ExtractionInputIntegrityError("Profile write reply schema changed")
+        batch = [profile.model_dump(mode="json") for profile in output.profiles or []]
+        self.last_returned = len(batch)
+        seen = {_identity(profile) for profile in self.profiles}
+        added = 0
+        for profile in batch:
+            identity = _identity(profile)
+            if identity not in seen:
+                seen.add(identity)
+                self.profiles.append(profile)
+                added += 1
+        self.batches += 1
+        finished = len(batch) < self.size or added == 0
+        if not finished and self.batches >= PROFILE_WRITE_MAX_BATCHES:
+            raise InputBudgetExceededError("Profile write exceeded its batch allowance")
+        return finished
+
+    def record_turn(
+        self, result: ToolLoopResult, *, completed: bool, log_context: str
+    ) -> Literal["finished", "progress", "other"]:
+        """Apply one child turn: accept a reply, or shrink after a cut-off one.
+
+        ``progress`` means the child continues in this turn with the next (or a
+        smaller) batch. ``other`` leaves the turn to the caller's ordinary
+        handling: tool turns, pending answers and failures that are not output
+        truncation.
+        """
+        if completed:
+            before = len(self.profiles)
+            finished = self.accept(result.structured_output)
+            _ops_logger.info(
+                "event=profile_write_batch %s batch=%d returned=%d added=%d "
+                "total=%d size=%d finished=%s",
+                log_context,
+                self.batches,
+                self.last_returned,
+                len(self.profiles) - before,
+                len(self.profiles),
+                self.size,
+                finished,
+            )
+            return "finished" if finished else "progress"
+        if (
+            result.finished_reason == "error"
+            and result.error is not None
+            and output_was_truncated(result.error)
+        ):
+            # Never resend the cut-off request unchanged: ask for fewer
+            # profiles. One profile that does not fit fails fast here.
+            size = self.size
+            self.shrink()
+            _ops_logger.warning(
+                "event=profile_write_batch_truncated %s size=%d next_size=%d",
+                log_context,
+                size,
+                self.size,
+            )
+            return "progress"
+        return "other"
+
+    def shrink(self) -> None:
+        """Ask for fewer profiles after a reply cut off by its output limit."""
+        if self.size == 1:
+            raise OutputTruncatedRequestError(
+                "A single profile does not fit the profile write output limit"
+            )
+        self.size = max(1, self.size // 2)
+
+    def output(self) -> StructuredProfilesOutput:
+        try:
+            return StructuredProfilesOutput.model_validate({"profiles": self.profiles})
+        except ValueError as error:
+            raise ExtractionInputIntegrityError(
+                "Saved profile write batches changed"
+            ) from error
+
+
+def strip_request_suffix(
+    conversation: list[dict[str, Any]],
+    sent: list[dict[str, Any]],
+    suffix: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove the per-request instruction from a returned conversation.
+
+    The tool loop returns the messages it sent plus any tool turns it appended.
+    The instruction is rebuilt from the saved state on every request, so it is
+    never kept in the saved conversation.
+    """
+    head = len(sent)
+    if conversation[:head] != sent or conversation[head : head + len(suffix)] != (
+        suffix
+    ):
+        raise ExtractionInputIntegrityError("Profile write conversation changed")
+    return [*sent, *conversation[head + len(suffix) :]]

@@ -862,7 +862,24 @@ class ResumableExtractionAgent:
         trace = (
             ToolLoopTrace.model_validate(active["trace"]) if active else ToolLoopTrace()
         )
+        # A legacy profile chunk child writes its profiles in bounded batches
+        # under its own output cap (profile_write_batches). The admitted
+        # package protocol freezes its native request contract and keeps its
+        # single-reply form.
+        batches = None
+        if preparation is None and output_schema.__name__ == "StructuredProfilesOutput":
+            from reflexio.server.services.extraction.profile_write_batches import (
+                PROFILE_WRITE_MAX_TOKENS,
+                ProfileWriteBatches,
+                strip_request_suffix,
+            )
+
+            batches = ProfileWriteBatches.restore(
+                active.get("profile_batches") if active is not None else None
+            )
         while remaining > 0:
+            suffix = batches.request_suffix() if batches is not None else []
+            sent_messages = [*current_messages, *suffix]
             # One model turn at a time preserves synchronous tool progress before
             # a deadline yield; the original per-child step limit is not reset.
             with (
@@ -879,7 +896,7 @@ class ResumableExtractionAgent:
                     )
                 result = run_tool_loop(
                     client=self.client,
-                    messages=current_messages,
+                    messages=sent_messages,
                     registry=registry,
                     model_role=self.model_role,
                     max_steps=1,
@@ -892,42 +909,72 @@ class ResumableExtractionAgent:
                     structured_output_validator=structured_output_validator,
                     tool_choice="auto",
                     log_label=log_label,
+                    # Replaces only the provider default (MiniMax: 8,192);
+                    # an operator-configured cap still wins.
+                    provider_default_max_tokens=PROFILE_WRITE_MAX_TOKENS
+                    if batches is not None
+                    else None,
                 )
+            conversation = (
+                strip_request_suffix(result.messages, current_messages, suffix)
+                if batches is not None
+                else result.messages
+            )
             if preparation is not None:
                 if attempts is None:
                     raise ExtractionInputIntegrityError(
                         "Profile turn lacks an attempt scope"
                     )
                 child_attempts.extend(attempts)
+            completed = (
+                result.finished_reason == "structured_output"
+                and result.structured_output is not None
+                and not result.pending_tool_call_ids
+            )
             # A turn the provider never answered did no work, so it spends no
             # step: otherwise every attempt during an outage burns one and the
             # window is held once the child's steps run out. Answered dispatch
             # IDs are recorded below; one that failed during an outage already
             # returned its attempt (``OverflowCoordinator._settle_failure``).
+            # An accepted profile batch made progress, so it spends no step
+            # either; PROFILE_WRITE_MAX_BATCHES bounds those instead.
             if not (
                 result.finished_reason == "error"
                 and result.error is not None
                 and isinstance(
                     classify_llm_failure(result.error), OutageWait | Transient
                 )
-            ):
+            ) and not (batches is not None and completed):
                 remaining -= 1
             trace.turns.extend(result.trace.turns)
             trace.finished = result.trace.finished
-            if (
-                result.finished_reason == "structured_output"
-                and result.structured_output is not None
-                and not result.pending_tool_call_ids
-            ):
+            batch_progress = False
+            if batches is not None:
+                verdict = batches.record_turn(
+                    result,
+                    completed=completed,
+                    log_context=f"window_id={coordinator.window.window_id} "
+                    f"child={key[:12]} "
+                    f"steps_remaining={remaining}",
+                )
+                if verdict == "finished":
+                    break
+                batch_progress = verdict == "progress"
+            elif completed:
                 break
             checkpoint = coordinator.checkpoint
             checkpoint["active_child"] = {
                 "key": key,
-                "messages": result.messages,
+                "messages": conversation,
                 "max_steps_remaining": remaining,
                 "output_schema_name": output_schema.__name__,
                 "trace": trace.model_dump(mode="json"),
                 **({"attempt_ids": child_attempts} if preparation is not None else {}),
+                **(
+                    {"profile_batches": batches.snapshot()}
+                    if batches is not None
+                    else {}
+                ),
             }
             if result.pending_tool_call_ids:
                 checkpoint["waiting_child"] = {
@@ -937,22 +984,35 @@ class ResumableExtractionAgent:
             coordinator.save_checkpoint(checkpoint)
             if result.pending_tool_call_ids:
                 raise OverflowSuspendedError("Extraction child awaits human/tool input")
-            if result.finished_reason != "max_steps":
+            if not batch_progress and result.finished_reason != "max_steps":
                 raise ExtractionIncompleteError(
                     f"Overflow extraction child did not finish: {result.failure_label}",
                     error_detail=result.error_detail,
                 ) from result.error
-            current_messages = result.messages
+            current_messages = conversation
         else:
             raise InputBudgetExceededError(
                 "Overflow extraction child step budget exhausted"
+            )
+        output = result.structured_output
+        if batches is not None:
+            output = batches.output()
+            if structured_output_validator is not None and structured_output_validator(
+                output
+            ):
+                raise ExtractionInputIntegrityError(
+                    "Profile write batches lack visible original evidence"
+                )
+        if output is None:
+            raise ExtractionInputIntegrityError(
+                "Overflow extraction child lacks output"
             )
         if preparation is not None:
             coordinator.validate_profile_attempts("profile_agent", child_attempts, key)
         coordinator.complete_step(
             key,
             {
-                "output": result.structured_output.model_dump(mode="json"),
+                "output": output.model_dump(mode="json"),
                 "trace": trace.model_dump(mode="json"),
                 **({"attempt_ids": child_attempts} if preparation is not None else {}),
             },
@@ -960,9 +1020,9 @@ class ResumableExtractionAgent:
         )
         return AgentRunResult(
             run_id=run.id,
-            output=result.structured_output,
+            output=output,
             pending_tool_call_ids=[],
-            messages=result.messages,
+            messages=conversation,
             trace=trace,
             finished_reason=result.finished_reason,
             model_provenance=result.provenance,

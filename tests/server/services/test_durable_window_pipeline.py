@@ -392,6 +392,9 @@ def test_waiting_overflow_child_resumes_saved_messages_and_consumes_only_its_ans
     from reflexio.server.services.extraction.overflow_presentation import (
         present_extraction_chunk,
     )
+    from reflexio.server.services.extraction.profile_write_batches import (
+        ProfileWriteBatches,
+    )
     from reflexio.server.services.extraction.resumable_agent import (
         ResumableExtractionAgent,
     )
@@ -556,15 +559,17 @@ def test_waiting_overflow_child_resumes_saved_messages_and_consumes_only_its_ans
             assert "waiting_child" in coordinator_from_storage().checkpoint
             coordinator = coordinator_from_storage()
 
-        completion = ToolLoopResult(
-            ctx=None,
-            trace=ToolLoopTrace(finished=True),
-            finished_reason="structured_output",
-            messages=[],
-            structured_output=StructuredProfilesOutput(profiles=[]),
-        )
-        loop.side_effect = None
-        loop.return_value = completion
+        def complete_loop(**kwargs):
+            # A real loop returns the messages it was sent.
+            return ToolLoopResult(
+                ctx=None,
+                trace=ToolLoopTrace(finished=True),
+                finished_reason="structured_output",
+                messages=list(kwargs["messages"]),
+                structured_output=StructuredProfilesOutput(profiles=[]),
+            )
+
+        loop.side_effect = complete_loop
         with (
             coordinator.provider_scope(),
             present_extraction_chunk(prepared, prepared.chunks[0], coordinator.record),
@@ -584,8 +589,15 @@ def test_waiting_overflow_child_resumes_saved_messages_and_consumes_only_its_ans
         assert result.output == replay.output == StructuredProfilesOutput(profiles=[])
         assert loop.call_count == 2
         resumed = loop.call_args.kwargs["messages"]
-        assert resumed[:-1] == progress
-        assert qualifier in resumed[-1]["content"]
+        # Each profile-write request ends with its batch instruction, which is
+        # never saved: the resumed request is the saved conversation (seed and
+        # tool turn), the answer, and the instruction again.
+        instruction = ProfileWriteBatches().request_suffix()
+        assert resumed[-1:] == instruction
+        assert resumed[:-2] == [
+            message for message in progress if message not in instruction
+        ]
+        assert qualifier in resumed[-2]["content"]
         assert "waiting_child" not in coordinator.checkpoint
         with storage.commit_scope():
             storage.validate_extraction_answers(
@@ -1829,6 +1841,9 @@ def test_overflow_agent_child_stages_output_without_completing_parent(
         OverflowPresentation,
         present_extraction_chunk,
     )
+    from reflexio.server.services.extraction.profile_write_batches import (
+        ProfileWriteBatches,
+    )
     from reflexio.server.services.extraction.protected_record import ProtectedRecord
     from reflexio.server.services.extraction.resumable_agent import (
         ResumableExtractionAgent,
@@ -1854,14 +1869,32 @@ def test_overflow_agent_child_stages_output_without_completing_parent(
         coordinator.saved_run = adopt_agent_run_for_execution(
             storage, storage.get_agent_run(f"window:{window.window_id}")
         )
-        completion = ToolLoopResult(
-            ctx=None,
-            trace=ToolLoopTrace(finished=True),
-            finished_reason="structured_output",
-            messages=[],
-            structured_output=StructuredProfilesOutput(profiles=[]),
-            provenance=ModelProvenance(model_name="served-fixture", provider="fixture"),
-        )
+
+        def completion(**kwargs):
+            # A real loop returns the messages it was sent.
+            return ToolLoopResult(
+                ctx=None,
+                trace=ToolLoopTrace(finished=True),
+                finished_reason="structured_output",
+                messages=list(kwargs["messages"]),
+                structured_output=StructuredProfilesOutput(profiles=[]),
+                provenance=ModelProvenance(
+                    model_name="served-fixture", provider="fixture"
+                ),
+            )
+
+        def progress(**kwargs):
+            # A synchronous tool turn, appended after the request it answered.
+            return ToolLoopResult(
+                ctx=None,
+                trace=ToolLoopTrace(),
+                finished_reason="max_steps",
+                messages=[*kwargs["messages"], progress_messages[-1]],
+            )
+
+        def suspend(**_kwargs):
+            raise OverflowSuspendedError("next worker turn")
+
         seed = [
             {
                 "role": "user",
@@ -1878,18 +1911,8 @@ def test_overflow_agent_child_stages_output_without_completing_parent(
                 "tool_call_id": "lookup-1",
             },
         ]
-        loop = Mock(return_value=completion)
-        if suspend_midway:
-            loop.side_effect = [
-                ToolLoopResult(
-                    ctx=None,
-                    trace=ToolLoopTrace(),
-                    finished_reason="max_steps",
-                    messages=progress_messages,
-                ),
-                OverflowSuspendedError("next worker turn"),
-                completion,
-            ]
+        script = iter([progress, suspend] if suspend_midway else [])
+        loop = Mock(side_effect=lambda **kwargs: next(script, completion)(**kwargs))
         monkeypatch.setattr(
             "reflexio.server.services.extraction.resumable_agent.run_tool_loop", loop
         )
@@ -1955,7 +1978,12 @@ def test_overflow_agent_child_stages_output_without_completing_parent(
         assert first.model_provenance == cached.model_provenance
         assert loop.call_count == (3 if suspend_midway else 1)
         if suspend_midway:
-            assert loop.call_args.kwargs["messages"] == progress_messages
+            # The saved conversation keeps the tool turn but not the batch
+            # instruction, which every profile-write request appends anew.
+            assert loop.call_args.kwargs["messages"] == [
+                *progress_messages,
+                *ProfileWriteBatches().request_suffix(),
+            ]
         parent = storage.get_agent_run(run.id)
         assert parent.status.value == "running"
         assert parent.committed_output is None

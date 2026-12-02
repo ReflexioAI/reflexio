@@ -180,6 +180,25 @@ def _is_truncated(link: BaseException) -> bool:
     )
 
 
+def output_was_truncated(exc: BaseException) -> bool:
+    """Whether the failed call's last reply was cut off by its output limit.
+
+    Detail beside the verdict, not a sixth answer: the verdict ranks
+    ``RepairExhausted`` above ``Truncated``, so a repair ladder whose final
+    reply was itself cut off (``StructuredOutputRepairError.finish_reason ==
+    "length"``) classifies as ``RepairExhausted``. A caller that can respond to
+    a cut-off by asking for less output needs to know that either way.
+    """
+    return any(
+        _is_truncated(link)
+        or (
+            isinstance(link, StructuredOutputRepairError)
+            and link.finish_reason == "length"
+        )
+        for link in exception_chain(exc)
+    )
+
+
 def classify_llm_failure(
     exc: BaseException, *, consult_breaker: bool = True
 ) -> LLMFailureVerdict:
