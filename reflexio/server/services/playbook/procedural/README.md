@@ -17,11 +17,10 @@ reconciliation or post-review DocumentExpander runs after this selected method.
 Typed terminal model-contract failures are retained with a draw count. An
 invalid declaration is asked again on later worker turns until the stage has
 been asked `MAX_STEP_DRAWS` (3) times in total, each ask being a call plus at
-most one structural repair. A redraw is admitted only while the operation's
-six-call allowance holds a call for it and one per later stage; like a first
-draw, one that then needs a resend or repair can still spend a later stage's
-call, which ends in the existing capacity hold. Past either limit the record
-replays without a model call. An explicit incomplete batch is the model's
+most one structural repair, while the operation's six-call allowance is not
+spent. Past either limit the record replays without a model call. Redraws
+share that allowance with later stages; one that spends their calls ends in
+the existing capacity hold, as a first draw needing repairs can. An explicit incomplete batch is the model's
 answer and replays at once. A completed stage is restored before any failure
 record is read.
 A record saved before draws were counted stands for one draw. A replayed
@@ -237,8 +236,8 @@ user/project/playbook cursor wait behind that parked window; sibling cursors
 retain their ordinary scheduling.
 
 Rearming a window parked on a retained invalid declaration gives it another
-draw while the stage has draws left (`MAX_STEP_DRAWS`) and the allowance holds
-a call for it and each later stage; records saved before draws were counted
+draw while the stage has draws left (`MAX_STEP_DRAWS`) and the allowance is
+not spent; records saved before draws were counted
 stand for one draw. Rearm such a window rather than retiring it. A window
 parked on an explicit incomplete batch, a stage at its draw bound, or a spent
 allowance replays again on rearm: retire it as below.

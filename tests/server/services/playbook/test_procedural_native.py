@@ -564,61 +564,6 @@ def test_a_spent_call_allowance_replays_the_failure_instead_of_holding():
     assert delegate.ask.call_count == 1
 
 
-def test_a_source_redraw_keeps_one_call_for_each_later_stage():
-    from reflexio.server.llm._litellm_types import RetainedMethodFailureError
-    from reflexio.server.services.playbook.procedural.models import ContractError
-    from reflexio.server.services.playbook.procedural.transport import MAX_CALLS
-
-    coordinator, delegate, data, _ = journal_fixture()
-    delegate.ask.side_effect = ContractError("Invalid declaration")
-    journal = native.JournalClient(
-        coordinator, delegate, data, {1: ["Require approval."]}
-    )
-    with pytest.raises(ContractError):
-        journal.ask(*_source_options())
-    # Exactly one call for the redraw and one each for maintain and review.
-    delegate.physical_calls = MAX_CALLS - 1 - 2
-    with pytest.raises(ContractError) as fresh:
-        journal.ask(*_source_options())
-    assert not isinstance(fresh.value, RetainedMethodFailureError)
-    # One call fewer: the redraw would eat a later stage's call, so it replays.
-    delegate.physical_calls += 1
-    with pytest.raises(ContractError) as replay:
-        journal.ask(*_source_options())
-    assert isinstance(replay.value, RetainedMethodFailureError)
-    assert delegate.ask.call_count == 2
-
-
-def test_an_interrupted_redraw_resumes_without_a_second_reserve_check():
-    from reflexio.server.services.playbook.procedural.models import ContractError
-    from reflexio.server.services.playbook.procedural.transport import (
-        MAX_CALLS,
-        ProceduralOutputTruncatedError,
-    )
-
-    coordinator, delegate, data, _ = journal_fixture()
-    answer = delegate.ask.return_value
-    delegate.ask.side_effect = [
-        ContractError("Invalid declaration"),
-        # The admitted redraw stops before its thinking-off resend ...
-        ProceduralOutputTruncatedError("cut off"),
-        answer,
-    ]
-    journal = native.JournalClient(
-        coordinator, delegate, data, {1: ["Require approval."]}
-    )
-    with pytest.raises(ContractError):
-        journal.ask(*_source_options())
-    delegate.physical_calls = MAX_CALLS - 1 - 2
-    with pytest.raises(ProceduralOutputTruncatedError):
-        journal.ask(*_source_options())
-    # ... having spent a call, so a fresh reserve check would now refuse it.
-    delegate.physical_calls += 1
-    journal.ask(*_source_options())
-    assert delegate.ask.call_count == 3
-    assert coordinator.checkpoint[native.KEY]["failed_steps"] == {}
-
-
 def test_a_completed_stage_wins_over_a_leftover_failure_record():
     coordinator, delegate, data, _ = journal_fixture()
     journal = native.JournalClient(

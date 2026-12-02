@@ -54,12 +54,6 @@ PREPARATION_VERSION = 5
 # is usually a one-off, so a later turn asks again; the bound keeps a stage the
 # model cannot answer from spending attempts forever.
 MAX_STEP_DRAWS = 3
-# Stages run once each in this order. A redraw is admitted only while the
-# operation's call allowance holds a call for it and one for every stage after
-# it. Like a first draw, a redraw that then needs a resend or a structural
-# repair can still spend a later stage's call; that ends in the existing
-# capacity hold, never in a lost answer.
-STAGES_AFTER = {"source": 2, "maintain": 1, "review": 0}
 
 
 class ProceduralOutput(BaseModel):
@@ -306,28 +300,22 @@ class JournalClient:
         failed = self.coordinator.checkpoint[KEY].get("failed_steps", {}).get(key)
         # A record saved before draws were counted stands for one draw.
         draws = 0 if failed is None else failed.get("draws", 1)
-        # A redraw already admitted (and interrupted, e.g. before its
-        # thinking-off resend) resumes under the physical call limit alone.
-        admitted = failed is not None and failed.get("admitted", False)
-        used = max(self.delegate.calls, self.delegate.physical_calls)
         # The model's own "incomplete" declaration is an answer, not a slip, so
         # it replays at once; any other invalid declaration after the bound, or
-        # once the allowance cannot hold a call for this stage and each later
-        # one (the failure is still the model's, not a capacity hold).
+        # once the operation's call allowance is spent (the failure is still
+        # the model's, not a capacity hold). Redraws share that allowance with
+        # the later stages: one that spends their calls ends in the existing
+        # capacity hold, as a first draw that needs repairs can today.
         if (
             saved is None
             and failed is not None
             and (
                 failed["error_type"] == "IncompleteBatchError"
                 or draws >= MAX_STEP_DRAWS
-                or (not admitted and used + 1 + STAGES_AFTER[stage] > MAX_CALLS)
+                or max(self.delegate.calls, self.delegate.physical_calls) >= MAX_CALLS
             )
         ):
             raise retained_failure(failed["error_type"], failed["reason"])
-        if saved is None and failed is not None and not admitted:
-            checkpoint = self.coordinator.checkpoint
-            checkpoint[KEY]["failed_steps"][key]["admitted"] = True
-            self.coordinator.save_checkpoint(checkpoint)
         if saved is None:
             exhausted = self.coordinator.checkpoint[KEY].get(
                 "reasoning_exhausted_steps", []
