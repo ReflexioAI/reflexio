@@ -10,6 +10,7 @@ import reflexio.provider_bootstrap  # noqa: F401
 import json
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -38,6 +39,7 @@ from reflexio.server.services.offline_tuner.profile.publish import (
     ProfileTuningReview,
     confirm_profile_tuning,
     profile_tuning_successor,
+    publish_profile_decision,
     reject_profile_tuning,
 )
 from reflexio.server.services.offline_tuner.profile.receipt import (
@@ -154,6 +156,58 @@ def _receipts(storage: SQLiteStorage) -> list[tuple[str, dict]]:
             (len(prefix), prefix),
         )
     ]
+
+
+# ---------------------------------------------------------------------------
+# Provisional publication
+# ---------------------------------------------------------------------------
+
+
+def test_publish_stores_a_valid_correction_once(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    correction = world.correction(selected)
+
+    assert publish_profile_decision(
+        storage, selected, correction, embedding=world.embedding(), served_model="m"
+    )
+    (item,) = storage.page_pending_profile_tunings(limit=10).items
+    assert item.proposal.correction == correction
+    before = business_state(storage)
+    assert not publish_profile_decision(
+        storage, selected, correction, embedding=world.embedding(), served_model="m"
+    )
+    assert business_state(storage) == before
+
+
+def test_publish_refuses_a_correction_that_does_not_bind_its_packet(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    forged = replace(world.correction(selected), predecessor_version="other")
+    with pytest.raises(ValueError):
+        publish_profile_decision(storage, selected, forged, embedding=world.embedding())
+    assert _status(storage) == ["reserved"]
+    assert storage.page_pending_profile_tunings(limit=10).items == []
+
+
+def test_publish_after_the_predecessor_changed_invalidates(
+    world: World, storage: SQLiteStorage
+) -> None:
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    storage.conn.execute(
+        "UPDATE profiles SET notes = 'edited' WHERE profile_id = ?", (PROFILE,)
+    )
+    storage.conn.commit()
+    assert not publish_profile_decision(
+        storage, selected, world.correction(selected), embedding=world.embedding()
+    )
+    assert _status(storage) == ["invalidated"]
+    assert storage.page_pending_profile_tunings(limit=10).items == []
 
 
 # ---------------------------------------------------------------------------
@@ -420,8 +474,8 @@ def test_the_open_authority_is_read_inside_the_writer(
 
     monkeypatch.setattr(storage, "read_learning_policy_authority", read)
     assert _confirm(storage, correction.operation_id).outcome == "confirmed"
-    # Once to answer without the lease, again under it before publishing.
-    assert seen == [True, True]
+    # Once, in the same writer that claims the lease and publishes.
+    assert seen == [True]
 
 
 def test_unknown_or_foreign_proposal_is_not_found(

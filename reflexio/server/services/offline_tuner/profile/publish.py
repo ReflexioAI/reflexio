@@ -2,21 +2,18 @@
 
 Two publications, two owners:
 
-**Provisional** -- a validated correction becomes a stored ``pending``
-proposal in the dispatch's own last step, not in a call of its own.
-``dispatch_profile_tuning`` settles the reservation with
-``ProfileTuningStore.finish_profile_tuning``, which stores the correction only
-while the packet is still ``reserved``, its predecessor and every evidence row
-are unchanged and the subject's erasure has not begun, and which writes
-nothing for a packet already settled. The daily scheduler step's whole
-contract with this package is therefore::
+**Provisional** -- :func:`publish_profile_decision` settles one decided
+answer through ``ProfileTuningStore.finish_profile_tuning``: a validated
+correction becomes a stored ``pending`` proposal only while the packet is
+still ``reserved``, its predecessor and every evidence row are unchanged and
+the subject's erasure has not begun; a packet already settled writes
+nothing. The daily scheduler step calls it with the dispatch's answer::
 
-    dispatch_profile_tuning(
-        store, client, embed, selected, configurator=..., should_stop=...
-    ) -> ProfileTuningDispatchResult
-    # outcome == "repair" and saved: the correction is pending (provisional)
+    publish_profile_decision(
+        store, selected, outcome, *, embedding=None, served_model=None
+    ) -> bool
 
-**Canonical** -- this module. A reviewer confirms a pending correction, which
+**Canonical** -- a reviewer confirms a pending correction, which
 writes it as the predecessor's successor in the profile store, or rejects it::
 
     confirm_profile_tuning(
@@ -29,8 +26,8 @@ one storage writer scope, so every check holds until its write commits. A
 confirmation that would publish also holds the owner's extraction lease
 (busy: ``profile_work_busy``, nothing written), claimed only after a replay,
 an unknown or closed proposal, the switch and the learning hold have been
-answered without it, and fenced inside the writer before and after the
-writes, so a lost lease rolls the confirmation back:
+answered without it, all inside the same writer scope, and fenced before
+and after the writes, so a lost lease rolls the confirmation back:
 
 * Confirmation re-reads the proposal with ``lock=True`` (its predecessor and
   every evidence row unchanged), checks the predecessor's version, then in
@@ -78,6 +75,7 @@ from reflexio.server.services.offline_tuner.profile.receipt import (
 )
 from reflexio.server.services.offline_tuner.profile.records import (
     MultiSourceProfileCorrection,
+    ProfileTuningInput,
 )
 from reflexio.server.services.offline_tuner.profile.store import ProfileTuningStore
 from reflexio.server.services.profile import lifecycle
@@ -245,6 +243,42 @@ def profile_tuning_successor(
     )
 
 
+def publish_profile_decision(
+    store: ProfileTuningStore,
+    selected: ProfileTuningInput,
+    outcome: Literal["preserve", "failed"] | MultiSourceProfileCorrection,
+    *,
+    embedding: Sequence[float] | None = None,
+    served_model: str | None = None,
+) -> bool:
+    """Publish one decided answer provisionally: the scheduler step's seam.
+
+    A validated correction becomes ``pending`` (served provisionally); a
+    ``preserve`` or ``failed`` is terminal. The store's guards decide: only a
+    still-``reserved`` packet settles, once; a changed predecessor or evidence
+    settles it ``invalidated`` and an erasing subject writes nothing. Either
+    way the answer is False.
+
+    Args:
+        store (ProfileTuningStore): The dataset's tuner store.
+        selected (ProfileTuningInput): The decided input.
+        outcome (Literal["preserve", "failed"] | MultiSourceProfileCorrection):
+            The decision; a correction must be ``selected.bind_correction``'s.
+        embedding (Sequence[float] | None): The correction's vector.
+        served_model (str | None): The model the provider reported.
+
+    Returns:
+        bool: Whether the decision was published as given.
+
+    Raises:
+        ValueError: The correction does not bind its reserved packet, or its
+            embedding does not fit the store.
+    """
+    return store.finish_profile_tuning(
+        selected, outcome, embedding=embedding, served_model=served_model
+    )
+
+
 def _receipt_key(
     storage: ProfileTuningPublisherStorage, user_id: str, proposal_id: UUID
 ) -> str:
@@ -277,26 +311,22 @@ def confirm_profile_tuning(
     """
     operation_id = UUID(str(proposal_id))
     try:
-        # A replay, an unknown or closed proposal and every hold answer here,
-        # before the owner's lease is claimed: claiming records user state.
+        # One writer scope holds everything, the lease claim and release
+        # included: a replay, an unknown or closed proposal and every hold
+        # answer before the claim (claiming records user state), no clear can
+        # commit between those checks and the claim, and a lease found lost
+        # on release rolls the publication back rather than following it.
         with storage.commit_scope():
-            refused = _confirm_refusal(storage, user_id, operation_id, configurator)
-        if refused is not None:
-            return refused
-        # The lease keeps an extraction already computing against the
-        # predecessor from committing a second replacement after this one.
-        with (
-            user_extraction_lease(
-                cast("BaseStorage", storage), user_id, max_wait_seconds=0
-            ),
-            storage.commit_scope(),
-        ):
             refused = _confirm_refusal(storage, user_id, operation_id, configurator)
             if refused is not None:
                 return refused
-            # Read inside the writer: admission may have waited.
-            at = int(time.time()) if now is None else now
-            return _publish_in_scope(storage, user_id, operation_id, at)
+            # The lease keeps an extraction already computing against the
+            # predecessor from committing a second replacement after this one.
+            with user_extraction_lease(
+                cast("BaseStorage", storage), user_id, max_wait_seconds=0
+            ):
+                at = int(time.time()) if now is None else now
+                return _publish_in_scope(storage, user_id, operation_id, at)
     except SubjectWriteBarrierError:
         return _conflict("subject_erasing")
     except LearningTransitionBlockedError:
@@ -466,6 +496,7 @@ __all__ = [
     "ProfileTuningReview",
     "ReviewOutcome",
     "confirm_profile_tuning",
+    "publish_profile_decision",
     "profile_tuning_successor",
     "reject_profile_tuning",
 ]
