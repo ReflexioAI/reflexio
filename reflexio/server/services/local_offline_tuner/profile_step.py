@@ -68,13 +68,17 @@ from reflexio.server.services.offline_tuner.sweep_progress import (
 )
 from reflexio.server.work_scope import current_project_id
 
-from . import runner
+from . import gates, runner
 from .gates import LocalTunerGateClosedError, LocalTunerGates
 
 logger = logging.getLogger(__name__)
 
 #: The tuner name this module charges its calls to.
 PROFILE_TUNER = "profile"
+
+#: A decided answer the store did not keep: the packet's evidence or profile
+#: changed while the call ran, so it settled ``invalidated``.
+OUTCOME_INVALIDATED = "invalidated"
 
 #: Targets one backlog count reads at most. The count orders the turns once
 #: per tick, before any gate, so it is bounded by reads, not only by result.
@@ -98,6 +102,19 @@ _DISPATCH_REFUSALS: dict[str, runner.RefusalCode] = {
     "stopped": "scheduler_stopping",
     "needs_embeddings": "needs_embeddings",
 }
+
+
+class ProfileReplyRateLimitedError(RuntimeError):
+    """The provider answered with a rate-limit envelope instead of a decision.
+
+    Some providers report a rate limit as an otherwise successful reply whose
+    whole body is a ``base_resp`` envelope. The gates recognize it and pause
+    every tuner; raised from the call hook, before the reply counts as an
+    answer, it carries an HTTP 429 so the dispatcher releases the reservation
+    and the packet is decided after the pause, as for any other rate limit.
+    """
+
+    status_code = 429
 
 
 def settle_profile_decision(
@@ -360,13 +377,18 @@ def _dispatch(
 
         sending.within = sending_within  # type: ignore[attr-defined]
         try:
-            return hook(params, hard_timeout, sending)
+            response = hook(params, hard_timeout, sending)
         except LocalTunerGateClosedError as exc:
             gate_code.append(exc.code)
             raise
         except ProfileTuningDispatchUnavailableError:
             stale.append(True)
             raise
+        if gates._reply_carries_rate_limit(response):  # noqa: SLF001 - same package
+            raise ProfileReplyRateLimitedError(
+                "the provider answered with a rate-limit envelope"
+            )
+        return response
 
     user_id = selected.packet.profiles[0].native["user_id"]
     work = LearningWork(
@@ -445,14 +467,19 @@ def _take_turn(
             # was paid for it.
             continue
         scan.save()
+        outcome = result.outcome
+        if outcome in ("preserve", "repair") and not result.saved:
+            # The store settled the packet ``invalidated``: its evidence or
+            # profile changed while the call ran. Terminal either way.
+            outcome = OUTCOME_INVALIDATED
         logger.log(
             TUNER_OUTCOME_LOG_LEVEL,
             "event=local_profile_tuner_attempt org=%s outcome=%s saved=%s",
             admitted.context.org_id,
-            result.outcome,
+            outcome,
             result.saved,
         )
-        return runner.LocalTunerTickResult(outcome=result.outcome)
+        return runner.LocalTunerTickResult(outcome=outcome)
     scan.save(complete=True)
     return runner.LocalTunerTickResult(outcome=runner.OUTCOME_QUEUE_EMPTY)
 
@@ -482,7 +509,7 @@ def run_local_profile_tuner_once(
         runner.LocalTunerTickResult: What this turn did.
     """
     clock_now = int(time.time()) if now is None else now
-    gates = LocalTunerGates(
+    spending = LocalTunerGates(
         context.storage,
         org_id=context.org_id,
         require_idle=require_idle,
@@ -491,7 +518,7 @@ def run_local_profile_tuner_once(
     scan: _Scan | None = None
     try:
         with _admission(
-            context, gates=gates, now=clock_now, stop_requested=stop_requested
+            context, gates=spending, now=clock_now, stop_requested=stop_requested
         ) as admitted:
             scan = _Scan(
                 admitted.store,
@@ -539,9 +566,11 @@ def check_local_profile_turn(
         runner.LocalTunerRefusedError: The turn would be refused now.
     """
     clock_now = int(time.time()) if now is None else now
-    gates = LocalTunerGates(context.storage, org_id=context.org_id, require_idle=False)
+    spending = LocalTunerGates(
+        context.storage, org_id=context.org_id, require_idle=False
+    )
     with _admission(
-        context, gates=gates, now=clock_now, stop_requested=None
+        context, gates=spending, now=clock_now, stop_requested=None
     ) as admitted:
         store = admitted.store
         scan = _Scan(
@@ -594,6 +623,7 @@ def profile_backlog(
 
 
 __all__ = [
+    "OUTCOME_INVALIDATED",
     "PROFILE_TUNER",
     "check_local_profile_turn",
     "profile_backlog",

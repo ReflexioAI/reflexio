@@ -78,6 +78,10 @@ class Provider:
         self.route = route
         self.profile_calls: list[str] = []
         self.fail: list[BaseException] = []
+        #: Reply bodies to answer with instead of a decision, once each.
+        self.bodies: list[str] = []
+        #: Run while the provider "thinks", before it answers.
+        self.during_call: list[Any] = []
         self._structured: Any = LiteLLMClient._run_completion  # the support fake
 
         def complete(client: Any, params: dict[str, Any], deadline: Any) -> Any:
@@ -89,6 +93,8 @@ class Provider:
         if "response_format" in params:
             return self._structured(client, params, deadline)
         self.profile_calls.append(params["model"])
+        for action in self.during_call:
+            action()
         if self.fail:
             raise self.fail.pop(0)
         payload = json.loads(params["messages"][-1]["content"])
@@ -97,13 +103,17 @@ class Provider:
             for item in payload["evidence"]
             if item["role"] == "user"
         ]
-        reply = json.dumps(
-            {
-                "action": "repair",
-                "content": CORRECTED,
-                "evidence_ids": [root],
-                "reason": "The user switched drinks.",
-            }
+        reply = (
+            self.bodies.pop(0)
+            if self.bodies
+            else json.dumps(
+                {
+                    "action": "repair",
+                    "content": CORRECTED,
+                    "evidence_ids": [root],
+                    "reason": "The user switched drinks.",
+                }
+            )
         )
         response = litellm.ModelResponse(
             model=self.route,
@@ -510,6 +520,70 @@ def test_a_rate_limit_releases_the_packet_and_it_is_retried_after_the_pause(
     assert provider.profile_calls == [route, route]
     (row,) = world.rows("profile_tuning_attempts")
     assert (row["packet_id"], row["status"]) == (packet_id, "pending")
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_rate_limit_envelope_reply_releases_the_packet_and_it_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any], route: str
+) -> None:
+    """A rate limit answered as a normal reply body is a rate limit too."""
+    context, provider, world = _install(tmp_path, monkeypatch, contexts, route)
+    packet_id = world.load().packet.packet_id
+    provider.bodies.append('{"base_resp": {"status_code": 1002, "status_msg": "x"}}')
+    now = [idle_clock()]
+
+    def clock() -> float:
+        return now[0]
+
+    limited = _turn(context, clock=clock)
+
+    assert limited.outcome == "released", limited
+    assert provider.profile_calls == [route]
+    assert _attempts(context) == [], "the rate-limited packet stayed reserved"
+    assert _ledger(context, clock=clock).paused_until == pytest.approx(
+        now[0] + gates.RATE_LIMIT_PAUSE_SECONDS
+    )
+
+    now[0] += gates.RATE_LIMIT_PAUSE_SECONDS + 60
+    retried = _turn(context, clock=clock)
+
+    assert retried.outcome == "repair"
+    assert provider.profile_calls == [route, route]
+    (row,) = world.rows("profile_tuning_attempts")
+    assert (row["packet_id"], row["status"]) == (packet_id, "pending")
+
+
+@pytest.mark.parametrize("reply", ["preserve", "repair"])
+def test_a_profile_changed_during_the_call_settles_invalidated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any], reply: str
+) -> None:
+    """The store refuses a decision made on a profile that changed meanwhile."""
+    route = "local-cli/claude-code"
+    context, provider, _world = _install(tmp_path, monkeypatch, contexts, route)
+    if reply == "preserve":
+        provider.bodies.append(json.dumps({"action": "preserve", "reason": "Fine."}))
+
+    def edit_profile() -> None:
+        context.storage.conn.execute(
+            "UPDATE profiles SET content = 'Drinks water.' WHERE profile_id = ?",
+            (PROFILE_ID,),
+        )
+        context.storage.conn.commit()
+
+    provider.during_call.append(edit_profile)
+
+    result = _turn(context)
+
+    # A preserve reaches settlement and the store invalidates it; a repair's
+    # embedding step re-checks the profile first and settles it failed.
+    expected = profile_step.OUTCOME_INVALIDATED if reply == "preserve" else "failed"
+    assert result.outcome == expected, result
+    assert provider.profile_calls == [route]
+    assert context.storage.list_pending_profile_tunings(user_id=USER) == []
+    assert _attempts(context) == ["invalidated" if reply == "preserve" else "failed"]
+    # The packet is terminal: the next turn does not send it again.
+    assert _turn(context).outcome == runner.OUTCOME_QUEUE_EMPTY
+    assert provider.profile_calls == [route]
 
 
 @pytest.mark.parametrize("route", ROUTES)
