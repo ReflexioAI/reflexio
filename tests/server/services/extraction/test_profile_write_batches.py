@@ -18,8 +18,9 @@ from reflexio.server.llm.input_budget import (
 from reflexio.server.services.extraction.profile_write_batches import (
     PROFILE_WRITE_BATCH_SIZE,
     PROFILE_WRITE_MAX_BATCHES,
+    PROFILE_WRITE_MAX_REPEATED_REPLIES,
     ProfileWriteBatches,
-    ProfileWriteTruncatedError,
+    ProfileWriteRepeatedError,
     strip_request_suffix,
 )
 from reflexio.server.services.profile.profile_generation_service_utils import (
@@ -44,12 +45,77 @@ def test_full_batch_continues_and_short_batch_finishes():
     assert len(state.output().profiles or []) == PROFILE_WRITE_BATCH_SIZE + 1
 
 
-def test_repeated_profiles_are_kept_once_and_end_the_write():
+def test_a_duplicate_only_reply_does_not_end_the_write():
+    """#1264 item 1: only an explicit empty reply means "done"."""
     state = ProfileWriteBatches(size=2)
     assert not state.accept(_reply(0, 1))
-    # The model returned only what it already wrote: nothing new remains.
-    assert state.accept(_reply(1, 0))
+    # The model repeated what it already wrote while more remain. Ending here
+    # published an incomplete set; it gets a correction request instead.
+    assert not state.accept(_reply(1, 0))
+    assert (
+        "returned only profiles already listed"
+        in (state.request_suffix()[0]["content"])
+    )
+    assert not state.accept(_reply(2, 3))
+    # A progress page clears the correction.
+    assert (
+        "returned only profiles already listed"
+        not in (state.request_suffix()[0]["content"])
+    )
+    assert state.accept(_reply())
+    assert [p["content"] for p in state.profiles] == [f"fact {i}" for i in range(4)]
+    assert state.batches == 2  # pages that added profiles
+
+
+def test_a_short_duplicate_only_reply_does_not_end_the_write():
+    state = ProfileWriteBatches(size=4)
+    assert not state.accept(_reply(0, 1, 2, 3))
+    assert not state.accept(_reply(0))  # fewer than size, but nothing new
+    assert state.accept(_reply(4))
+    assert len(state.profiles) == 5
+
+
+def test_a_short_reply_with_a_repeat_keeps_its_new_profile_and_continues():
+    state = ProfileWriteBatches(size=4)
+    assert not state.accept(_reply(0, 1, 2, 3))
+    # Short, but it repeats "fact 0": the model is not following the list.
+    assert not state.accept(_reply(0, 4))
+    assert state.accept(_reply(5))
+    assert [p["content"] for p in state.profiles] == [f"fact {i}" for i in range(6)]
+
+
+def test_repeated_duplicate_only_replies_are_bounded_and_never_finish():
+    state = ProfileWriteBatches(size=1)
+    state.accept(_reply(0))
+    for _ in range(PROFILE_WRITE_MAX_REPEATED_REPLIES):
+        assert not state.accept(_reply(0))
+    saved = state.snapshot()
+    # One more fails the turn (an ordinary retry), and records nothing: the
+    # retry resends the same correction request from the saved state.
+    with pytest.raises(ProfileWriteRepeatedError):
+        state.accept(_reply(0))
+    restored = ProfileWriteBatches.restore(saved)
+    assert restored.repeated == PROFILE_WRITE_MAX_REPEATED_REPLIES
+    assert (
+        "returned only profiles already listed"
+        in (restored.request_suffix()[0]["content"])
+    )
+    assert restored.accept(_reply())
+    assert [p["content"] for p in restored.profiles] == ["fact 0"]
+
+
+def test_an_oversized_reply_keeps_at_most_size_new_profiles():
+    """#1264 item 4: the size is enforced, not only requested."""
+    state = ProfileWriteBatches(size=2)
+    assert not state.accept(_reply(0, 1, 2, 3, 4))
     assert [p["content"] for p in state.profiles] == ["fact 0", "fact 1"]
+    assert len(state.models) == 2
+    # Duplicates are dropped before the size is applied, and an oversized
+    # reply never ends the write: the dropped profiles are asked for again.
+    assert not state.accept(_reply(0, 1, 2, 3, 4))
+    assert [p["content"] for p in state.profiles] == [f"fact {i}" for i in range(4)]
+    assert state.accept(_reply(4))
+    assert len(state.output().profiles or []) == 5
 
 
 def test_a_repeat_that_adds_a_storage_instruction_is_kept():
@@ -98,29 +164,42 @@ def test_suffix_lists_written_profiles_and_the_current_size():
     assert '"fact 0"' in text and '"fact 3"' in text
 
 
-def test_shrink_halves_then_fails_fast_at_one_profile():
+def test_shrink_halves_then_stays_at_one_profile():
+    """#1264 item 2: a cut-off single profile is resent, not failed at once.
+
+    The identical single-profile request is bounded by the coordinator's
+    ``MAX_TRUNCATED_REQUEST_DISPATCHES`` guard and the child's step budget.
+    """
     state = ProfileWriteBatches()
     sizes = [state.size]
-    while state.size > 1:
+    for _ in range(4):
         state.shrink()
         sizes.append(state.size)
-    assert sizes == [8, 4, 2, 1]
-    with pytest.raises(ProfileWriteTruncatedError):
-        state.shrink()
+    assert sizes == [8, 4, 2, 1, 1]
 
 
-def test_batch_allowance_is_bounded_before_the_next_dispatch():
+def test_the_last_full_batch_gets_its_final_empty_reply_check():
+    """#1264 item 3: exactly the allowance still completes."""
     state = ProfileWriteBatches(size=1)
     for index in range(PROFILE_WRITE_MAX_BATCHES):
         state.request_suffix()
         assert not state.accept(_reply(index))
-    # The last accepted page is kept (and saved by the caller); the refusal
-    # comes before another request, also after a restore.
     assert len(state.profiles) == PROFILE_WRITE_MAX_BATCHES
+    restored = ProfileWriteBatches.restore(state.snapshot())
+    restored.request_suffix()  # the final check is dispatched
+    assert restored.accept(_reply())
+    assert len(restored.output().profiles or []) == PROFILE_WRITE_MAX_BATCHES
+
+
+def test_a_page_beyond_the_batch_allowance_is_refused():
+    state = ProfileWriteBatches(size=1)
+    for index in range(PROFILE_WRITE_MAX_BATCHES):
+        state.accept(_reply(index))
     with pytest.raises(InputBudgetExceededError):
-        state.request_suffix()
-    with pytest.raises(InputBudgetExceededError):
-        ProfileWriteBatches.restore(state.snapshot()).request_suffix()
+        state.accept(_reply(PROFILE_WRITE_MAX_BATCHES))
+    assert len(state.profiles) == PROFILE_WRITE_MAX_BATCHES
+    # A repeat at the limit is a correction, not a capacity verdict.
+    assert not state.accept(_reply(0))
 
 
 def test_restore_round_trips_and_refuses_tampered_state():
@@ -128,9 +207,16 @@ def test_restore_round_trips_and_refuses_tampered_state():
     state.accept(_reply(0, 1, 2, 3))
     assert ProfileWriteBatches.restore(state.snapshot()) == state
     assert ProfileWriteBatches.restore(None) == ProfileWriteBatches()
+    # State saved before the correction counter existed still restores.
+    assert "repeated" not in state.snapshot()
+    state.accept(_reply(0))
+    assert ProfileWriteBatches.restore(state.snapshot()) == state
     for tampered in (
         {**state.snapshot(), "size": 0},
         {**state.snapshot(), "size": PROFILE_WRITE_BATCH_SIZE + 1},
+        {**state.snapshot(), "batches": PROFILE_WRITE_MAX_BATCHES + 1},
+        {**state.snapshot(), "repeated": PROFILE_WRITE_MAX_REPEATED_REPLIES + 1},
+        {**state.snapshot(), "repeated": True},
         {**state.snapshot(), "extra": 1},
         {**state.snapshot(), "profiles": [{"content": None}]},
         {**state.snapshot(), "models": []},

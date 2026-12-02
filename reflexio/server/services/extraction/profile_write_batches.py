@@ -10,11 +10,16 @@ as nothing, and resending the unchanged request is cut off again.
 
 This module pages that answer instead. Each request carries the child's seed
 conversation unchanged plus one trailing instruction: write at most ``size``
-profiles, none of those already written. A reply with fewer than ``size``
-profiles, or with no new one, ends the child. A reply cut off by its output
-limit halves ``size`` for the next request, so a retry is never the identical
-request; one cut off at a single profile cannot be helped by asking for less
-and fails fast.
+profiles, none of those already written. An empty reply, or a reply with fewer
+than ``size`` profiles all of which are new, ends the child. A reply
+that only repeats written profiles does not: the next request carries a
+correction, and ``PROFILE_WRITE_MAX_REPEATED_REPLIES`` bounds such replies in a
+row. At most ``size`` new profiles of a reply are kept, so an oversized reply
+never ends the child and its remainder is asked for again. A reply cut off by
+its output limit halves ``size`` for the next request, so the retry is a
+different request. At a single profile the identical request is resent; the
+coordinator's ``MAX_TRUNCATED_REQUEST_DISPATCHES`` guard and the child's step
+budget bound those resends, as they bound every truncated request.
 
 The state is durable in the child's ``active_child`` checkpoint entry
 (``profile_batches``) and saved after every accepted batch, so a resumed child
@@ -49,13 +54,13 @@ from reflexio.server.services.profile.profile_generation_service_utils import (
 _ops_logger = logging.getLogger("reflexio.ops")
 
 
-class ProfileWriteTruncatedError(RuntimeError):
-    """A single-profile write was cut off by its output limit.
+class ProfileWriteRepeatedError(RuntimeError):
+    """The model kept repeating written profiles after every correction.
 
-    Not a capacity verdict, and so not a reason to skip the window: such a
-    cut-off is often transient for a reasoning model. The window fails as an
-    ordinary charged retry that resends the same single-profile request, so
-    one that never fits parks at the window attempt ceiling for an operator.
+    Not a capacity verdict, and never a completion: ending the write here
+    would publish an incomplete set. The window fails as an ordinary charged
+    retry that resends the saved correction request, so a model that never
+    moves on parks at the window attempt ceiling for an operator.
     """
 
 
@@ -71,10 +76,21 @@ PROFILE_WRITE_MAX_TOKENS = 16_384
 # reasoning and JSON framing. The 8,192 default that failed held about 12.
 PROFILE_WRITE_BATCH_SIZE = 8
 
-# Accepted batches per child. Accepted batches make progress, so they do not
-# spend the child's step budget; this bounds them instead (128 profiles at the
-# full batch size, far above any observed chunk).
+# Pages that added profiles, per child. Accepted batches make progress, so
+# they do not spend the child's step budget; this bounds them instead (128
+# profiles at the full batch size, far above any observed chunk). One more
+# request is still sent after the last of them, so a chunk with exactly this
+# many full pages receives the empty reply that ends it.
 PROFILE_WRITE_MAX_BATCHES = 16
+
+# Consecutive replies that added nothing yet were not empty. Each gets a
+# correction request; one more fails the turn (ProfileWriteRepeatedError).
+PROFILE_WRITE_MAX_REPEATED_REPLIES = 2
+
+_REPEAT_CORRECTION = (
+    " Your previous reply returned only profiles already listed above. Return "
+    "profiles that are not listed, or an empty profiles list if none remain."
+)
 
 
 def _identity(profile: dict[str, Any]) -> str:
@@ -92,7 +108,10 @@ class ProfileWriteBatches:
     profiles: list[dict[str, Any]] = field(default_factory=list)
     # Serving model of each profile's batch, parallel to ``profiles``.
     models: list[dict[str, Any]] = field(default_factory=list)
+    # Consecutive replies that added nothing and were not empty.
+    repeated: int = 0
     last_returned: int = field(default=0, compare=False)
+    last_dropped: int = field(default=0, compare=False)
 
     @classmethod
     def restore(cls, saved: Any) -> ProfileWriteBatches:
@@ -101,7 +120,10 @@ class ProfileWriteBatches:
             return cls()
         if (
             not isinstance(saved, dict)
-            or set(saved) != {"size", "batches", "profiles", "models"}
+            # ``repeated`` is saved only while a correction is pending.
+            or set(saved) - {"repeated"} != {"size", "batches", "profiles", "models"}
+            or type(saved.get("repeated", 0)) is not int
+            or not 0 <= saved.get("repeated", 0) <= PROFILE_WRITE_MAX_REPEATED_REPLIES
             or type(saved["size"]) is not int
             or not 1 <= saved["size"] <= PROFILE_WRITE_BATCH_SIZE
             or type(saved["batches"]) is not int
@@ -117,6 +139,7 @@ class ProfileWriteBatches:
             saved["batches"],
             list(saved["profiles"]),
             list(saved["models"]),
+            saved.get("repeated", 0),
         )
         state.output()  # refuse a saved profile the schema no longer accepts
         state.provenances()
@@ -128,17 +151,16 @@ class ProfileWriteBatches:
             "batches": self.batches,
             "profiles": self.profiles,
             "models": self.models,
+            **({"repeated": self.repeated} if self.repeated else {}),
         }
 
     def request_suffix(self) -> list[dict[str, Any]]:
         """The one message appended to the child's conversation for a request.
 
-        Refuses once the batch allowance is spent. The check sits here, before
-        the next dispatch, so the last accepted page is saved first and a
-        re-armed child holds again without paying for it twice.
+        Never refuses: after the last allowed page one more request asks for
+        the empty reply that ends the write, and :meth:`accept` refuses a page
+        beyond the allowance.
         """
-        if self.batches >= PROFILE_WRITE_MAX_BATCHES:
-            raise InputBudgetExceededError("Profile write exceeded its batch allowance")
         text = (
             f"Write the profiles in batches. Return at most {self.size} profiles "
             "in this reply, most important first. Keep every profile complete: "
@@ -169,27 +191,58 @@ class ProfileWriteBatches:
                 f"Return the next at most {self.size} profiles that are not "
                 "listed. If none remain, return an empty profiles list."
             )
+        if self.repeated:
+            text += _REPEAT_CORRECTION
         return [{"role": "user", "content": text}]
 
     def accept(
         self, output: BaseModel | None, provenance: ModelProvenance | None = None
     ) -> bool:
-        """Record one validated reply; return whether the child has finished."""
+        """Record one validated reply; return whether the child has finished.
+
+        Only an explicit empty reply, or a short one whose every profile is new,
+        ends the write. A reply that adds nothing gets a bounded correction. Raises
+        before changing any state, so a failed turn resends the saved request.
+        """
         if not isinstance(output, StructuredProfilesOutput):
             raise ExtractionInputIntegrityError("Profile write reply schema changed")
         batch = [profile.model_dump(mode="json") for profile in output.profiles or []]
         self.last_returned = len(batch)
+        self.last_dropped = 0
+        if not batch:
+            return True
         seen = {_identity(profile) for profile in self.profiles}
-        added = 0
+        new: list[dict[str, Any]] = []
         for profile in batch:
             identity = _identity(profile)
             if identity not in seen:
                 seen.add(identity)
-                self.profiles.append(profile)
-                self.models.append(asdict(provenance or ModelProvenance()))
-                added += 1
+                new.append(profile)
+        if not new:
+            # Repeating written profiles is not "none remain": that answer is
+            # the empty reply the instruction asks for.
+            if self.repeated >= PROFILE_WRITE_MAX_REPEATED_REPLIES:
+                raise ProfileWriteRepeatedError(
+                    "Profile write replies kept repeating written profiles"
+                )
+            self.repeated += 1
+            return False
+        if self.batches >= PROFILE_WRITE_MAX_BATCHES:
+            raise InputBudgetExceededError("Profile write exceeded its batch allowance")
+        # The size is enforced, not only requested. The dropped profiles are
+        # not lost: a reply over the size never ends the write, and the next
+        # request asks for every profile not yet listed.
+        kept = new[: self.size]
+        self.last_dropped = len(new) - len(kept)
+        for profile in kept:
+            self.profiles.append(profile)
+            self.models.append(asdict(provenance or ModelProvenance()))
         self.batches += 1
-        return len(batch) < self.size or added == 0
+        self.repeated = 0
+        # A short reply ends the write as the instruction says, unless it also
+        # repeated a written profile: a model that is not following the list
+        # is not trusted to have run out, so the next page asks again.
+        return len(batch) < self.size and len(new) == len(batch)
 
     def record_turn(
         self, result: ToolLoopResult, *, completed: bool, log_context: str
@@ -206,11 +259,13 @@ class ProfileWriteBatches:
             finished = self.accept(result.structured_output, result.provenance)
             _ops_logger.info(
                 "event=profile_write_batch %s batch=%d returned=%d added=%d "
-                "total=%d size=%d finished=%s",
+                "dropped=%d repeated=%d total=%d size=%d finished=%s",
                 log_context,
                 self.batches,
                 self.last_returned,
                 len(self.profiles) - before,
+                self.last_dropped,
+                self.repeated,
                 len(self.profiles),
                 self.size,
                 finished,
@@ -221,8 +276,11 @@ class ProfileWriteBatches:
             and result.error is not None
             and output_was_truncated(result.error)
         ):
-            # Never resend the cut-off request unchanged: ask for fewer
-            # profiles. One profile that does not fit fails fast here.
+            # Ask for fewer profiles. At a single profile the identical
+            # request is resent: a reasoning model's cut-off is often
+            # transient, and the coordinator refuses it after
+            # MAX_TRUNCATED_REQUEST_DISPATCHES (the capacity verdict every
+            # truncated request gets), as the step budget also bounds it.
             size = self.size
             self.shrink()
             _ops_logger.warning(
@@ -236,10 +294,6 @@ class ProfileWriteBatches:
 
     def shrink(self) -> None:
         """Ask for fewer profiles after a reply cut off by its output limit."""
-        if self.size == 1:
-            raise ProfileWriteTruncatedError(
-                "A single profile does not fit the profile write output limit"
-            )
         self.size = max(1, self.size // 2)
 
     def completion(
