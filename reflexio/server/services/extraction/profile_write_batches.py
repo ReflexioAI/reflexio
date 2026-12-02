@@ -130,12 +130,23 @@ class ProfileWriteBatches:
         )
         if self.profiles:
             written = json.dumps(
-                [profile.get("content") for profile in self.profiles],
+                [
+                    {
+                        "content": profile.get("content"),
+                        "source_span": profile.get("source_span"),
+                        "has_storage_deadline": profile.get("explicit_storage_deadline")
+                        is not None,
+                        "has_forget_quote": profile.get("explicit_forget_quote")
+                        is not None,
+                    }
+                    for profile in self.profiles
+                ],
                 ensure_ascii=False,
             )
             text += (
-                " Earlier replies already returned the profiles whose content "
-                f"is listed here; do not return them again: {written} "
+                " Earlier replies already returned these profiles; do not return "
+                f"them again: {written} Return one again only to add an explicit "
+                "storage deadline or forget quote it lacks. "
                 f"Return the next at most {self.size} profiles that are not "
                 "listed. If none remain, return an empty profiles list."
             )

@@ -195,3 +195,27 @@ def test_a_later_transport_failure_is_not_read_as_truncation():
 def test_step_cap_respects_the_advertised_output_maximum():
     # A MiniMax fallback that advertises 8,192 keeps 8,192.
     assert _provider_default_max_tokens("minimax/MiniMax-M2.5", 16_384) == 8_192
+
+
+def test_a_later_reply_that_fit_is_not_read_as_truncation():
+    """A thinking-off resend that ended with ``stop`` but still failed fit."""
+    try:
+        raise StructuredOutputParseError("cut off", finish_reason="length")
+    except StructuredOutputParseError:
+        try:
+            raise StructuredOutputRepairError(
+                "Structured output repair exhausted",
+                failure_kind="semantic",
+                model="m",
+                finish_reason="stop",
+            )
+        except StructuredOutputRepairError as latest:
+            assert not output_was_truncated(latest)
+
+
+def test_exclusion_list_lets_a_later_page_add_a_storage_instruction():
+    state = ProfileWriteBatches(size=1)
+    state.accept(_reply(0))
+    text = state.request_suffix()[0]["content"]
+    assert '"has_storage_deadline": false' in text
+    assert "only to add an explicit storage deadline or forget quote" in text
