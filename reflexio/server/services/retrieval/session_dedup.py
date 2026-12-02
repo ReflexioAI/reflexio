@@ -23,7 +23,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 # Entity key: (entity_kind, entity_id) with entity_kind one of
-# "profile" | "user_playbook" | "agent_playbook" and entity_id stringified.
+# "profile" | "user_playbook" | "agent_playbook" and entity_id stringified,
+# or ("profile_correction", proposal_id) for a pending profile correction
+# served provisionally under its predecessor's profile_id.
 EntityKey = tuple[str, str]
 
 _MAX_SESSIONS = 1024
