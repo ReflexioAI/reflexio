@@ -14,10 +14,21 @@ having no new rows. The native publisher owns locks, atomic writes, lineage,
 billing and post-commit aggregation. It validates the exact retained reviewed
 plan and original source/historical witnesses before writing. No model
 reconciliation or post-review DocumentExpander runs after this selected method.
-Typed terminal model-contract failures are retained and re-raised, including
-explicit incomplete batches; restarting a worker cannot redraw them as a repair.
-A replayed retained failure parks the window at once (retry-exhausted hold,
-ordinary re-arm) instead of spending its remaining attempts on replays.
+Typed terminal model-contract failures are retained with a draw count. An
+invalid declaration is asked again on later worker turns until the stage has
+returned `MAX_STEP_DRAWS` (3) invalid declarations, while the operation's
+six-call allowance is not spent. Only a saved invalid declaration counts; an
+ask interrupted, suspended or refused by the provider does not, and the
+allowance bounds what asking again can cost. Past either limit the record replays without a model call. Redraws
+share that allowance with later stages; one that spends their calls ends in
+the existing capacity hold, as a first draw needing repairs can. An explicit
+incomplete batch is the model's answer and replays at once. A completed stage
+is restored before any failure record is read. A record saved before draws
+were counted stands for one draw, except the legacy `UNCLASSIFIED_DELIVERY`
+reason (possibly an output cut-off), which is dropped and asked again rather
+than replayed. A replayed
+retained failure parks the window at once (retry-exhausted hold, ordinary
+re-arm) instead of spending its remaining attempts on replays.
 A reply cut off by its output limit is not a method outcome and is never
 retained. Where the stage's route documents a thinking-off request
 (MiniMax-M3, `REASONING_EXHAUSTED_RETRY_MODELS`), the step is first recorded
@@ -222,10 +233,19 @@ another repair cycle on retry.
 
 Malformed/incomplete terminal output and an exhausted six-dispatch allowance
 remain failed operations. The existing window scheduler retries with backoff,
-then parks that cursor after 12 charged window attempts. Cached terminal failure
-receipts never authorize another model draw. Later conversations on the same
+then parks that cursor after 12 charged window attempts; a replayed retained
+failure parks it at once. Later conversations on the same
 user/project/playbook cursor wait behind that parked window; sibling cursors
 retain their ordinary scheduling.
+
+For a native-journal window (`checkpoint.procedural_playbook_v1`, adapter not
+`inline`), rearming after a retained invalid declaration gives it another draw
+while the stage has draws left (`MAX_STEP_DRAWS`) and the allowance is not
+spent; records saved before draws were counted stand for one draw. Rearm such a
+window rather than retiring it. A native window parked on an explicit
+incomplete batch, a stage at its draw bound, or a spent allowance replays again
+on rearm, and an inline (opaque-provider, `ContinuingClient`) window replays
+every retained failure at once: retire those as below.
 
 Use `plan_input_budget_recovery(storage, window_id, action="retire")` in the
 existing input-recovery owner, review its organization/project/window and held
@@ -233,6 +253,6 @@ state, then call `apply_input_budget_recovery(storage, receipt)` with that exact
 receipt under the existing operator authority. A stale receipt must be refused.
 Retirement advances the cursor without learning or billing the failed window;
 it does not manufacture successful output or refund its consumed calls. A later
-window is a distinct operation with its own admission. Rearming alone preserves
-the terminal receipt and spent quota and therefore does not resolve a terminal
-method failure. There is no automatic skip or partial-manual continuation.
+window is a distinct operation with its own admission. Rearming preserves the
+failure record and spent quota, so it resolves only the redrawable case above.
+There is no automatic skip or partial-manual continuation.
