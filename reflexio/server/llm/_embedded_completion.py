@@ -1,5 +1,6 @@
 """Clean process entry point for a replaceable local listener's completion."""
 
+import copy
 import json
 import multiprocessing
 import os
@@ -39,8 +40,10 @@ def capture_embedded_call(params: dict[str, Any], deadline: float) -> bytes:
             if isinstance(models, set)
             and (name.endswith("_models") or name == "model_list_set")
         }
+        # LiteLLM 1.112 types these values as Collection[str] and holds both
+        # lists and sets; copy.copy keeps each value's own type.
         providers = {
-            name: models.copy()
+            name: copy.copy(models)
             for name, models in litellm.models_by_provider.copy().items()
         }
         rows = active.copy()
