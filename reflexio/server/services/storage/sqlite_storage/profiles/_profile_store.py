@@ -22,6 +22,9 @@ from reflexio.server.services.embedding_text import (
     embedding_text,
     profile_semantic_features,
 )
+from reflexio.server.services.offline_tuner.profile.records import (
+    without_provisional_marker,
+)
 from reflexio.server.services.profile.lifecycle_deadlines import profile_version
 from reflexio.server.services.storage.lifecycle_filters import (
     GC_ELIGIBLE_STATUSES,
@@ -279,6 +282,10 @@ class ProfileStoreMixin:
         ]
         rows: list[tuple[UserProfile, LineageContext, str]] = []
         for profile, lineage_context in zip(user_profiles, contexts, strict=True):
+            # A served search marker never reaches the row, its vector or index.
+            profile.custom_features = without_provisional_marker(
+                profile.custom_features
+            )
             subject_ref = self._subject_ref_for_user_id(profile.user_id)
             with self._lock:
                 self._assert_subject_writable_locked(subject_ref)
@@ -410,6 +417,10 @@ class ProfileStoreMixin:
                 != expected_version
             ):
                 return False
+        # A served search marker never reaches the row, its vector or index.
+        new_profile.custom_features = without_provisional_marker(
+            new_profile.custom_features
+        )
         embedding = self._get_embedding(embedding_text(new_profile))
         new_profile.embedding = embedding
         # One scope either way: the row and its queued index writes commit together.

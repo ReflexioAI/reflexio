@@ -113,6 +113,23 @@ class DefaultConfigurator(BaseConfigurator):
             raise TypeError("the offline tuner switch requires local config storage")
         return storage
 
+    def create_storage(self, storage_config: StorageConfig) -> BaseStorage | None:
+        """Create the storage and bind its provisional-profile switch.
+
+        SQLite profile search serves a pending profile-tuner correction only
+        while the offline-tuner switch saved in this configurator's local
+        sidecar is on. Turning the switch off hides unconfirmed corrections on
+        the next search; it never deletes them.
+        """
+        storage = super().create_storage(storage_config)
+        if isinstance(storage, SQLiteStorage) and isinstance(
+            self.config_storage, LocalFileConfigStorage
+        ):
+            storage.profile_tuning_enabled = lambda: (
+                self.get_offline_tuner_config(read_saved=True).enabled
+            )
+        return storage
+
     def get_offline_tuner_config(
         self, *, read_saved: bool = False
     ) -> OfflineTunerConfig:
