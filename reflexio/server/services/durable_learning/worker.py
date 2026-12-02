@@ -345,6 +345,11 @@ class DurableLearningWorker:
             )
         finally:
             _release()
+        if record.outcome == "skipped":
+            # Closed without learning: final, and not retriable as held work.
+            return SelectedLearningResult(
+                "completed", digest, "selected_window_skipped"
+            )
         return SelectedLearningResult(
             "completed" if record.completed else "held",
             digest,

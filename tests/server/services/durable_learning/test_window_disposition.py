@@ -974,3 +974,27 @@ def test_a_skip_refused_by_learning_admission_yields_the_turn(
     assert outcome == "transition_held"
     assert storage.calls == [("yield_extraction_turn", "u1")]
     assert health == [("learning.transition_held", {"kind": "counter"})]
+
+
+def test_a_selected_turn_that_skipped_its_window_reports_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A committed skip is final; reporting it as held would invite a retry."""
+    from types import SimpleNamespace
+
+    from reflexio.server.services.durable_learning import selected_learning
+
+    monkeypatch.setattr(
+        selected_learning,
+        "current_selected_learning",
+        lambda: SimpleNamespace(fingerprint=lambda: "digest"),
+    )
+
+    def skipped_turn(_self: Any, _org: str, _lease: int, record: Any) -> int:
+        record.outcome = "skipped"
+        return 0
+
+    monkeypatch.setattr(DurableLearningWorker, "_turn", skipped_turn)
+    worker = DurableLearningWorker(lambda _org: cast(Any, None))
+    result = worker.run_selected_turn(cast(Any, SimpleNamespace(org_id="org1")))
+    assert (result.status, result.reason) == ("completed", "selected_window_skipped")
