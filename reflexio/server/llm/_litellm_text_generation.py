@@ -45,6 +45,7 @@ from pydantic import BaseModel
 from reflexio.removed_env import reject_removed_env
 from reflexio.server import search_runtime
 from reflexio.server.error_reporting import set_error_tags
+from reflexio.server.exception_detail import exception_detail
 from reflexio.server.llm._azure_transport import normalize_azure_v1_endpoints
 from reflexio.server.llm._litellm_subprocess import (
     _litellm_completion_worker,
@@ -250,7 +251,10 @@ def _provider_default_max_tokens(model: str, floor: int | None) -> int | None:
 
     try:
         advertised = litellm.get_model_info(model).get("max_output_tokens")
-    except Exception:  # unmapped model: no advertised maximum to respect
+    except Exception as exc:  # unmapped model: no advertised maximum to respect
+        logging.getLogger(__name__).debug(
+            "No advertised output maximum: %s", exception_detail(exc)
+        )
         advertised = None
     if type(advertised) is int and advertised > 0:
         floor = min(floor, advertised)
