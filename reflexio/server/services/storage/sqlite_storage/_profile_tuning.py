@@ -434,7 +434,9 @@ def _sender_alive(path: str) -> bool:
             f"{Path(path).as_uri()}?mode=rw", uri=True, timeout=0, isolation_level=None
         )
     except sqlite3.OperationalError:
-        return False  # no file: its sender released it or never took it
+        # Only a missing file says its sender released it or never took it; a
+        # file that exists but cannot be opened is indeterminate, so held.
+        return Path(path).exists()
     try:
         probe.execute("BEGIN EXCLUSIVE")
     except sqlite3.OperationalError as exc:
@@ -900,9 +902,11 @@ class SQLiteProfileTuningMixin:
 
         def finish() -> None:
             stop.set()
-            if renewer is not threading.current_thread():
-                renewer.join()
-            self._release_send_hold(hold)
+            try:
+                if renewer.is_alive() and renewer is not threading.current_thread():
+                    renewer.join()
+            finally:
+                self._release_send_hold(hold)
 
         def retired() -> None:
             with hold.lock:
@@ -1031,6 +1035,8 @@ class SQLiteProfileTuningMixin:
             ):
                 live = True
             else:
+                # The lock is confirmed free: its dead sender left the file.
+                Path(self._sidecar_path(row["lock_token"])).unlink(missing_ok=True)
                 self.conn.execute(
                     "DELETE FROM profile_tuning_send_holds WHERE lock_token = ?",
                     (row["lock_token"],),

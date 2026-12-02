@@ -149,8 +149,10 @@ class ProfileTuningStore(Protocol):
     def release_profile_tuning_reservation(self, selected: ProfileTuningInput) -> bool:
         """Remove a packet's reservation so it can be dispatched again later.
 
-        Only for a provider that clearly refused before answering (a rate
-        limit or an outage): call it only when no model answer was received.
+        Only for a definite refusal before any answer: a rate limit, an
+        overloaded provider, an open breaker or a full local compute cap. A
+        timeout or a server or gateway error (500/502/503/504) may have reached
+        the model and stays terminal. Call it only when no answer was received.
         Atomically removes the packet and its evidence while the packet is
         still ``reserved``; returns False, changing nothing, once it reached
         any other status or no longer exists.

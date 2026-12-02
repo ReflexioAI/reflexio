@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -312,6 +312,17 @@ def test_targets_page_in_creation_order(world: World, storage: SQLiteStorage) ->
     storage.conn.execute(
         "UPDATE profiles SET status = 'archived' WHERE profile_id = 'profile-1'"
     )
+    # Distinct creation times: inserts can share the stored millisecond.
+    for second, profile_id in enumerate(
+        [PROFILE, "profile-0", "profile-1", "profile-2", "ownerless"]
+    ):
+        storage.conn.execute(
+            "UPDATE profiles SET created_at = ? WHERE profile_id = ?",
+            (
+                datetime.fromtimestamp(world.now - 100 + second, UTC).isoformat(),
+                profile_id,
+            ),
+        )
     storage.conn.commit()
     first = storage.page_profile_tuning_targets(now=world.now)
     assert [target.profile_id for target in first] == [
@@ -1140,6 +1151,9 @@ def test_a_dead_senders_lapsed_hold_does_not_block_erasure(
     world: World, storage: SQLiteStorage
 ) -> None:
     """No live lock and a lapsed lease: the clear removes the hold and runs."""
+    # The crashed sender left its unlocked sidecar file behind.
+    left = Path(storage.db_path).parent / ".profile-tuning-send-gone.lock"
+    sqlite3.connect(left).close()
     storage.conn.execute(
         "INSERT INTO profile_tuning_send_holds VALUES (?, ?, ?, ?, ?)",
         (
@@ -1163,7 +1177,32 @@ def test_a_dead_senders_lapsed_hold_does_not_block_erasure(
         ).fetchone()[0]
         == 0
     )
+    assert not left.exists()
     world.erase()
+
+
+def test_an_unopenable_sidecar_keeps_a_lapsed_hold(
+    world: World, storage: SQLiteStorage
+) -> None:
+    """A sidecar that exists but cannot be probed is not proof its sender died."""
+    Path(storage.db_path).parent.joinpath(".profile-tuning-send-stuck.lock").mkdir()
+    storage.conn.execute(
+        "INSERT INTO profile_tuning_send_holds VALUES (?, ?, ?, ?, ?)",
+        (
+            "packet-of-an-unknown-sender",
+            USER,
+            storage.governance_subject_ref_for_user(USER),
+            time.time() - 1,
+            "stuck",
+        ),
+    )
+    storage.conn.commit()
+    with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+        world.erase()
+    storage.conn.rollback()
+    with storage.commit_scope():
+        assert storage._live_send_holds_locked(USER)
+    assert _holds(storage) == 1
 
 
 def test_send_hold_is_released_when_the_scope_exits(
