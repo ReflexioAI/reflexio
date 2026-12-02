@@ -14,6 +14,7 @@ import reflexio.provider_bootstrap  # noqa: F401
 
 # isort: split
 
+import sqlite3
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -115,13 +116,14 @@ def search(
     *,
     user_id: str = USER,
     embedding: list[float] | None = None,
+    top_k: int = 5,
     **request: Any,
 ) -> list[UserProfile]:
     if embedding is None and mode != SearchMode.FTS:
         embedding = _embed(storage, query or "")
     return storage.search_user_profile(
         SearchUserProfileRequest(
-            user_id=user_id, query=query, top_k=5, search_mode=mode, **request
+            user_id=user_id, query=query, top_k=top_k, search_mode=mode, **request
         ),
         query_embedding=embedding,
     )
@@ -131,14 +133,18 @@ def _ids(profiles: list[UserProfile]) -> list[str]:
     return [profile.profile_id for profile in profiles]
 
 
-def assert_served(storage: SQLiteStorage, proposal_id: uuid.UUID) -> None:
+def assert_served(
+    storage: SQLiteStorage, proposal_id: uuid.UUID, fresh_user: int
+) -> None:
     """The correction is served once, in place of the predecessor, in every mode."""
     for mode in MODES:
         results = search(storage, "coffee", mode)
         assert _ids(results) == [PROFILE], mode
         (served,) = results
         assert served.content == "Drinks coffee."
+        # The lineage its confirmed successor will carry: root and citations.
         assert served.generated_from_request_id == "r-fresh"
+        assert served.source_interaction_ids == [fresh_user]
         assert served.custom_features is not None
         assert served.custom_features[PROVISIONAL_PROFILE_FEATURE] == {
             "status": "provisional",
@@ -164,7 +170,7 @@ def test_pending_correction_is_served_in_place_of_its_predecessor(
 ) -> None:
     assert_canonical(storage)
     correction = world.pending(world.load())
-    assert_served(storage, correction.operation_id)
+    assert_served(storage, correction.operation_id, world.fresh_user)
     # A recency listing with neither query text nor vector serves it too.
     (listed,) = search(storage, None)
     assert listed.content == "Drinks coffee."
@@ -337,7 +343,7 @@ def test_switch_off_hides_without_deleting(
         user_id=USER, proposal_id=correction.operation_id
     )
     switch.on = True
-    assert_served(storage, correction.operation_id)
+    assert_served(storage, correction.operation_id, world.fresh_user)
 
 
 @pytest.mark.usefixtures("customer_search")
@@ -364,7 +370,7 @@ def test_internal_reads_see_canonical_profiles_only(
         assert_canonical(storage)
     token = search_runtime._scope.set(search_runtime.SearchScope(http_owned=True))
     try:
-        assert_served(storage, correction.operation_id)
+        assert_served(storage, correction.operation_id, world.fresh_user)
         # A provenance lookup reads stored lineage, never a proposal.
         (canonical,) = search(storage, "tea", generated_from_request_id="r-anchor")
         assert canonical.content == "Drinks tea."
@@ -394,3 +400,87 @@ def test_configurator_binds_the_saved_switch(tmp_path) -> None:
         assert enabled() is False
     finally:
         created.conn.close()
+
+
+@pytest.mark.usefixtures("customer_search")
+def test_a_strong_correction_outranks_a_weak_profile_match(
+    world: SearchWorld, storage: SQLiteStorage
+) -> None:
+    world.add_profile("profile-weak", "Mentions coffee once.", [world.anchor])
+    correction = world.pending(world.load(), content="Drinks black coffee daily.")
+    (first,) = search(storage, "black coffee daily", top_k=1)
+    assert first.profile_id == PROFILE
+    marker = (first.custom_features or {})[PROVISIONAL_PROFILE_FEATURE]
+    assert marker["proposal_id"] == str(correction.operation_id)
+    # Equal coverage keeps the profile index's own order first.
+    (first,) = search(storage, "coffee", top_k=1)
+    assert first.profile_id == "profile-weak"
+
+
+@pytest.mark.usefixtures("customer_search")
+def test_a_commit_between_overlay_and_candidate_reads_is_invisible(
+    world: SearchWorld, storage: SQLiteStorage, tmp_path, monkeypatch
+) -> None:
+    """Another connection changes the predecessor after the overlay is read.
+
+    One read snapshot serves the state before that commit throughout: the
+    correction with the predecessor it was bound to, never the correction on
+    top of a predecessor it was not validated against.
+    """
+    world.pending(world.load())
+    other = SQLiteStorage(org_id=storage.org_id, db_path=storage.db_path)
+    read_overlay = storage._servable_profile_tunings
+
+    def overlay_then_commit(user_id: str, *, now: int):
+        served = read_overlay(user_id, now=now)
+        other.conn.execute(
+            "UPDATE profiles SET tags = '[\"edited\"]' WHERE profile_id = ?",
+            (PROFILE,),
+        )
+        other.conn.commit()
+        return served
+
+    monkeypatch.setattr(storage, "_servable_profile_tunings", overlay_then_commit)
+    try:
+        for mode in MODES:
+            other.conn.execute("UPDATE profiles SET tags = NULL")
+            other.conn.commit()
+            (served,) = search(storage, "coffee", mode)
+            assert served.content == "Drinks coffee."
+            assert not served.tags, mode
+    finally:
+        other.conn.close()
+    # Once committed, the change is seen: the correction is no longer served.
+    monkeypatch.undo()
+    assert search(storage, "coffee") == []
+
+
+@pytest.mark.usefixtures("customer_search")
+def test_many_corrections_bind_one_parameter(
+    world: SearchWorld, storage: SQLiteStorage
+) -> None:
+    world.add_profile("profile-c", "Drinks tea at night.", [world.anchor])
+    world.pending(world.load())
+    second = storage.load_profile_tuning_input(
+        user_id=USER, profile_id="profile-c", now=world.now
+    )
+    assert second is not None
+    world.pending(second, content="Drinks coffee at night.")
+    # FTS query, expiry, user, the served set and the limit: five, at most.
+    storage.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
+    results = search(storage, "coffee")
+    assert sorted(_ids(results)) == [PROFILE, "profile-c"]
+
+
+def test_validating_corrections_honors_the_search_deadline(
+    world: SearchWorld, storage: SQLiteStorage
+) -> None:
+    world.pending(world.load())
+    expired = search_runtime.SearchScope(http_owned=True)
+    expired.cancelled = True
+    token = search_runtime._scope.set(expired)
+    try:
+        with pytest.raises(search_runtime.SearchDeadlineError):
+            storage._servable_profile_tunings(USER, now=world.now)
+    finally:
+        search_runtime._scope.reset(token)

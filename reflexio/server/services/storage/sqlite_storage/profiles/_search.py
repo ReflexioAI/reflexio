@@ -8,7 +8,8 @@ used by both this bucket and ProfileStore) and is imported here.
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,6 +43,7 @@ from .._base import (
     _true_rrf_merge,
     _unicode_lexical_candidate_limit,
     _unicode_lexical_fts_query,
+    _unicode_lexical_score,
     _uses_unicode_lexical_fallback,
     _vector_rank_rows,
 )
@@ -71,6 +73,8 @@ class ProfileSearchMixin:
     _fetchall: Any
     _lock: Any
     _servable_profile_tunings: Any
+    _has_pending_profile_tuning: Any
+    conn: Any
     embedding_model_name: str
     #: The offline-tuner switch, installed by the configurator that built this
     #: storage. None (no configurator switch) never serves a provisional profile.
@@ -270,14 +274,18 @@ class ProfileSearchMixin:
             conditions=conditions,
             params=params,
         )
-        if not self._provisional_profile_overlays(req, current_ts):
+        if not (
+            req.user_id
+            and self._serves_provisional_profiles(req)
+            and self._has_pending_profile_tuning(req.user_id)
+        ):
             rows = self._ranked_profile_rows(search, {})
         else:
-            # Re-read the overlay under the connection lock and keep it until
-            # every candidate is read, so a rejection, profile change or
-            # erasure commits wholly before or wholly after this search.
-            with self._lock:
-                overlays = self._provisional_profile_overlays(req, current_ts)
+            # One read snapshot for the overlay and every candidate: a
+            # rejection, profile change or erasure committed by any connection
+            # is seen by all of these reads or by none of them.
+            with self._read_snapshot():
+                overlays = self._servable_profile_tunings(req.user_id, now=current_ts)
                 rows = self._ranked_profile_rows(search, overlays)
 
         profiles = [_row_to_profile(r) for r in rows]
@@ -295,10 +303,8 @@ class ProfileSearchMixin:
                 break
         return filtered
 
-    def _provisional_profile_overlays(
-        self, req: SearchUserProfileRequest, now: int
-    ) -> dict[str, ServableProfileTuning]:
-        """Pending tuner corrections this search serves, keyed by profile ID.
+    def _serves_provisional_profiles(self, req: SearchUserProfileRequest) -> bool:
+        """Whether this search may serve pending tuner corrections.
 
         Only customer retrieval for one explicit user serves a provisional
         correction: a search inside an HTTP search request, while the
@@ -309,23 +315,38 @@ class ProfileSearchMixin:
         """
         enabled = self.profile_tuning_enabled
         if not req.user_id or req.generated_from_request_id or enabled is None:
-            return {}
+            return False
         scope = search_runtime.current()
         while scope is not None and not scope.http_owned:
             scope = scope.parent_scope
         if scope is None:
-            return {}
+            return False
         try:
-            switched_on = enabled()
+            return enabled() is True
         except Exception:  # noqa: BLE001 - an unknown switch serves canonical only
             logger.warning(
                 "Offline tuner switch unavailable; serving canonical profiles only",
                 exc_info=True,
             )
-            return {}
-        if not switched_on:
-            return {}
-        return self._servable_profile_tunings(req.user_id, now=now)
+            return False
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[None]:
+        """Hold the connection and one read transaction until the block exits.
+
+        Under WAL the snapshot is taken at the first read, so a commit on
+        another connection after it is invisible to every read in the block.
+        Inside an open transaction, that transaction already is the snapshot.
+        """
+        with self._lock:
+            if self.conn.in_transaction:
+                yield
+                return
+            self.conn.execute("BEGIN")
+            try:
+                yield
+            finally:
+                self.conn.rollback()
 
     def _ranked_profile_rows(  # noqa: C901
         self,
@@ -337,8 +358,9 @@ class ProfileSearchMixin:
         An overlaid profile is ranked on its corrected content and embedding
         only: its predecessor's text is excluded from the lexical legs and its
         vector is replaced before cosine ranking. The pending content index is
-        a separate FTS table, so its lexical hits are fused with the profile
-        hits by rank (RRF), the same way the Unicode fallback leg is.
+        a separate FTS table whose BM25 scores are not comparable with the
+        profile index's, so its hits are placed among the profile hits by
+        query-term coverage, keeping the profile hits' BM25 order.
         """
         req = search.req
         mode = search.mode
@@ -354,17 +376,16 @@ class ProfileSearchMixin:
             return [_serve_overlay(row, overlays) for row in rows]
 
         # The predecessor's own text must not match while its correction is served.
+        # One JSON parameter, however many corrections are served.
         lexical_where = where_clause
         lexical_params: list[object] = list(params)
         if overlays:
-            lexical_where += (
-                f" AND p.profile_id NOT IN ({','.join('?' for _ in overlays)})"
-            )
-            lexical_params.extend(overlays)
-        pending_ids = [item.proposal_id for item in overlays.values()]
+            lexical_where += " AND p.profile_id NOT IN (SELECT value FROM json_each(?))"
+            lexical_params.append(json.dumps(list(overlays)))
+        pending_ids = json.dumps([item.proposal_id for item in overlays.values()])
         pending_where = (
-            f"a.status = 'pending' AND a.operation_id IN "
-            f"({','.join('?' for _ in pending_ids)}) AND {where_clause}"
+            "a.status = 'pending' AND a.operation_id IN "
+            f"(SELECT value FROM json_each(?)) AND {where_clause}"
         )
 
         # Pure vector search: fetch all candidates, rank by cosine similarity
@@ -407,10 +428,10 @@ class ProfileSearchMixin:
                               ORDER BY bm25(profile_tuning_pending_fts)
                               LIMIT ?"""
                 pending_rows = self._fetchall(
-                    pending_sql, (fts_query, *pending_ids, *params, overfetch)
+                    pending_sql, (fts_query, pending_ids, *params, overfetch)
                 )
-                fts_rows = _true_rrf_merge(
-                    fts_rows, overlay(pending_rows), "profile_id", overfetch
+                fts_rows = _merge_by_coverage(
+                    fts_rows, overlay(pending_rows), query, overfetch
                 )
             if _uses_unicode_lexical_fallback(query):
                 unicode_sql = f"""SELECT p.* FROM profiles_unicode_fts uf
@@ -438,7 +459,7 @@ class ProfileSearchMixin:
                     unicode_candidates += overlay(
                         self._fetchall(
                             pending_unicode_sql,
-                            (unicode_query, *pending_ids, *params, unicode_limit),
+                            (unicode_query, pending_ids, *params, unicode_limit),
                         )
                     )
                 unicode_rows = _rank_unicode_lexical_rows(
@@ -515,9 +536,10 @@ def _serve_overlay(row: Any, overlays: dict[str, ServableProfileTuning]) -> Any:
     """Return ``row``, or its pending correction served in its place.
 
     The correction keeps the predecessor's identity, filters, lifecycle and
-    access state, and replaces the content, embedding and lineage root. The
-    predecessor's span and expansion describe the old text, so they are not
-    served. ``custom_features`` gains the provisional marker. Idempotent.
+    access state, and replaces the content, embedding and lineage (root
+    request and cited interactions, as its confirmed successor will carry).
+    The predecessor's span and expansion describe the old text, so they are
+    not served. ``custom_features`` gains the provisional marker. Idempotent.
     """
     served = overlays.get(row["profile_id"])
     if served is None:
@@ -528,6 +550,7 @@ def _serve_overlay(row: Any, overlays: dict[str, ServableProfileTuning]) -> Any:
         content=served.content,
         embedding=served.embedding,
         generated_from_request_id=served.root_request_id,
+        source_interaction_ids=json.dumps(list(served.source_interaction_ids)),
         source_span=None,
         expanded_terms=None,
         custom_features=json.dumps(
@@ -540,3 +563,34 @@ def _serve_overlay(row: Any, overlays: dict[str, ServableProfileTuning]) -> Any:
         ),
     )
     return values
+
+
+def _merge_by_coverage(
+    profile_rows: list[Any], pending_rows: list[Any], query: str, limit: int
+) -> list[Any]:
+    """Place pending-index hits among profile-index hits by query-term coverage.
+
+    BM25 from two FTS tables is not comparable (the pending table's corpus is
+    a handful of proposals), and a rank fusion would tie the best hit of each
+    and always keep the profile hit first. Profile hits keep their BM25 order;
+    each pending hit, best coverage first, goes before the first profile hit
+    whose coverage is strictly lower.
+    """
+
+    def coverage(row: Any) -> float:
+        return _unicode_lexical_score(row["content"], query)
+
+    pending = {row["profile_id"] for row in pending_rows}
+    merged = list(profile_rows)
+    for row in sorted(pending_rows, key=coverage, reverse=True):
+        score = coverage(row)
+        position = next(
+            (
+                index
+                for index, other in enumerate(merged)
+                if other["profile_id"] not in pending and coverage(other) < score
+            ),
+            len(merged),
+        )
+        merged.insert(position, row)
+    return merged[:limit]
