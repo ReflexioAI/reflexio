@@ -189,7 +189,15 @@ def pytest_runtest_makereport_group_witness(item, call):
         "SCRATCH_CONTROL": mode,
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
     }
-    for key in ("MUTANT_UNDER_TEST", "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"):
+    # PYTEST_DEBUG_TEMPROOT outranks TMPDIR for pytest's basetemp, so an
+    # inherited value would move the scratch this test inspects elsewhere.
+    for key in (
+        "MUTANT_UNDER_TEST",
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTHONPATH",
+        "PYTEST_DEBUG_TEMPROOT",
+    ):
         env.pop(key, None)
     if mode == "normal":
         executable = sys.executable
