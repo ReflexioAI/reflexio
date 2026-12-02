@@ -248,8 +248,10 @@ def test_native_journal_retains_exhausted_batch_json_after_bounded_redraws():
         lambda rows: rows,
         lambda _value: None,
     )
-    # Each draw is one call plus its single structural repair.
-    for draw in range(1, native.MAX_STEP_DRAWS + 1):
+    # Each draw is one call plus its single structural repair. After two draws
+    # (four calls) a third would leave maintain and review no call of the six,
+    # so the source failure replays instead.
+    for draw in (1, 2):
         with pytest.raises(ContractError, match="Malformed procedural batch JSON"):
             journal.ask(*options)
         assert client.generate_chat_response_with_provenance.call_count == 2 * draw
@@ -258,6 +260,5 @@ def test_native_journal_retains_exhausted_batch_json_after_bounded_redraws():
         assert "broken-json" not in json.dumps(failed)
     with pytest.raises(ContractError, match="Retained procedural method failure"):
         journal.ask(*options)
-    calls = 2 * native.MAX_STEP_DRAWS
-    assert client.generate_chat_response_with_provenance.call_count == calls
-    assert delegate.physical_calls == calls
+    assert client.generate_chat_response_with_provenance.call_count == 4
+    assert delegate.physical_calls == 4

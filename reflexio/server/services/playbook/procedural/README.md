@@ -16,9 +16,13 @@ plan and original source/historical witnesses before writing. No model
 reconciliation or post-review DocumentExpander runs after this selected method.
 Typed terminal model-contract failures are retained with a draw count. An
 invalid declaration is asked again on later worker turns until the stage has
-had `MAX_STEP_DRAWS` (3) model calls in total, or until the operation's
-six-call allowance cannot pay for another, then replayed without a model
-call; an explicit incomplete batch is the model's answer and replays at once.
+been asked `MAX_STEP_DRAWS` (3) times in total, each ask being a call plus at
+most one structural repair. A redraw also needs room in the operation's
+six-call allowance for itself (two calls) and one call per later stage, so it
+cannot by itself leave a later stage with nothing. Past either limit the record
+replays without a model call. An explicit incomplete batch is the model's
+answer and replays at once. A completed stage is restored before any failure
+record is read.
 A record saved before draws were counted stands for one draw. A replayed
 retained failure parks the window at once (retry-exhausted hold, ordinary
 re-arm) instead of spending its remaining attempts on replays.

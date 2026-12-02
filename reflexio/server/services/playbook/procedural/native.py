@@ -49,11 +49,17 @@ from .models import ContractError, Input, Maintenance, Observation, Review, Sour
 
 KEY = "procedural_playbook_v1"
 PREPARATION_VERSION = 5
-# Model calls ("draws") a stage gets in total, across worker turns, before its
+# Times ("draws") a stage is asked in total, across worker turns, before its
 # saved invalid declaration is replayed as the method outcome. One bad answer
 # is usually a one-off, so a later turn asks again; the bound keeps a stage the
 # model cannot answer from spending attempts forever.
 MAX_STEP_DRAWS = 3
+# A redraw is one call plus at most one structural repair.
+REDRAW_CALLS = 2
+# Stages run once each in this order. A redraw leaves one call of the
+# operation's allowance for every stage after it, so redrawing an early stage
+# cannot by itself leave a later stage with nothing.
+STAGES_AFTER = {"source": 2, "maintain": 1, "review": 0}
 
 
 class ProceduralOutput(BaseModel):
@@ -294,20 +300,27 @@ class JournalClient:
         self.coordinator.validate_current_parent()
         from .transport import MAX_CALLS, retained_failure
 
+        # A completed stage wins over a failure record left by a redraw that
+        # succeeded just before its worker stopped.
+        saved = self.coordinator.completed_step(key)
         failed = self.coordinator.checkpoint[KEY].get("failed_steps", {}).get(key)
         # A record saved before draws were counted stands for one draw.
         draws = 0 if failed is None else failed.get("draws", 1)
+        used = max(self.delegate.calls, self.delegate.physical_calls)
         # The model's own "incomplete" declaration is an answer, not a slip, so
         # it replays at once; any other invalid declaration after the bound, or
-        # once the operation's call allowance cannot pay for another draw (the
+        # once the allowance cannot pay for a redraw and the later stages (the
         # failure is still the model's, not a capacity hold).
-        if failed is not None and (
-            failed["error_type"] == "IncompleteBatchError"
-            or draws >= MAX_STEP_DRAWS
-            or max(self.delegate.calls, self.delegate.physical_calls) >= MAX_CALLS
+        if (
+            saved is None
+            and failed is not None
+            and (
+                failed["error_type"] == "IncompleteBatchError"
+                or draws >= MAX_STEP_DRAWS
+                or used + REDRAW_CALLS + STAGES_AFTER[stage] > MAX_CALLS
+            )
         ):
             raise retained_failure(failed["error_type"], failed["reason"])
-        saved = self.coordinator.completed_step(key)
         if saved is None:
             exhausted = self.coordinator.checkpoint[KEY].get(
                 "reasoning_exhausted_steps", []

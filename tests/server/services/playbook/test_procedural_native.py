@@ -564,6 +564,74 @@ def test_a_spent_call_allowance_replays_the_failure_instead_of_holding():
     assert delegate.ask.call_count == 1
 
 
+def test_a_source_redraw_keeps_one_call_for_each_later_stage():
+    from reflexio.server.llm._litellm_types import RetainedMethodFailureError
+    from reflexio.server.services.playbook.procedural.models import ContractError
+    from reflexio.server.services.playbook.procedural.transport import MAX_CALLS
+
+    coordinator, delegate, data, _ = journal_fixture()
+    delegate.ask.side_effect = ContractError("Invalid declaration")
+    journal = native.JournalClient(
+        coordinator, delegate, data, {1: ["Require approval."]}
+    )
+    with pytest.raises(ContractError):
+        journal.ask(*_source_options())
+    # Exactly enough for a redraw plus one call each for maintain and review.
+    delegate.physical_calls = MAX_CALLS - native.REDRAW_CALLS - 2
+    with pytest.raises(ContractError) as fresh:
+        journal.ask(*_source_options())
+    assert not isinstance(fresh.value, RetainedMethodFailureError)
+    # One call fewer: the redraw would eat a later stage's call, so it replays.
+    delegate.physical_calls += 1
+    with pytest.raises(ContractError) as replay:
+        journal.ask(*_source_options())
+    assert isinstance(replay.value, RetainedMethodFailureError)
+    assert delegate.ask.call_count == 2
+
+
+def test_a_completed_stage_wins_over_a_leftover_failure_record():
+    coordinator, delegate, data, _ = journal_fixture()
+    journal = native.JournalClient(
+        coordinator, delegate, data, {1: ["Require approval."]}
+    )
+    journal.ask(*_source_options())
+    # A worker that stopped after saving the redraw's result but before
+    # clearing its failure record leaves both behind; even a record at the
+    # bound must not replay over the completed stage.
+    seeded = coordinator.checkpoint
+    seeded[native.KEY]["failed_steps"] = {
+        _source_key(coordinator, delegate): {
+            "stage": "source",
+            "error_type": "ContractError",
+            "reason": "old",
+            "draws": native.MAX_STEP_DRAWS,
+        }
+    }
+    coordinator.save_checkpoint(seeded)
+    journal.ask(*_source_options())
+    assert delegate.ask.call_count == 1
+
+
+def _source_key(coordinator: Any, delegate: Any) -> str:
+    """The step key JournalClient.ask derives for _source_options()."""
+    return coordinator.step_key(
+        "procedural-source",
+        {
+            "version": workflow.VERSION,
+            "prompt": "reader prompt",
+            "body": {},
+            "models": {
+                name: model.model_json_schema()
+                for name, model in observation_models().items()
+            },
+            "evidence_choices": None,
+            "profiles": delegate.profiles,
+            "model_ladders": delegate.model_ladders,
+            "request_contracts": delegate.request_contracts,
+        },
+    )
+
+
 def test_a_redraw_that_succeeds_clears_the_failure_record():
     from reflexio.server.services.playbook.procedural.models import ContractError
 
@@ -621,22 +689,7 @@ def test_a_failure_saved_before_draws_were_counted_stands_for_one_draw():
     journal = native.JournalClient(
         coordinator, delegate, data, {1: ["Require approval."]}
     )
-    key = coordinator.step_key(
-        "procedural-source",
-        {
-            "version": workflow.VERSION,
-            "prompt": "reader prompt",
-            "body": {},
-            "models": {
-                name: model.model_json_schema()
-                for name, model in observation_models().items()
-            },
-            "evidence_choices": None,
-            "profiles": delegate.profiles,
-            "model_ladders": delegate.model_ladders,
-            "request_contracts": delegate.request_contracts,
-        },
-    )
+    key = _source_key(coordinator, delegate)
     # The shape every record had before draws were counted (production holds
     # windows parked on such records).
     seeded = coordinator.checkpoint
