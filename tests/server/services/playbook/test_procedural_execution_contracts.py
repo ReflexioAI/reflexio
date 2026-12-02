@@ -249,8 +249,8 @@ def test_native_journal_retains_exhausted_batch_json_after_bounded_redraws():
         lambda _value: None,
     )
     # Each draw is one call plus its single structural repair. After two draws
-    # (four calls) a third would leave maintain and review no call of the six,
-    # so the source failure replays instead.
+    # (four calls) a third source call would leave one call of the six for
+    # maintain and review together, so the source failure replays instead.
     for draw in (1, 2):
         with pytest.raises(ContractError, match="Malformed procedural batch JSON"):
             journal.ask(*options)

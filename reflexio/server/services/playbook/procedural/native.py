@@ -54,11 +54,11 @@ PREPARATION_VERSION = 5
 # is usually a one-off, so a later turn asks again; the bound keeps a stage the
 # model cannot answer from spending attempts forever.
 MAX_STEP_DRAWS = 3
-# A redraw is one call plus at most one structural repair.
-REDRAW_CALLS = 2
-# Stages run once each in this order. A redraw leaves one call of the
-# operation's allowance for every stage after it, so redrawing an early stage
-# cannot by itself leave a later stage with nothing.
+# Stages run once each in this order. A redraw is admitted only while the
+# operation's call allowance holds a call for it and one for every stage after
+# it. Like a first draw, a redraw that then needs a resend or a structural
+# repair can still spend a later stage's call; that ends in the existing
+# capacity hold, never in a lost answer.
 STAGES_AFTER = {"source": 2, "maintain": 1, "review": 0}
 
 
@@ -309,15 +309,15 @@ class JournalClient:
         used = max(self.delegate.calls, self.delegate.physical_calls)
         # The model's own "incomplete" declaration is an answer, not a slip, so
         # it replays at once; any other invalid declaration after the bound, or
-        # once the allowance cannot pay for a redraw and the later stages (the
-        # failure is still the model's, not a capacity hold).
+        # once the allowance cannot hold a call for this stage and each later
+        # one (the failure is still the model's, not a capacity hold).
         if (
             saved is None
             and failed is not None
             and (
                 failed["error_type"] == "IncompleteBatchError"
                 or draws >= MAX_STEP_DRAWS
-                or used + REDRAW_CALLS + STAGES_AFTER[stage] > MAX_CALLS
+                or used + 1 + STAGES_AFTER[stage] > MAX_CALLS
             )
         ):
             raise retained_failure(failed["error_type"], failed["reason"])

@@ -576,8 +576,8 @@ def test_a_source_redraw_keeps_one_call_for_each_later_stage():
     )
     with pytest.raises(ContractError):
         journal.ask(*_source_options())
-    # Exactly enough for a redraw plus one call each for maintain and review.
-    delegate.physical_calls = MAX_CALLS - native.REDRAW_CALLS - 2
+    # Exactly one call for the redraw and one each for maintain and review.
+    delegate.physical_calls = MAX_CALLS - 1 - 2
     with pytest.raises(ContractError) as fresh:
         journal.ask(*_source_options())
     assert not isinstance(fresh.value, RetainedMethodFailureError)
