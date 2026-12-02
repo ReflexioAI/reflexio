@@ -20,7 +20,11 @@ from reflexio.server.llm.providers.embedding_service_provider import (
 )
 from reflexio.server.services.local_offline_tuner import runner
 from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
-from reflexio.server.services.offline_tuner.open_world_records import SweepQueueEntry
+from reflexio.server.services.offline_tuner.open_world_records import (
+    RATE_LIMIT_RETRY_COOLDOWN_SECONDS,
+    RETRY_ELIGIBLE_OUTCOME,
+    SweepQueueEntry,
+)
 from tests.server.services.local_offline_tuner.support import (
     fake_dispatch,
     host_cli,
@@ -271,6 +275,57 @@ def test_switching_off_mid_run_stops_the_next_model_call(
     job = cli_context.storage.get_playbook_optimization_job(tick.job_id)
     assert job.status == "failed"
     assert json.loads(sidecar.read_text()) == {"enabled": False}
+
+
+@pytest.mark.parametrize("cause", ["switch_off", "stop", "switched_back_on"])
+def test_a_switch_off_or_stop_before_the_first_call_keeps_the_playbook(
+    cli_context: Any, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """Frozen, then switched off or stopped before any model call.
+
+    Nothing was asked, so the day is not spent: the record is retry-eligible,
+    like a rate limit, and the playbook is offered again after the cooldown.
+    """
+    playbook_id = seed_served_playbook(cli_context.storage)
+    dispatched = fake_dispatch(
+        monkeypatch, model="local-cli/claude-code", provider="local-cli", now=0
+    )
+    # Mid-day, so the cooldown below cannot cross a UTC day boundary.
+    now = [float(int(time.time()) // 86_400 * 86_400 + 43_200)]
+    cli_context.storage._sweep_progress_clock = lambda: now[0]  # noqa: SLF001
+    start = runner.begin_local_playbook_attempt(cli_context)
+    assert start.attempt is not None
+    stopping = cause == "stop"
+    if cause != "stop":
+        cli_context.configurator.set_offline_tuner_config(
+            OfflineTunerConfig(enabled=False)
+        )
+    if cause == "switched_back_on":
+        # On again before the attempt ends: the refusal itself is what counts.
+        real_label = runner.outcome_label
+
+        def label_after_switching_on(result: Any) -> str:
+            cli_context.configurator.set_offline_tuner_config(
+                OfflineTunerConfig(enabled=True)
+            )
+            return real_label(result)
+
+        monkeypatch.setattr(runner, "outcome_label", label_after_switching_on)
+
+    label = runner.finish_local_playbook_attempt(
+        start.attempt, stop_requested=lambda: stopping
+    )
+
+    assert dispatched == [], "a model call was made"
+    assert label == RETRY_ELIGIBLE_OUTCOME
+    assert _progress(cli_context) == [(playbook_id, RETRY_ELIGIBLE_OUTCOME)]
+
+    cli_context.configurator.set_offline_tuner_config(OfflineTunerConfig(enabled=True))
+    now[0] += RATE_LIMIT_RETRY_COOLDOWN_SECONDS + 1
+    queue = cli_context.storage.list_open_world_playbooks_without_progress(
+        limit=10, window_seconds=None
+    )
+    assert [entry.playbook_id for entry in queue] == [playbook_id]
 
 
 def test_ineligible_evidence_spends_the_turn_and_names_the_reason(

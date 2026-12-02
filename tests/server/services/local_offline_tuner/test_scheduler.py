@@ -253,8 +253,11 @@ def test_storage_without_the_retention_hook_reclaims_nothing() -> None:
     assert scheduler.retain_local_tuner_history(object(), now=NOW) == 0
 
 
-def test_the_default_steps_start_with_the_playbook_tuner() -> None:
-    assert [step.name for step in scheduler.LOCAL_TUNER_STEPS] == ["playbook"]
+def test_the_default_steps_are_the_playbook_then_the_profile_tuner() -> None:
+    assert [step.name for step in scheduler.LOCAL_TUNER_STEPS] == [
+        "playbook",
+        "profile",
+    ]
 
 
 def test_each_step_receives_the_schedulers_stop_signal() -> None:
@@ -282,7 +285,7 @@ def test_the_playbook_step_lets_the_runner_read_the_freeze_clock(
 
     clock = lambda: float(NOW)  # noqa: E731
 
-    (playbook,) = scheduler.LOCAL_TUNER_STEPS
+    playbook, _profile = scheduler.LOCAL_TUNER_STEPS
     playbook.run(_context(), stop, clock)
 
     # No instant from the tick: the freeze samples its own clock after the
@@ -401,3 +404,46 @@ def test_the_hooks_own_reads_spend_the_calls_allowance() -> None:
 
     assert dispatched == []
     assert gates.ledger().calls == {}
+
+
+def test_the_profile_step_runs_scheduled_turns_with_the_ticks_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from reflexio.server.services.local_offline_tuner import profile_step
+
+    seen: list[dict[str, Any]] = []
+
+    def run_once(context: Any, **kwargs: Any) -> runner.LocalTunerTickResult:
+        seen.append(kwargs)
+        return EMPTY
+
+    monkeypatch.setattr(profile_step, "run_local_profile_tuner_once", run_once)
+    stop = lambda: False  # noqa: E731
+    clock = lambda: float(NOW)  # noqa: E731
+
+    _playbook, profile = scheduler.LOCAL_TUNER_STEPS
+    profile.run(_context(), stop, clock)
+
+    # A scheduled turn: the idle-user gate applies, on the tick's clock.
+    assert profile.name == profile_step.PROFILE_TUNER
+    assert profile.backlog is profile_step.profile_backlog
+    assert seen == [{"require_idle": True, "stop_requested": stop, "clock": clock}]
+
+
+def test_a_failing_backlog_read_does_not_keep_the_other_tuner_from_its_turn() -> None:
+    playbook = _Step("playbook", EMPTY)
+    profile = _Step("profile", EMPTY)
+    steps = [playbook.step(), profile.step()]
+
+    def broken(_context: Any) -> int:
+        raise RuntimeError("profile evidence read failed")
+
+    steps[1] = scheduler.LocalTunerStep(
+        name="profile", run=steps[1].run, backlog=broken
+    )
+    tick = scheduler.LocalOfflineTunerScheduler(
+        org_id="local", context_provider=_context, steps=steps, clock=lambda: NOW
+    ).tick()
+
+    assert tick.failed == ()
+    assert [name for name, _ in tick.steps] == ["playbook", "profile"]

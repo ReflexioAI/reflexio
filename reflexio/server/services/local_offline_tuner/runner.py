@@ -126,7 +126,7 @@ _REFUSAL_MESSAGES: dict[str, str] = {
     "offline_tuner_disabled": "Offline tuning is switched off.",
     "attempt_already_running": "A tuning attempt is already running.",
     "needs_embeddings": (
-        "Playbook tuning needs a working embedding provider, and none is "
+        "Tuning needs a working embedding provider, and none is "
         "serving. Configure or start embeddings, then run again."
     ),
     "tuner_not_composed": (
@@ -625,8 +625,16 @@ def _dispatch_only_while_enabled(
     storage: Any,
     gates: LocalTunerGates,
     stop_requested: Callable[[], bool] | None = None,
+    *,
+    tuner: str = PLAYBOOK_TUNER,
+    still_sendable: Callable[[], None] | None = None,
 ) -> Callable[[dict[str, Any], float, Callable[[], Any]], Any]:
     """A completion hook that re-reads the switch and authority per dispatch.
+
+    ``tuner`` is the name the gates charge the call to; every local tuner's
+    calls go through this one hook. ``still_sendable`` is the caller's own
+    pre-send check (raises to refuse); it runs with the others, so also last,
+    after the slow allowance read and the call-lock wait.
 
     It never alters the request: it either refuses before the provider is
     reached or calls the unchanged dispatch. Refused when the caller is
@@ -649,6 +657,8 @@ def _dispatch_only_while_enabled(
             raise ProviderRequestGuardError(
                 "dataset learning is held; the model call was not made"
             )
+        if still_sendable is not None:
+            still_sendable()
 
     def hook(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
@@ -661,7 +671,7 @@ def _dispatch_only_while_enabled(
         # gates does I/O, and a change while they ran must still keep this
         # call from starting.
         return gates.dispatch(
-            PLAYBOOK_TUNER,
+            tuner,
             params,
             hard_timeout,
             dispatch,
@@ -671,6 +681,15 @@ def _dispatch_only_while_enabled(
         )
 
     return hook
+
+
+def _stopped_or_switched_off(
+    configurator: OfflineTunerSwitchConfigurator,
+    stop_requested: Callable[[], bool] | None,
+) -> bool:
+    if stop_requested is not None and stop_requested():
+        return True
+    return not configurator.get_offline_tuner_config(read_saved=True).enabled
 
 
 def outcome_label(result: driver.OpenWorldAttemptResult) -> str:
@@ -718,12 +737,38 @@ def finish_local_playbook_attempt(
     Returns:
         str: The outcome label recorded for this attempt.
     """
+    hook = _dispatch_only_while_enabled(
+        attempt.configurator, attempt.storage, attempt.gates, stop_requested
+    )
+    sent: list[bool] = []
+    # Read when the hook refuses an unsent call, not when the attempt ends:
+    # the switch may be back on by then, or go off after another failure.
+    withheld: list[bool] = []
+
+    def recording_hook(
+        params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
+    ) -> Any:
+        def send() -> Any:
+            sent.append(True)
+            return dispatch()
+
+        def send_within(seconds: float) -> Any:
+            sent.append(True)
+            within = getattr(dispatch, "within", None)
+            return within(seconds) if callable(within) else dispatch()
+
+        send.within = send_within  # type: ignore[attr-defined]
+        try:
+            return hook(params, hard_timeout, send)
+        except BaseException:
+            if not sent and _stopped_or_switched_off(
+                attempt.configurator, stop_requested
+            ):
+                withheld.append(True)
+            raise
+
     try:
-        with completion_io_scope(
-            _dispatch_only_while_enabled(
-                attempt.configurator, attempt.storage, attempt.gates, stop_requested
-            )
-        ):
+        with completion_io_scope(recording_hook):
             result = driver.complete_open_world_attempt(
                 pipeline=attempt.pipeline,
                 storage=attempt.storage,
@@ -741,6 +786,10 @@ def finish_local_playbook_attempt(
         )
         raise
     label = outcome_label(result)
+    if result.decision is None and withheld and not sent:
+        # Switched off or stopping before the first model call: no model was
+        # asked, so the playbook stays eligible, as after a rate limit.
+        label = RETRY_ELIGIBLE_OUTCOME
     _record(
         org_id=attempt.org_id,
         storage=attempt.storage,

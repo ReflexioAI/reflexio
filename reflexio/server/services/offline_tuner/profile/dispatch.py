@@ -22,6 +22,8 @@ Call sequence for one selected input:
    A completion hook re-reads the saved switch and the stop flag immediately
    before the provider is reached and refuses a second physical call, so a
    parse retry or corrective turn is never sent. It never alters the request.
+   A switch or stop it finds there asked no model, so the reservation is
+   released (as for a refusal in step 5) and the input is tried again later.
 4. Parse the reply strictly (``parse_profile_tuning_reply``), validate it with
    the method's own prepared object, then apply two checks the method leaves
    to its host: a repair cites only the input's user messages, and it changes
@@ -39,6 +41,14 @@ Call sequence for one selected input:
    server error or an "unavailable" (LiteLLM reports some upstream 500s as
    503) may have reached the model, and a failure after an answer
    arrived did, so those stay ``failed``.
+
+A host that meters model calls passes ``call_gate``: the one physical call is
+handed to it instead of being sent directly, and it either sends it or refuses
+before the provider is reached. A gate refusal sends nothing, so it releases
+the reservation the same way a definite provider refusal does, and the input is
+tried again once the gate opens. A host that hands a decided answer onward
+(a publisher) passes ``settle``; it settles every decided answer in place of
+``finish_profile_tuning``, which still settles every failure.
 
 The request messages are the method's request, unchanged: the prompt followed
 by the decision JSON schema as the system message, and the payload as the user
@@ -62,7 +72,7 @@ from typing import Any, Literal, Protocol
 from reflexio.models.api_schema.domain.entities import UserProfile
 from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm._litellm_types import ModelProvenance
-from reflexio.server.llm.completion_io import completion_io_scope
+from reflexio.server.llm.completion_io import CompletionIO, completion_io_scope
 from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.llm.failure import (
     OutageWait,
@@ -129,6 +139,98 @@ _REFUSAL_STATUS_CODES = frozenset({429, 529})
 EmbedDocument = Callable[[str], Sequence[float]]
 
 
+class SettleProfileTuning(Protocol):
+    """Settles a decided answer; the signature of ``finish_profile_tuning``."""
+
+    def __call__(
+        self,
+        selected: ProfileTuningInput,
+        outcome: Literal["preserve", "failed"] | MultiSourceProfileCorrection,
+        *,
+        embedding: Sequence[float] | None = None,
+        served_model: str | None = None,
+    ) -> bool: ...
+
+
+class _SendOnce:
+    """The physical dispatch a ``call_gate`` may send, recording that it did.
+
+    Keeps the ``within`` form of the transport's dispatch, so a gate that
+    spent part of the call's allowance waiting sends with the remainder.
+    """
+
+    def __init__(self, dispatch: Callable[[], Any], sent: Callable[[], None]) -> None:
+        self._dispatch = dispatch
+        self._sent = sent
+
+    def __call__(self) -> Any:
+        self._sent()
+        return self._dispatch()
+
+    def within(self, seconds: float) -> Any:
+        self._sent()
+        within = getattr(self._dispatch, "within", None)
+        return within(seconds) if callable(within) else self._dispatch()
+
+
+class _OneCall:
+    """The one physical call a dispatch may send, and what became of it.
+
+    ``admit`` is the completion hook: it never alters the request, refuses a
+    second call, re-checks ``may_dispatch`` and then sends -- directly, or
+    through the host's ``call_gate``. ``sent_failure`` is how the one physical
+    call failed: release is decided from it, never from the walk's final
+    error, which a later rung or retry can replace. ``gate_refusal`` is the
+    host gate's refusal when it refused before sending. ``withheld`` says
+    ``may_dispatch`` refused it: switched off or stopped, nothing sent.
+    """
+
+    def __init__(
+        self, may_dispatch: Callable[[], bool], call_gate: CompletionIO | None
+    ) -> None:
+        self._may_dispatch = may_dispatch
+        self._call_gate = call_gate
+        self.dispatched = False
+        self.answered = False
+        self.sent_failure: BaseException | None = None
+        self.gate_refusal: BaseException | None = None
+        self.withheld = False
+        self.observed_model: str | None = None
+
+    def observe(self, provenance: ModelProvenance) -> None:
+        """Record an answer; runs before the client can reject it."""
+        self.answered = True
+        self.observed_model = provenance.model_name
+
+    def _sent(self) -> None:
+        self.dispatched = True
+
+    def admit(
+        self, params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
+    ) -> Any:
+        """Refuse before the provider, or send the unchanged request once."""
+        if self.dispatched or self.gate_refusal is not None:
+            raise ProviderRequestGuardError(
+                "profile tuning sends one model call; a retry was not sent"
+            )
+        if not self._may_dispatch():
+            self.withheld = True
+            raise ProviderRequestGuardError(
+                "profile tuning was switched off or stopped; the call was not made"
+            )
+        send = _SendOnce(dispatch, self._sent)
+        try:
+            if self._call_gate is None:
+                return send()
+            return self._call_gate(params, hard_timeout, send)
+        except BaseException as failure:
+            if self.dispatched:
+                self.sent_failure = failure
+            elif self._call_gate is not None:
+                self.gate_refusal = failure
+            raise
+
+
 class OfflineTunerSwitch(Protocol):
     """The configurator read this module needs: the saved on/off switch."""
 
@@ -142,10 +244,13 @@ class ProfileTuningDispatchResult:
     """What one dispatch did.
 
     ``refused`` wrote nothing and called nothing; ``refusal`` says why.
-    ``not_dispatched`` reserved the input but no provider call was made; the
-    reservation was settled ``failed``. ``released``: the provider refused
-    before answering, so the reservation was removed (``saved`` says whether
-    the store released it) and a later run may dispatch the input again.
+    ``not_dispatched`` reserved the input but no provider call was made
+    because the reservation could no longer authorize it; it was settled
+    ``failed``. ``released``: nothing answered -- the switch went off or a
+    stop arrived before the call, the host's ``call_gate`` refused it, or the
+    provider refused before answering -- so the reservation was removed
+    (``saved`` says whether the store released it) and a later run may
+    dispatch the input again.
     ``preserve``, ``repair`` and ``failed`` name the settled decision. ``served_model`` is the model the provider
     reported, or None when no provider answered or the route reports none.
     ``saved`` is what ``finish_profile_tuning`` returned.
@@ -392,6 +497,8 @@ def dispatch_profile_tuning(
     *,
     configurator: OfflineTunerSwitch,
     should_stop: Callable[[], bool] | None = None,
+    call_gate: CompletionIO | None = None,
+    settle: SettleProfileTuning | None = None,
 ) -> ProfileTuningDispatchResult:
     """Run one selected profile tuner input through the configured model.
 
@@ -408,6 +515,14 @@ def dispatch_profile_tuning(
             re-read before reserving and immediately before each provider call.
         should_stop (Callable[[], bool] | None): A stop flag read at the same
             points; True stops before the next provider call.
+        call_gate (CompletionIO | None): The host's metering hook. Receives the
+            one physical call as ``(params, hard_timeout, send)`` and either
+            sends it through ``send`` or raises without sending; a refusal
+            releases the reservation (outcome ``released``) and is never
+            offered a second time.
+        settle (SettleProfileTuning | None): Settles a decided answer
+            (``preserve`` or a correction) in place of the store's
+            ``finish_profile_tuning``. Failures always settle in the store.
 
     Returns:
         ProfileTuningDispatchResult: What was decided and settled.
@@ -426,40 +541,7 @@ def dispatch_profile_tuning(
     if not store.reserve_profile_tuning(selected):
         return ProfileTuningDispatchResult("refused", "not_reserved")
 
-    dispatched = False
-    answered = False
-    #: How the one physical call failed. Release is decided from it, never from
-    #: the walk's final error: a later rung or retry can replace the evidence.
-    sent_failure: BaseException | None = None
-    observed_model: str | None = None
-
-    def observe(provenance: ModelProvenance) -> None:
-        # Runs on each response before the client can reject it, so a decision
-        # that fails later still records the model that answered.
-        nonlocal answered, observed_model
-        answered = True
-        observed_model = provenance.model_name
-
-    def admit_once(
-        params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
-    ) -> Any:
-        # Never alters the request: refuses before the provider, or sends it.
-        nonlocal dispatched, sent_failure
-        del params, hard_timeout
-        if dispatched:
-            raise ProviderRequestGuardError(
-                "profile tuning sends one model call; a retry was not sent"
-            )
-        if not may_dispatch():
-            raise ProviderRequestGuardError(
-                "profile tuning was switched off or stopped; the call was not made"
-            )
-        dispatched = True
-        try:
-            return dispatch()
-        except BaseException as failure:
-            sent_failure = failure
-            raise
+    call = _OneCall(may_dispatch, call_gate)
 
     served_model: str | None = None
     vector: list[float] | None = None
@@ -467,7 +549,7 @@ def dispatch_profile_tuning(
     try:
         with (
             store.profile_tuning_dispatch_scope(selected),
-            completion_io_scope(admit_once),
+            completion_io_scope(call.admit),
         ):
             result = client.generate_chat_response_with_provenance(
                 messages,
@@ -475,7 +557,7 @@ def dispatch_profile_tuning(
                 max_retries=1,
                 temperature=0,
                 parse_structured_output=False,
-                provider_response_guard=observe,
+                provider_response_guard=call.observe,
             )
         served_model = result.provenance.model_name
         if not isinstance(result.value, str):
@@ -500,21 +582,38 @@ def dispatch_profile_tuning(
             if vector is None:
                 raise EmbeddingUnavailableError("No embedding for the correction")
     except Exception as exc:  # noqa: BLE001 - settle the reservation, isolate the input
-        evidence = sent_failure if dispatched else exc
-        if not answered and evidence is not None and refused_before_answer(evidence):
+        release: tuple[str, BaseException] | None = None
+        evidence = call.sent_failure if call.dispatched else exc
+        if call.gate_refusal is not None and not call.dispatched:
+            # The host's gate refused before sending: nothing reached the
+            # provider, so the input waits for the gate to open.
+            release = ("call_gate", call.gate_refusal)
+        elif call.withheld and not call.dispatched:
+            # Switched off or stopped after the reservation, before the call:
+            # no model was asked, so the input is decided once it runs again.
+            release = ("stopped", exc)
+        elif (
+            not call.answered
+            and evidence is not None
+            and refused_before_answer(evidence)
+        ):
             # Retry later: the provider said no before reading the request.
+            release = ("provider_refused", evidence)
+        if release is not None:
             released = store.release_profile_tuning_reservation(selected)
             logger.log(
                 TUNER_OUTCOME_LOG_LEVEL,
-                "event=profile_tuner_released packet=%s error_class=%s released=%s",
+                "event=profile_tuner_released packet=%s reason=%s "
+                "error_class=%s released=%s",
                 packet.packet_id,
-                type(evidence).__name__,
+                release[0],
+                type(release[1]).__name__,
                 released,
             )
             return ProfileTuningDispatchResult("released", saved=released)
-        if not dispatched:
-            # The provider was never reached: switched off, stopped, or the
-            # reservation could no longer authorize the upload.
+        if not call.dispatched:
+            # The provider was never reached: the reservation could no longer
+            # authorize the upload.
             if not isinstance(
                 exc, ProviderRequestGuardError | ProfileTuningDispatchUnavailableError
             ):
@@ -530,14 +629,16 @@ def dispatch_profile_tuning(
             packet.packet_id,
             type(exc).__name__,
         )
-        served_model = served_model or observed_model
+        served_model = served_model or call.observed_model
         outcome = "failed"
         vector = None
     # Settled once, outside the handler: a store failure is not a model failure.
+    # A decided answer goes to the host's ``settle`` when it passed one.
+    finish = store.finish_profile_tuning
+    if settle is not None and outcome != "failed":
+        finish = settle
     try:
-        saved = store.finish_profile_tuning(
-            selected, outcome, embedding=vector, served_model=served_model
-        )
+        saved = finish(selected, outcome, embedding=vector, served_model=served_model)
     except ValueError as exc:
         if isinstance(outcome, str):
             raise
@@ -563,6 +664,7 @@ __all__ = [
     "OfflineTunerSwitch",
     "ProfileTuningDispatchResult",
     "RefusalCode",
+    "SettleProfileTuning",
     "accept_profile_tuning_decision",
     "dispatch_profile_tuning",
     "parse_profile_tuning_reply",

@@ -77,11 +77,16 @@ def test_the_daily_turn_publishes_on_the_configured_model_then_rests(
     assert first.failed == ()
     assert dispatched and set(dispatched) == {route}
 
-    # Today's queue is spent: later ticks start nothing and call no model.
+    # Today's queues are spent (this install has no profile to tune): later
+    # ticks start nothing and call no model. The playbook tuner started the
+    # last attempt, so it is offered its turn last.
     calls = len(dispatched)
     for _ in range(3):
         rest = tuner.tick()
-        assert [result.outcome for _, result in rest.steps] == ["queue_empty"]
+        assert [(name, result.outcome) for name, result in rest.steps] == [
+            ("profile", "queue_empty"),
+            ("playbook", "queue_empty"),
+        ]
     assert len(dispatched) == calls
 
 
@@ -137,9 +142,11 @@ def test_a_run_now_attempt_in_flight_keeps_the_scheduler_out(
 
     tick = _scheduler(context).tick()
 
-    ((_, result),) = tick.steps
-    assert result.refused == "attempt_already_running"
-    assert result.job_id == start.attempt.job_id
+    # Neither tuner starts beside the frozen attempt.
+    assert [name for name, _ in tick.steps] == ["playbook", "profile"]
+    for _, result in tick.steps:
+        assert result.refused == "attempt_already_running"
+        assert result.job_id == start.attempt.job_id
     assert dispatched == [], "the scheduler started a second model-calling attempt"
 
     assert runner.finish_local_playbook_attempt(start.attempt) == "published"

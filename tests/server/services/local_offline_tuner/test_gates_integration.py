@@ -123,8 +123,9 @@ def _tick(context: Any, clock: Any = idle_clock) -> runner.LocalTunerTickResult:
         org_id=context.org_id, context_provider=lambda: context, clock=clock
     ).tick()
     assert tick.failed == (), tick
-    ((_, result),) = tick.steps
-    return result
+    # These datasets hold no profile, so the playbook step's result is the one
+    # under test; the profile step, when offered a turn, calls nothing.
+    return dict(tick.steps)[runner.PLAYBOOK_TUNER]
 
 
 @pytest.mark.parametrize("route", ROUTES)

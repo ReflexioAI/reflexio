@@ -2510,7 +2510,7 @@ export interface paths {
         put?: never;
         /**
          * Run Offline Tuner
-         * @description Freeze one playbook attempt now and run its model calls in background.
+         * @description Start one tuner turn now and run its model calls in background.
          *
          *     Args:
          *         body (OfflineTunerRunRequest): Which tuner to run.
@@ -2520,8 +2520,9 @@ export interface paths {
          *         context (RequestContext): The org's request context.
          *
          *     Returns:
-         *         OfflineTunerRunResponse: 202 ``accepted`` with the playbook and job, or
-         *         200 ``queue_empty`` when every playbook already had its turn today.
+         *         OfflineTunerRunResponse: 202 ``accepted`` (with the playbook and job
+         *         for the playbook tuner), or 200 ``queue_empty`` when every playbook or
+         *         profile already had its turn today.
          *
          *     Raises:
          *         HTTPException: 409 with ``code`` ``offline_tuner_disabled``,
@@ -4398,18 +4399,21 @@ export interface components {
         OfflineTunerRunRequest: {
             /**
              * Tuner
-             * @constant
+             * @enum {string}
              */
-            tuner: "playbook";
+            tuner: "playbook" | "profile";
         };
         /**
          * OfflineTunerRunResponse
          * @description Answer to ``POST /api/offline_tuner/run``.
          *
-         *     ``accepted`` (202) means the evidence is frozen and the attempt's model
-         *     calls are running in the background; it does not mean anything was tuned.
-         *     ``queue_empty`` (200) means every eligible playbook already had its turn
-         *     today, so nothing started.
+         *     ``accepted`` (202) means the attempt's model calls are running in the
+         *     background; it does not mean anything was tuned. For the playbook tuner
+         *     the evidence is frozen first and the playbook and job are named; the
+         *     profile tuner's turn re-checks every gate and takes the next waiting
+         *     profile itself, so it names neither. ``queue_empty`` (200) means every
+         *     eligible playbook or profile already had its turn today, so nothing
+         *     started.
          */
         OfflineTunerRunResponse: {
             /**
@@ -4419,9 +4423,9 @@ export interface components {
             status: "accepted" | "queue_empty";
             /**
              * Tuner
-             * @constant
+             * @enum {string}
              */
-            tuner: "playbook";
+            tuner: "playbook" | "profile";
             /** User Playbook Id */
             user_playbook_id?: number | null;
             /** Job Id */

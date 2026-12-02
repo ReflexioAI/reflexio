@@ -666,20 +666,28 @@ def test_refusal_is_read_across_the_subprocess_boundary(
     assert refused_before_answer(error) is released
 
 
-def test_switch_off_between_reserve_and_dispatch_makes_no_call(h: Harness) -> None:
+def test_switch_off_between_reserve_and_dispatch_releases_the_packet(
+    h: Harness,
+) -> None:
+    """No model was asked, so the packet is not spent: a later run decides it."""
     h.store.on_reserve = h.switch_off
     h.replies.append(PRESERVE)
 
     result = h.run()
 
-    assert (result.outcome, result.served_model) == ("not_dispatched", None)
+    assert (result.outcome, result.served_model, result.saved) == (
+        "released",
+        None,
+        True,
+    )
     assert h.calls == []
-    assert h.store.finished == [
-        {"outcome": "failed", "embedding": None, "served_model": None}
-    ]
+    assert h.store.finished == []
+    assert h.store.released == [_selected().packet.packet_id]
 
 
-def test_stop_flag_between_reserve_and_dispatch_makes_no_call(h: Harness) -> None:
+def test_stop_flag_between_reserve_and_dispatch_releases_the_packet(
+    h: Harness,
+) -> None:
     stop = False
 
     def reserve() -> None:
@@ -691,9 +699,10 @@ def test_stop_flag_between_reserve_and_dispatch_makes_no_call(h: Harness) -> Non
 
     result = h.run(should_stop=lambda: stop)
 
-    assert result.outcome == "not_dispatched"
+    assert result.outcome == "released"
     assert h.calls == []
-    assert h.store.finished[0]["outcome"] == "failed"
+    assert h.store.finished == []
+    assert h.store.released == [_selected().packet.packet_id]
 
 
 def test_reserve_false_makes_no_call(h: Harness) -> None:
@@ -922,3 +931,109 @@ def test_parse_accepts_bare_json_and_one_fence(reply: str, decoded: Any) -> None
 def test_parse_rejects_everything_else(reply: str) -> None:
     with pytest.raises(ValueError):
         parse_profile_tuning_reply(reply)
+
+
+# ---------------------------------------------------------------------------
+# The host's call gate and settle seams
+# ---------------------------------------------------------------------------
+
+
+class _GateClosedError(ProviderRequestGuardError):
+    """A host gate's refusal: nothing was sent."""
+
+
+def test_a_call_gate_sends_the_one_call(h: Harness) -> None:
+    seen: list[tuple[str, float]] = []
+
+    def gate(params: dict[str, Any], hard_timeout: float, send: Any) -> Any:
+        seen.append((params["model"], hard_timeout))
+        return send.within(hard_timeout)
+
+    h.replies.append(PRESERVE)
+
+    result = h.run(call_gate=gate)
+
+    assert result.outcome == "preserve"
+    assert len(seen) == 1 and len(h.calls) == 1
+    assert seen[0][0] == h.calls[0]["model"]
+
+
+def test_a_call_gate_refusal_sends_nothing_and_releases_the_packet(
+    h: Harness,
+) -> None:
+    offered: list[str] = []
+
+    def gate(params: dict[str, Any], hard_timeout: float, send: Any) -> Any:
+        del hard_timeout, send
+        offered.append(params["model"])
+        raise _GateClosedError("the daily cap is reached; nothing was sent")
+
+    h.replies.append(PRESERVE)
+
+    result = h.run(call_gate=gate)
+
+    assert (result.outcome, result.saved) == ("released", True)
+    assert h.calls == [], "a refused call reached the provider"
+    assert len(offered) == 1, "a refused call was offered to the gate again"
+    assert h.store.released == [_selected().packet.packet_id]
+    assert h.store.finished == []
+
+
+def test_a_failure_after_the_gate_sent_stays_terminal(h: Harness) -> None:
+    """Only a refusal BEFORE sending releases; a sent call that fails is judged
+    by its own failure, as without a gate."""
+    h.failures.append(RuntimeError("the provider broke mid-call"))
+
+    result = h.run(call_gate=lambda _params, _timeout, send: send())
+
+    assert result.outcome == "failed"
+    assert len(h.calls) == 1
+    assert h.store.released == []
+
+
+def test_settle_takes_every_decided_answer_and_the_store_every_failure(
+    h: Harness,
+) -> None:
+    handed: list[Any] = []
+
+    def settle(selected: Any, outcome: Any, **kwargs: Any) -> bool:
+        handed.append((outcome, kwargs))
+        return True
+
+    h.replies.append(_repair())
+    repaired = h.run(settle=settle)
+
+    assert (repaired.outcome, repaired.saved) == ("repair", True)
+    ((correction, kwargs),) = handed
+    assert isinstance(correction, MultiSourceProfileCorrection)
+    assert kwargs == {"embedding": VECTOR, "served_model": h.route.served}
+    assert h.store.finished == []
+
+    # A failure is settled in the store, never handed onward.
+    h.store.reserved.clear()
+    h.replies.append("not json")
+    failed = h.run(settle=settle)
+
+    assert failed.outcome == "failed"
+    assert len(handed) == 1
+    assert [item["outcome"] for item in h.store.finished] == ["failed"]
+
+
+def test_a_refused_call_is_never_offered_to_the_gate_again() -> None:
+    """A client that re-issued the call after a gate refusal sends nothing."""
+    from reflexio.server.services.offline_tuner.profile.dispatch import _OneCall
+
+    offered: list[int] = []
+    sent: list[int] = []
+
+    def gate(params: dict[str, Any], hard_timeout: float, send: Any) -> Any:
+        del params, hard_timeout, send
+        offered.append(1)
+        raise _GateClosedError("closed")
+
+    call = _OneCall(lambda: True, gate)
+    for _ in range(2):
+        with pytest.raises(ProviderRequestGuardError):
+            call.admit({}, 1.0, lambda: sent.append(1))
+
+    assert (offered, sent, call.dispatched) == ([1], [], False)
