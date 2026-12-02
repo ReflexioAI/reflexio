@@ -58,6 +58,7 @@ from reflexio.server.services.offline_tuner.profile.dispatch import (
 from reflexio.server.services.offline_tuner.profile.records import (
     DailyProfileTuningProgress,
     MultiSourceProfileCorrection,
+    ProfileTuningDispatchUnavailableError,
     ProfileTuningInput,
     ProfileTuningTarget,
 )
@@ -74,6 +75,10 @@ logger = logging.getLogger(__name__)
 
 #: The tuner name this module charges its calls to.
 PROFILE_TUNER = "profile"
+
+#: Targets one backlog count reads at most. The count orders the turns once
+#: per tick, before any gate, so it is bounded by reads, not only by result.
+BACKLOG_READ_LIMIT = 4 * DEFAULT_QUEUE_LIMIT
 
 #: The store members a turn uses; a storage without them cannot run it.
 _STORE_MEMBERS = (
@@ -173,6 +178,7 @@ class _Scan:
         self,
         stop_requested: Callable[[], bool] | None,
         deadline: float | None = None,
+        max_reads: int | None = None,
     ) -> Iterator[tuple[ProfileTuningTarget, ProfileTuningInput]]:
         """Each remaining target with an eligible input, in scan order.
 
@@ -180,11 +186,13 @@ class _Scan:
         target does not: the caller moves ``after`` past it once its packet
         is done with, and stops iterating to leave it for a later turn.
         ``deadline`` (a ``time.monotonic()`` instant) is checked before each
-        read and refuses ``admission_timed_out``.
+        read and refuses ``admission_timed_out``; ``max_reads`` ends the
+        scan after that many targets have been read.
         """
         if self.progress.complete:
             return
         cursor = self.after
+        reads = 0
         while True:
             runner._refuse_if_stopping(stop_requested)  # noqa: SLF001 - same package
             _refuse_if_late(deadline)
@@ -193,6 +201,9 @@ class _Scan:
                 return
             for target in page:
                 _refuse_if_late(deadline)
+                if max_reads is not None and reads >= max_reads:
+                    return
+                reads += 1
                 cursor = target
                 selected = self.store.load_profile_tuning_input(
                     user_id=target.user_id, profile_id=target.profile_id, now=self.now
@@ -297,6 +308,8 @@ class _Dispatched:
     result: ProfileTuningDispatchResult
     gate: runner.RefusalCode | None
     sent: bool
+    #: The store refused the packet at the call (it changed or was deleted).
+    stale: bool = False
 
 
 def _dispatch(
@@ -312,6 +325,7 @@ def _dispatch(
     storage = admitted.context.storage
     gate_code: list[runner.RefusalCode] = []
     sent: list[bool] = []
+    stale: list[bool] = []
 
     def store_still_admits() -> None:
         # The store's dispatch check (packet reserved, profile and evidence
@@ -350,6 +364,9 @@ def _dispatch(
         except LocalTunerGateClosedError as exc:
             gate_code.append(exc.code)
             raise
+        except ProfileTuningDispatchUnavailableError:
+            stale.append(True)
+            raise
 
     user_id = selected.packet.profiles[0].native["user_id"]
     work = LearningWork(
@@ -374,7 +391,7 @@ def _dispatch(
             settle=partial(settle_profile_decision, admitted.store),
         )
     gate = gate_code[0] if gate_code and result.outcome == "released" else None
-    return _Dispatched(result, gate, bool(sent))
+    return _Dispatched(result, gate, bool(sent), bool(stale))
 
 
 def _take_turn(
@@ -417,6 +434,10 @@ def _take_turn(
                 read_saved=True
             ).enabled:
                 raise runner.LocalTunerRefusedError("offline_tuner_disabled")
+            if not dispatched.stale:
+                # Another call held the call lock past this one's allowance,
+                # or authority closed: the packet waits for a later turn.
+                raise runner.LocalTunerRefusedError("attempt_already_running")
         scan.after = target
         if result.outcome in ("refused", "released"):
             # Not eligible, already decided, or no longer sendable (its
@@ -545,7 +566,7 @@ def profile_backlog(
     """How many profile packets still wait in today's scan (the turn order).
 
     Counted like the playbook backlog: the candidates still due today, bounded
-    by the same queue limit. A candidate is a target past today's cursor with
+    by the same queue limit, reading at most ``BACKLOG_READ_LIMIT`` targets. A candidate is a target past today's cursor with
     an eligible input; a packet already decided on an earlier day still counts
     until a turn passes it. A storage without the profile store has none.
 
@@ -565,7 +586,7 @@ def profile_backlog(
         store, day, clock_now, store.read_daily_profile_tuning_progress(day=day)
     )
     count = 0
-    for _found in scan.candidates(None):
+    for _found in scan.candidates(None, max_reads=BACKLOG_READ_LIMIT):
         count += 1
         if count >= DEFAULT_QUEUE_LIMIT:
             break

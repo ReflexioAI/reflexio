@@ -441,6 +441,36 @@ def test_a_profile_deleted_while_the_call_waits_on_the_gates_is_never_sent(
     assert _ledger(context).calls.get(PROFILE, 0) == 0, "an unsent call was charged"
 
 
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_call_lock_timeout_keeps_the_packet_for_a_later_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any], route: str
+) -> None:
+    """Another tuner call held the call lock past this call's allowance."""
+    context, provider, world = _install(tmp_path, monkeypatch, contexts, route)
+    packet_id = world.load().packet.packet_id
+    real_acquire = gates.LocalTunerGates._acquire  # noqa: SLF001
+    busy = [True]
+
+    def acquire(self: Any, timeout: float) -> Any:
+        return None if busy[0] else real_acquire(self, timeout)
+
+    monkeypatch.setattr(gates.LocalTunerGates, "_acquire", acquire)
+
+    blocked = _turn(context)
+
+    assert blocked.refused == "attempt_already_running", blocked
+    assert provider.profile_calls == []
+    assert _attempts(context) == [], "the unsent packet stayed reserved"
+
+    busy[0] = False
+    retried = _turn(context)
+
+    assert retried.outcome == "repair"
+    assert provider.profile_calls == [route]
+    (row,) = world.rows("profile_tuning_attempts")
+    assert row["packet_id"] == packet_id
+
+
 # ---------------------------------------------------------------------------
 # Rate limits, the per-tuner cap, alternation, run-now
 # ---------------------------------------------------------------------------
