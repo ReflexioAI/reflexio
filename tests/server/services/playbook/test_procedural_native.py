@@ -564,6 +564,31 @@ def test_a_spent_call_allowance_replays_the_failure_instead_of_holding():
     assert delegate.ask.call_count == 1
 
 
+def test_an_interrupted_redraw_still_counts_as_a_draw():
+    from reflexio.server.llm._litellm_types import RetainedMethodFailureError
+    from reflexio.server.services.extraction.overflow_coordinator import (
+        OverflowSuspendedError,
+    )
+    from reflexio.server.services.playbook.procedural.models import ContractError
+
+    coordinator, delegate, data, _ = journal_fixture()
+    journal = native.JournalClient(
+        coordinator, delegate, data, {1: ["Require approval."]}
+    )
+    delegate.ask.side_effect = ContractError("Invalid declaration")
+    with pytest.raises(ContractError):
+        journal.ask(*_source_options())
+    # Every redraw yields before its structural repair and restarts fresh.
+    delegate.ask.side_effect = OverflowSuspendedError("turn ended")
+    for _ in range(native.MAX_STEP_DRAWS - 1):
+        with pytest.raises(OverflowSuspendedError):
+            journal.ask(*_source_options())
+    with pytest.raises(ContractError) as replay:
+        journal.ask(*_source_options())
+    assert isinstance(replay.value, RetainedMethodFailureError)
+    assert delegate.ask.call_count == native.MAX_STEP_DRAWS
+
+
 def test_a_legacy_unclassified_delivery_is_dropped_not_replayed():
     from reflexio.server.services.playbook.procedural.models import ContractError
     from reflexio.server.services.playbook.procedural.transport import (

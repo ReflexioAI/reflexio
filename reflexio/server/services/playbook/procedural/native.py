@@ -325,6 +325,13 @@ class JournalClient:
             )
         ):
             raise retained_failure(failed["error_type"], failed["reason"])
+        if saved is None and failed is not None:
+            # A redraw is counted when it starts, so one interrupted before its
+            # resend or repair (and restarted fresh next turn) still counts.
+            draws += 1
+            checkpoint = self.coordinator.checkpoint
+            checkpoint[KEY]["failed_steps"][key]["draws"] = draws
+            self.coordinator.save_checkpoint(checkpoint)
         if saved is None:
             exhausted = self.coordinator.checkpoint[KEY].get(
                 "reasoning_exhausted_steps", []
@@ -351,7 +358,8 @@ class JournalClient:
                     "stage": stage,
                     "error_type": type(error).__name__,
                     "reason": str(error)[:4000],
-                    "draws": draws + 1,
+                    # A redraw was counted when it started; a first draw now.
+                    "draws": max(draws, 1),
                 }
                 self.coordinator.save_checkpoint(checkpoint)
                 raise
