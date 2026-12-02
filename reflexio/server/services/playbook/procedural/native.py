@@ -292,15 +292,19 @@ class JournalClient:
             },
         )
         self.coordinator.validate_current_parent()
-        from .transport import retained_failure
+        from .transport import MAX_CALLS, retained_failure
 
         failed = self.coordinator.checkpoint[KEY].get("failed_steps", {}).get(key)
         # A record saved before draws were counted stands for one draw.
         draws = 0 if failed is None else failed.get("draws", 1)
         # The model's own "incomplete" declaration is an answer, not a slip, so
-        # it replays at once; any other invalid declaration after the bound.
+        # it replays at once; any other invalid declaration after the bound, or
+        # once the operation's call allowance cannot pay for another draw (the
+        # failure is still the model's, not a capacity hold).
         if failed is not None and (
-            failed["error_type"] == "IncompleteBatchError" or draws >= MAX_STEP_DRAWS
+            failed["error_type"] == "IncompleteBatchError"
+            or draws >= MAX_STEP_DRAWS
+            or max(self.delegate.calls, self.delegate.physical_calls) >= MAX_CALLS
         ):
             raise retained_failure(failed["error_type"], failed["reason"])
         saved = self.coordinator.completed_step(key)
@@ -342,9 +346,6 @@ class JournalClient:
             self.coordinator.complete_step(
                 key, adapter.dump_python(value, mode="json"), provenance
             )
-            # Saved with the checkpoint below; a leftover record is harmless,
-            # since its draw count is under the bound and the step is complete.
-            self.coordinator.checkpoint[KEY].get("failed_steps", {}).pop(key, None)
             self.latest_provenance = provenance
         else:
             value = adapter.validate_python(saved["output"])
@@ -358,6 +359,8 @@ class JournalClient:
                 "Procedural stage provenance disappeared"
             )
         checkpoint[KEY]["last_provenance"] = asdict(observed)
+        # A redraw that succeeded leaves no failure behind its completed stage.
+        checkpoint[KEY].get("failed_steps", {}).pop(key, None)
         self.coordinator.save_checkpoint(checkpoint)
         if stage == "source":
             for observation in value:
