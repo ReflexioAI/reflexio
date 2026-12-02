@@ -41,6 +41,7 @@ from datetime import UTC, date, datetime
 from functools import partial
 from typing import Any, Literal, cast
 
+from reflexio.server.llm.compute_admission import external_compute_admission
 from reflexio.server.services.durable_learning.learning_admission import (
     LearningWork,
     learning_work_scope,
@@ -169,23 +170,29 @@ class _Scan:
         self.after: ProfileTuningTarget | None = self.progress.after
 
     def candidates(
-        self, stop_requested: Callable[[], bool] | None
+        self,
+        stop_requested: Callable[[], bool] | None,
+        deadline: float | None = None,
     ) -> Iterator[tuple[ProfileTuningTarget, ProfileTuningInput]]:
         """Each remaining target with an eligible input, in scan order.
 
         A target with no eligible input moves ``after`` past it. A yielded
         target does not: the caller moves ``after`` past it once its packet
         is done with, and stops iterating to leave it for a later turn.
+        ``deadline`` (a ``time.monotonic()`` instant) is checked before each
+        read and refuses ``admission_timed_out``.
         """
         if self.progress.complete:
             return
         cursor = self.after
         while True:
             runner._refuse_if_stopping(stop_requested)  # noqa: SLF001 - same package
+            _refuse_if_late(deadline)
             page = self.store.page_profile_tuning_targets(now=self.now, after=cursor)
             if not page:
                 return
             for target in page:
+                _refuse_if_late(deadline)
                 cursor = target
                 selected = self.store.load_profile_tuning_input(
                     user_id=target.user_id, profile_id=target.profile_id, now=self.now
@@ -210,6 +217,11 @@ class _Scan:
         self.progress = DailyProfileTuningProgress(
             self.after, complete, self.progress.revision + 1
         )
+
+
+def _refuse_if_late(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise runner.LocalTunerRefusedError("admission_timed_out")
 
 
 @dataclass(frozen=True)
@@ -278,33 +290,63 @@ def _refuse_if_gate_closed(admitted: _Admitted, *, include_allowance: bool) -> N
         raise runner.LocalTunerRefusedError(refusal)
 
 
+@dataclass(frozen=True)
+class _Dispatched:
+    """One dispatch: its result, a gate's refusal code, and whether it sent."""
+
+    result: ProfileTuningDispatchResult
+    gate: runner.RefusalCode | None
+    sent: bool
+
+
 def _dispatch(
     admitted: _Admitted,
     selected: ProfileTuningInput,
     stop_requested: Callable[[], bool] | None,
-) -> tuple[ProfileTuningDispatchResult, runner.RefusalCode | None]:
+) -> _Dispatched:
     """Send the packet's one call through the gates; name a gate's refusal.
 
     Runs as the packet's owner's learning work, which the store's dispatch
-    scope requires. Returns the dispatch result and, when the gates refused
-    the call (so nothing was sent and the reservation was released), the
-    gate's code.
+    scope requires.
     """
     storage = admitted.context.storage
     gate_code: list[runner.RefusalCode] = []
+    sent: list[bool] = []
+
+    def store_still_admits() -> None:
+        # The store's dispatch check (packet reserved, profile and evidence
+        # unchanged, subject not erasing) runs at compute admission, BEFORE
+        # this hook; the gates' allowance read and lock wait come after it.
+        # Re-run it with the gates' last checks so a profile deleted or
+        # changed meanwhile is never sent.
+        guard = external_compute_admission.get()
+        if guard is not None:
+            guard()
+
     hook = runner._dispatch_only_while_enabled(  # noqa: SLF001 - same package
         admitted.configurator,
         storage,
         admitted.gates,
         stop_requested,
         tuner=PROFILE_TUNER,
+        still_sendable=store_still_admits,
     )
 
     def call_gate(
         params: dict[str, Any], hard_timeout: float, send: Callable[[], Any]
     ) -> Any:
+        def sending() -> Any:
+            sent.append(True)
+            return send()
+
+        def sending_within(seconds: float) -> Any:
+            sent.append(True)
+            within = getattr(send, "within", None)
+            return within(seconds) if callable(within) else send()
+
+        sending.within = sending_within  # type: ignore[attr-defined]
         try:
-            return hook(params, hard_timeout, send)
+            return hook(params, hard_timeout, sending)
         except LocalTunerGateClosedError as exc:
             gate_code.append(exc.code)
             raise
@@ -332,7 +374,7 @@ def _dispatch(
             settle=partial(settle_profile_decision, admitted.store),
         )
     gate = gate_code[0] if gate_code and result.outcome == "released" else None
-    return result, gate
+    return _Dispatched(result, gate, bool(sent))
 
 
 def _take_turn(
@@ -355,20 +397,31 @@ def _take_turn(
         _refuse_if_gate_closed(admitted, include_allowance=False)
         runner._refuse_if_stopping(stop_requested)  # noqa: SLF001
         try:
-            result, gate = _dispatch(admitted, selected, stop_requested)
+            dispatched = _dispatch(admitted, selected, stop_requested)
         except UserLeaseBusyError as exc:
             # The owner's learning is running now; the packet waits its turn.
             raise runner.LocalTunerRefusedError("attempt_already_running") from exc
-        if gate is not None:
-            raise runner.LocalTunerRefusedError(gate)
+        result = dispatched.result
+        if dispatched.gate is not None:
+            raise runner.LocalTunerRefusedError(dispatched.gate)
         if result.outcome == "refused" and result.refusal in _DISPATCH_REFUSALS:
             raise runner.LocalTunerRefusedError(_DISPATCH_REFUSALS[result.refusal])
-        if result.outcome == "released":
+        if result.outcome == "released" and dispatched.sent:
             # The provider refused before answering: the packet is retried.
             return runner.LocalTunerTickResult(outcome=result.outcome)
+        if result.outcome == "released":
+            # Refused before sending, by the switch, a stop or the store. The
+            # first two keep the packet for a later turn.
+            runner._refuse_if_stopping(stop_requested)  # noqa: SLF001
+            if not admitted.configurator.get_offline_tuner_config(
+                read_saved=True
+            ).enabled:
+                raise runner.LocalTunerRefusedError("offline_tuner_disabled")
         scan.after = target
-        if result.outcome == "refused":
-            # Not eligible, or already decided: no call was paid for it.
+        if result.outcome in ("refused", "released"):
+            # Not eligible, already decided, or no longer sendable (its
+            # profile changed or was deleted while the call waited): no call
+            # was paid for it.
             continue
         scan.save()
         logger.log(
@@ -476,11 +529,13 @@ def check_local_profile_turn(
             clock_now,
             store.read_daily_profile_tuning_progress(day=_utc_day(clock_now)),
         )
-        waiting = next(iter(scan.candidates(None)), None) is not None
+        waiting = (
+            next(iter(scan.candidates(None, admission_deadline)), None) is not None
+        )
         if waiting:
+            _refuse_if_late(admission_deadline)
             _refuse_if_gate_closed(admitted, include_allowance=True)
-    if admission_deadline is not None and time.monotonic() >= admission_deadline:
-        raise runner.LocalTunerRefusedError("admission_timed_out")
+    _refuse_if_late(admission_deadline)
     return waiting
 
 

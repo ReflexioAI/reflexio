@@ -627,11 +627,14 @@ def _dispatch_only_while_enabled(
     stop_requested: Callable[[], bool] | None = None,
     *,
     tuner: str = PLAYBOOK_TUNER,
+    still_sendable: Callable[[], None] | None = None,
 ) -> Callable[[dict[str, Any], float, Callable[[], Any]], Any]:
     """A completion hook that re-reads the switch and authority per dispatch.
 
     ``tuner`` is the name the gates charge the call to; every local tuner's
-    calls go through this one hook.
+    calls go through this one hook. ``still_sendable`` is the caller's own
+    pre-send check (raises to refuse); it runs with the others, so also last,
+    after the slow allowance read and the call-lock wait.
 
     It never alters the request: it either refuses before the provider is
     reached or calls the unchanged dispatch. Refused when the caller is
@@ -654,6 +657,8 @@ def _dispatch_only_while_enabled(
             raise ProviderRequestGuardError(
                 "dataset learning is held; the model call was not made"
             )
+        if still_sendable is not None:
+            still_sendable()
 
     def hook(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]

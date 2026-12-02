@@ -28,6 +28,7 @@ import pytest
 from litellm.exceptions import RateLimitError
 
 from reflexio.models.api_schema.domain import Request
+from reflexio.models.api_schema.service_schemas import DeleteUserProfileRequest
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.services.local_offline_tuner import (
     gates,
@@ -43,6 +44,9 @@ from tests.server.services.local_offline_tuner.support import (
     report_codex_allowance,
     route_context,
     seed_served_playbook,
+)
+from tests.server.services.storage.sqlite_storage.test_profile_tuning_integration import (
+    PROFILE as PROFILE_ID,
 )
 from tests.server.services.storage.sqlite_storage.test_profile_tuning_integration import (
     USER,
@@ -403,6 +407,38 @@ def test_a_gate_closing_at_the_call_releases_the_packet_for_a_later_turn(
     assert provider.profile_calls == [route]
     (row,) = world.rows("profile_tuning_attempts")
     assert (row["packet_id"], row["status"]) == (packet_id, "pending")
+
+
+def test_a_profile_deleted_while_the_call_waits_on_the_gates_is_never_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any]
+) -> None:
+    """The store's dispatch check is re-run after the gates' slow reads.
+
+    The Codex allowance is read again under the call lock, after the
+    transport's own compute admission already passed; a profile deleted
+    during that read must not be uploaded.
+    """
+    context, provider, _world = _install(
+        tmp_path, monkeypatch, contexts, "local-cli/codex"
+    )
+    reads: list[str] = []
+
+    def read(route_read: str, **_kwargs: Any) -> float:
+        reads.append(route_read)
+        if len(reads) == 2:  # the call's own read, under the call lock
+            context.storage.delete_user_profile(
+                DeleteUserProfileRequest(user_id=USER, profile_id=PROFILE_ID)
+            )
+        return 80.0
+
+    monkeypatch.setattr(gates, "read_codex_remaining_percent", read)
+
+    result = _turn(context)
+
+    assert len(reads) == 2
+    assert provider.profile_calls == [], "a deleted profile was sent"
+    assert result.outcome == runner.OUTCOME_QUEUE_EMPTY, result
+    assert _ledger(context).calls.get(PROFILE, 0) == 0, "an unsent call was charged"
 
 
 # ---------------------------------------------------------------------------
