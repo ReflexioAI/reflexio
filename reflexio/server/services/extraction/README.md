@@ -198,6 +198,30 @@ spent. Truncation by a reasoning model is often transient, so a request that
 finishes within those dispatches proceeds normally. A re-armed window is held again unless the request changed (model, output
 cap or input).
 
+A profile chunk child (the legacy overflow protocol's `StructuredProfilesOutput`
+step) writes its profiles in batches (`profile_write_batches.py`) instead of one
+reply that grows with the number of facts. Each request carries the child's seed
+conversation unchanged, its own output cap `PROFILE_WRITE_MAX_TOKENS` (16,384) in
+place of the provider default (MiniMax: 8,192), never above the model's
+advertised output maximum (an operator-configured cap, a custom endpoint and an
+advertised model maximum are unchanged), and one
+trailing instruction: at most
+`PROFILE_WRITE_BATCH_SIZE` (8) profiles, none of those already returned. A reply
+with fewer profiles than asked, or none new, completes the child; exact repeats
+are kept once, and each profile keeps the model of the batch that wrote it. A reply cut
+off by its output limit halves the batch, so the retry is a different request;
+one cut off at a single profile raises `OutputTruncatedRequestError` and holds
+the window instead of spending further steps. Accepted batches make progress and
+spend no child step; `PROFILE_WRITE_MAX_BATCHES` (16) bounds them. The batch
+state (`active_child.profile_batches`) is saved after each accepted batch, so a
+resumed child never re-requests a batch it holds; the child still completes once
+with the validated union, and only the window commit publishes. The child's step
+key and extraction policy hash the seed, so admitted windows and saved receipts
+keep their identity; an in-flight child continues in batches with the steps it
+has left, and a child already out of steps stays held. The admitted package
+protocol (`profile_package_*`) freezes its native request contract and keeps its
+single-reply form.
+
 The fingerprint includes the request's thinking mode when it sets one, so the
 client's thinking-disabled resend of a reasoning-exhausted reply is a separate
 request with its own count. When a reply is classified `reasoning_exhausted`,

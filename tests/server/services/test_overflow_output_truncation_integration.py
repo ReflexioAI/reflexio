@@ -159,7 +159,14 @@ def test_other_parse_failures_keep_retrying(
 def test_request_that_finishes_after_transient_truncation_is_learned(
     pipeline, monkeypatch, caplog
 ):
-    """Reasoning truncation is often transient; a later identical dispatch can finish."""
+    """Reasoning truncation is often transient; a later identical dispatch can finish.
+
+    A profile chunk child never resends a cut-off request unchanged: it halves
+    its batch (``profile_write_batches``) and fails fast once a single profile
+    is cut off. A re-armed window then resends that single-profile request,
+    which the coordinator still bounds at ``MAX_TRUNCATED_REQUEST_DISPATCHES``
+    and which here finishes within that bound.
+    """
     truncate = _failing_extraction("length", "")
     sent: dict[str, int] = {}
 
@@ -179,7 +186,13 @@ def test_request_that_finishes_after_transient_truncation_is_learned(
     assert MAX_TRUNCATED_REQUEST_DISPATCHES > 2
     assert storage.extraction_status("u", "truncated")["status"] == "done"
     assert storage.count_all_profiles() > 0
-    assert "OutputTruncatedRequestError" not in caplog.text
+    # The fail-fast hold, and the single-profile request it re-armed with.
+    assert "event=profile_write_batch_truncated" in caplog.text
+    assert "next_size=1" in caplog.text
+    assert (
+        "error=OutputTruncatedRequestError at=extraction/profile_write_batches.py"
+        in caplog.text
+    )
 
 
 def _thinking_disabled(params) -> bool:
@@ -207,7 +220,11 @@ def test_thinking_disabled_resend_has_its_own_truncation_budget(pipeline, monkey
 
     The window is held only after the thinking-disabled request itself was
     truncated ``MAX_TRUNCATED_REQUEST_DISPATCHES`` times, never because the
-    thinking-on dispatches used up a shared count first.
+    thinking-on dispatches used up a shared count first. A profile chunk child
+    asks for a smaller batch after each cut-off reply, so each batch size is
+    its own request: every thinking-on form is sent once and recorded as
+    reasoning-exhausted, and only the final single-profile request, resent by
+    re-armed turns, reaches the cap in its thinking-disabled form.
     """
     _select_minimax_m3(pipeline, monkeypatch)
     storage, window_id, dispatch = _run(
@@ -219,15 +236,22 @@ def test_thinking_disabled_resend_has_its_own_truncation_budget(pipeline, monkey
         for call in dispatch.call_args_list
         if _extraction_request(call.args[0])
     ]
+
+    def identity(params) -> str:
+        return json.dumps(params.get("messages"), sort_keys=True, default=str)
+
     thinking_on = [params for params in extraction if not _thinking_disabled(params)]
     resends = [params for params in extraction if _thinking_disabled(params)]
-    assert len(thinking_on) == 1
-    assert len(resends) == MAX_TRUNCATED_REQUEST_DISPATCHES
-    assert sorted(checkpoint["truncated_requests"].values()) == [
-        1,
-        MAX_TRUNCATED_REQUEST_DISPATCHES,
-    ]
-    assert len(checkpoint["reasoning_exhausted_requests"]) == 1
+    on_counts = {identity(params) for params in thinking_on}
+    assert len(on_counts) == len(thinking_on)
+    resend_counts: dict[str, int] = {}
+    for params in resends:
+        resend_counts[identity(params)] = resend_counts.get(identity(params), 0) + 1
+    assert max(resend_counts.values()) == MAX_TRUNCATED_REQUEST_DISPATCHES
+    assert max(checkpoint["truncated_requests"].values()) == (
+        MAX_TRUNCATED_REQUEST_DISPATCHES
+    )
+    assert len(checkpoint["reasoning_exhausted_requests"]) == len(thinking_on)
     assert cursor["last_error"] == "input_budget_exceeded"
 
 

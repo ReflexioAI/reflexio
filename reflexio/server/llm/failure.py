@@ -180,6 +180,31 @@ def _is_truncated(link: BaseException) -> bool:
     )
 
 
+def output_was_truncated(exc: BaseException) -> bool:
+    """Whether the failed call's latest reply was cut off by its output limit.
+
+    Detail beside the verdict, not a sixth answer: the verdict ranks
+    ``RepairExhausted`` above ``Truncated``, so a repair ladder whose final
+    reply was itself cut off (``StructuredOutputRepairError.finish_reason ==
+    "length"``) classifies as ``RepairExhausted``. A caller that can respond to
+    a cut-off by asking for less output needs to know that either way.
+
+    Only the newest reply counts. Availability wins, as in the verdict: when
+    the latest call failed in transport (for example the thinking-disabled
+    resend that follows a cut-off timed out), it is not a cut-off. And the
+    first reply-bearing link decides: a resend that ended with ``stop`` but
+    still failed is not a cut-off because an earlier reply in its chain was.
+    """
+    if isinstance(classify_llm_failure(exc), OutageWait | Transient):
+        return False
+    for link in exception_chain(exc):
+        if isinstance(link, OutputTruncatedRequestError):
+            return True
+        if isinstance(link, StructuredOutputParseError | StructuredOutputRepairError):
+            return link.finish_reason == "length"
+    return False
+
+
 def classify_llm_failure(
     exc: BaseException, *, consult_breaker: bool = True
 ) -> LLMFailureVerdict:
