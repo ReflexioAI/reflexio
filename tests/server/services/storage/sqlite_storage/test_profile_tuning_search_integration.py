@@ -534,6 +534,7 @@ def test_a_served_marker_is_never_stored(
     (served,) = search(storage, "coffee")
     assert served.custom_features is not None
     assert PROVISIONAL_PROFILE_FEATURE in served.custom_features
+    marked = dict(served.custom_features)
     # A client writes the served profile back unchanged, then edits it.
     storage.add_user_profile(USER, [served])
     (stored,) = storage.get_user_profile(USER)
@@ -541,12 +542,22 @@ def test_a_served_marker_is_never_stored(
     edited = stored.model_copy(
         update={
             "content": "Drinks coffee, edited.",
-            "custom_features": served.custom_features,
+            "custom_features": marked,
         }
     )
     assert storage.update_user_profile_by_id(USER, PROFILE, edited)
     (stored,) = storage.get_user_profile(USER)
     assert PROVISIONAL_PROFILE_FEATURE not in (stored.custom_features or {})
+    # Nor does the marker reach the index: its words find nothing.
+    assert search(storage, "provisional") == []
+
+
+@pytest.mark.usefixtures("customer_search")
+def test_custom_feature_filter_ignores_the_served_marker(
+    world: SearchWorld, storage: SQLiteStorage
+) -> None:
+    world.pending(world.load())
+    assert search(storage, "coffee", custom_feature="provisional") == []
 
 
 @pytest.mark.usefixtures("customer_search")

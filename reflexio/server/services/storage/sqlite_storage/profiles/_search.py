@@ -29,6 +29,7 @@ from reflexio.server.services.embedding_text import resolve_retrieval_threshold
 from reflexio.server.services.offline_tuner.profile.records import (
     PROVISIONAL_PROFILE_FEATURE,
     provisional_profile_marker,
+    without_provisional_marker,
 )
 
 from .._base import (
@@ -299,8 +300,10 @@ class ProfileSearchMixin:
         # Apply filters that can't easily go into SQL
         filtered: list[UserProfile] = []
         for profile in profiles:
+            # Filter on the stored features, never the response-only marker.
+            stored_features = without_provisional_marker(profile.custom_features)
             if req.custom_feature and (
-                req.custom_feature.lower() not in str(profile.custom_features).lower()
+                req.custom_feature.lower() not in str(stored_features).lower()
             ):
                 continue
             filtered.append(profile)
