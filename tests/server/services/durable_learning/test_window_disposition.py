@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -70,6 +71,15 @@ from reflexio.server.services.storage.storage_base._extraction_stream import (
     OverflowAttemptBudgetExceededError,
     Window,
 )
+
+
+@pytest.fixture(autouse=True)
+def _admitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The skip's admission recheck needs a real lease; the doubles have none."""
+    monkeypatch.setattr(
+        worker_module, "_admitted_window_write", lambda *_a: nullcontext()
+    )
+
 
 CONFIG = "input_budget_configuration_error"
 EXCEEDED = "input_budget_exceeded"
@@ -935,3 +945,32 @@ def test_a_window_storage_will_not_skip_is_held_as_before(
         ("fail_extraction_input_budget", EXCEEDED, False),
     ]
     assert health == [("worker.input_budget_failures", {"reason": EXCEEDED})]
+
+
+def test_a_skip_refused_by_learning_admission_yields_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sealed dataset or changed grant leaves the window intact."""
+    from reflexio.server.services.storage.storage_base.learning_transition import (
+        LearningTransitionBlockedError,
+    )
+
+    @contextmanager
+    def sealed(*_args: Any):
+        raise LearningTransitionBlockedError("Learning admission revision changed")
+        yield
+
+    monkeypatch.setattr(worker_module, "_admitted_window_write", sealed)
+    health: list[tuple[str, dict[str, str]]] = []
+    monkeypatch.setattr(
+        worker_module,
+        "record_health",
+        lambda name, *_a, **labels: health.append((name, labels)),
+    )
+    storage = _Storage()
+    outcome = DurableLearningWorker._handle_window_failure(
+        cast(BaseStorage, storage), _window(), "tok", InputBudgetExceededError("x")
+    )
+    assert outcome == "transition_held"
+    assert storage.calls == [("yield_extraction_turn", "u1")]
+    assert health == [("learning.transition_held", {"kind": "counter"})]

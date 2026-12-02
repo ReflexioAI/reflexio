@@ -305,7 +305,12 @@ async def publish_user_interaction(
                 },
             )
         response.warnings = [*response.warnings, *payload.payload_warnings()]
-        if not response.success or not wait_for_response:
+        if (
+            not response.success
+            or not wait_for_response
+            or response.learning_status in TERMINAL_LEARNING_STATUSES
+        ):
+            # A replay can already carry a final result; waiting adds nothing.
             return response
         if not acquire_waiter(org_id):
             response.learning_status = "deferred"

@@ -127,3 +127,31 @@ def test_an_unowned_legacy_window_is_not_skipped(storage):
         "SELECT completed_seq,window_id,attempts FROM extraction_cursors"
     ).fetchall()
     assert [tuple(r) for r in after] == [tuple(r) for r in before]
+
+
+def test_erasing_the_skipped_part_of_a_request_clears_the_skip(storage):
+    publish(storage, 4, request_id="split", width=2, stride=2)
+    user, token = storage.claim_extraction("split-test", 300)
+    first = storage.prepare_extraction(user, token)
+    assert first is not None
+    storage.skip_extraction_window(first, token, "input_budget_exceeded", "E@x.py:1")
+    storage.release_user_extraction(user, token)
+    user, token = storage.claim_extraction("split-test", 300)
+    second = storage.prepare_extraction(user, token)
+    assert second is not None and second.predecessor == first.end_seq
+    with storage.commit_scope():
+        storage.complete_extraction(second, token, {})
+        storage.ack_extraction_effects(second.window_id)
+    assert storage.extraction_status("u", "split") == {
+        "status": "skipped",
+        "reason": "input_budget_exceeded",
+    }
+    storage.conn.execute(
+        "DELETE FROM interactions WHERE user_id='u' AND ingestion_seq<=?",
+        (first.end_seq,),
+    )
+    storage.conn.commit()
+    assert storage.extraction_status("u", "split") == {
+        "status": "done",
+        "reason": "covered",
+    }

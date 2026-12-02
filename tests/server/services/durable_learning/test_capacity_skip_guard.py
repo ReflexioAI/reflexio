@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib
 import logging
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, cast
 
@@ -112,6 +113,9 @@ def test_only_capacity_failures_skip_a_window(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(worker_module, "record_health", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        worker_module, "_admitted_window_write", lambda *_a: nullcontext()
+    )
     monkeypatch.setattr(worker_module, "_report_turn_failure", lambda *_a, **_k: None)
     classes = _server_exception_classes()
     assert len(classes) > 100, "the class walk found too little to be a guard"

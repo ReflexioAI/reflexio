@@ -8,7 +8,8 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, assert_never
@@ -181,6 +182,26 @@ def _single_locator(exc: BaseException) -> str:
 def exception_detail(exc: BaseException) -> str:
     """The same bounded, value-free diagnostic at every worker boundary."""
     return f"error={type(exc).__name__} at={exception_locator(exc)}"
+
+
+@contextmanager
+def _admitted_window_write(storage: BaseStorage, window: Window) -> Iterator[None]:
+    """Bind ``window`` as the learning root and open its business write.
+
+    The executor's own binding has ended by the time a failure is handled, so
+    a write that changes learning state rebinds and rechecks the admission.
+    """
+    from reflexio.server.services.durable_learning.learning_admission import (
+        LearningWork,
+        learning_business_write,
+        learning_work_scope,
+    )
+
+    work = LearningWork(
+        storage.org_id, window.project_id, window.user_id, "window", window.window_id
+    )
+    with learning_work_scope(storage, work), learning_business_write(storage):
+        yield
 
 
 def _user_ref(user_id: str) -> str:
@@ -446,10 +467,12 @@ class DurableLearningWorker:
         (:meth:`_skip_window`). Every other hold, and a legacy window storage
         will not skip, keeps the cursor.
         """
-        if hold.label in SKIPPABLE_HOLDS and DurableLearningWorker._skip_window(
-            storage, window, token, exc, hold
-        ):
-            return "skipped"
+        if hold.label in SKIPPABLE_HOLDS:
+            outcome = DurableLearningWorker._skip_window(
+                storage, window, token, exc, hold
+            )
+            if outcome is not None:
+                return outcome
         parked = storage.fail_extraction_input_budget(
             window, token, hold.reason, park=hold.park
         )
@@ -485,16 +508,34 @@ class DurableLearningWorker:
         token: str,
         exc: Exception,
         hold: HoldInput,
-    ) -> bool:
+    ) -> str | None:
         """Close a window the input budget can never fit; nothing is learned.
 
-        Only the class and source coordinates are logged and stored; messages
-        may contain customer content. False when storage keeps the window (an
-        unowned legacy window), which is then held as before.
+        The close is a learning business write: it rechecks the admitted
+        learning revision in the same transaction, so a sealed dataset or a
+        changed grant leaves the window intact and the turn yields, as for any
+        held transition. Only the class and source coordinates are logged and
+        stored; messages may contain customer content. None when storage keeps
+        the window (an unowned legacy window), which is then held as before.
         """
+        from reflexio.server.services.durable_learning.learning_admission import (
+            learning_transition_is_held,
+        )
+
         error = f"{type(exc).__name__}@{exception_locator(exc)}"
-        if not storage.skip_extraction_window(window, token, hold.reason, error):
-            return False
+        try:
+            with _admitted_window_write(storage, window):
+                skipped = storage.skip_extraction_window(
+                    window, token, hold.reason, error
+                )
+        except Exception as fenced:
+            if not learning_transition_is_held(fenced):
+                raise
+            storage.yield_extraction_turn(window.user_id, token)
+            record_health("learning.transition_held", 1, kind="counter")
+            return "transition_held"
+        if not skipped:
+            return None
         logger.warning(
             "event=extraction_window_skipped kind=%s reason=%s error=%s inputs=%d",
             window.kind,
@@ -503,7 +544,7 @@ class DurableLearningWorker:
             sum(1 for m in window.manifest if m["seq"] > window.predecessor),
         )
         record_health("worker.windows_skipped", reason=hold.reason)
-        return True
+        return "skipped"
 
     @staticmethod
     def _retry_window(

@@ -197,6 +197,9 @@ class CoverageSnapshot:
     cursors: list[dict[str, Any]]
     now: float | None
     lease_until: float | None
+    # Set by the portable snapshot so a skip is reported only when the request
+    # still has an input in the skipped window; None keeps the range check.
+    request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2005,7 +2008,7 @@ class ExtractionStreamStore:
         )
         # Portable backends retain lazy clock/lease reads. Remote overrides can
         # supply both values with their consolidated snapshot statement.
-        return CoverageSnapshot(admission, surviving, cursors, None, None)
+        return CoverageSnapshot(admission, surviving, cursors, None, None, request_id)
 
     def _skipped_coverage(
         self,
@@ -2014,6 +2017,7 @@ class ExtractionStreamStore:
         admission: dict[str, Any],
         surviving: int,
         kinds: Sequence[str],
+        request_id: str | None = None,
     ) -> str | None:
         """The skip reason of a window that closed part of this request unlearned.
 
@@ -2022,19 +2026,31 @@ class ExtractionStreamStore:
         request's arrival range ``[min_seq, surviving]`` are an ``end_seq``
         range on the completed-window index, bounded above by the first window
         reaching ``surviving``. ``effects`` is read as text so every backend
-        filters it without a JSON function.
+        filters it without a JSON function. With ``request_id``, the skipped
+        window must still hold one of the request's inputs, so erasing the
+        skipped part of a request clears the report.
         """
         table = db.table("extraction_windows")
         project = current_project_id() or ""
         low = int(admission["min_seq"])
+        surviving_sql, surviving_params = "", ()
+        if request_id is not None:
+            surviving_sql = (
+                f"AND EXISTS(SELECT 1 FROM {db.table('interactions')} i "
+                "WHERE i.user_id=w.user_id AND i.request_id=? "
+                "AND i.ingestion_seq>w.predecessor AND i.ingestion_seq<=w.end_seq) "
+            )
+            surviving_params = (request_id,)
         for kind in kinds:
             rows = db.query(
-                f"SELECT effects FROM {table} WHERE user_id=? AND kind=? "
-                "AND project_id=? AND completed=1 AND end_seq>=? AND end_seq<=COALESCE("
+                f"SELECT w.effects FROM {table} w WHERE w.user_id=? AND w.kind=? "
+                "AND w.project_id=? AND w.completed=1 AND w.end_seq>=? "
+                "AND w.end_seq<=COALESCE("
                 f"(SELECT MIN(end_seq) FROM {table} WHERE user_id=? AND kind=? "
                 "AND project_id=? AND completed=1 AND end_seq>=?),?) "
-                "AND predecessor<? AND effects_done=1 "
-                "AND CAST(effects AS TEXT) LIKE ? ORDER BY end_seq LIMIT 1",
+                "AND w.predecessor<? AND w.effects_done=1 "
+                f"AND CAST(w.effects AS TEXT) LIKE ? {surviving_sql}"
+                "ORDER BY w.end_seq LIMIT 1",
                 (
                     user_id,
                     kind,
@@ -2047,6 +2063,7 @@ class ExtractionStreamStore:
                     surviving,
                     surviving,
                     SKIP_EFFECTS_PATTERN,
+                    *surviving_params,
                 ),
             )
             if rows:
@@ -2087,7 +2104,7 @@ class ExtractionStreamStore:
         ]
         if not pending:
             skipped = self._skipped_coverage(
-                db, user_id, admission, surviving, required
+                db, user_id, admission, surviving, required, snapshot.request_id
             )
             if skipped is not None:
                 return {"status": "skipped", "reason": skipped}
