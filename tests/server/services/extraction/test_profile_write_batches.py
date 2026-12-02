@@ -351,3 +351,17 @@ def test_record_turn_reads_a_salvaged_cut_off_from_the_finish_reason():
     )
     assert state.record_turn(stopped, completed=True, log_context="") == "finished"
     assert len(state.profiles) == 2
+
+
+def test_a_cut_off_repeat_shrinks_before_it_counts_as_a_repeat():
+    """The cut-off may have hidden the new profiles: ask for fewer first."""
+    state = ProfileWriteBatches(size=4)
+    state.accept(_reply(0, 1, 2, 3))
+    state.repeated = PROFILE_WRITE_MAX_REPEATED_REPLIES
+    assert not state.accept(_reply(0), cut_off=True)
+    assert state.repeated == PROFILE_WRITE_MAX_REPEATED_REPLIES
+    # At a single profile there is nothing smaller to ask for, so it is a
+    # repeat again, and bounded as one.
+    state.size = 1
+    with pytest.raises(ProfileWriteRepeatedError):
+        state.accept(_reply(0), cut_off=True)

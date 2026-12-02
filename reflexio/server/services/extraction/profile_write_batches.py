@@ -226,6 +226,10 @@ class ProfileWriteBatches:
                 seen.add(identity)
                 new.append(profile)
         if not new:
+            if cut_off and self.size > 1:
+                # The cut-off may have hidden the new profiles: the caller
+                # asks for a smaller page, which the halvings bound.
+                return False
             # Repeating written profiles is not "none remain": that answer is
             # the empty reply the instruction asks for.
             if self.repeated >= PROFILE_WRITE_MAX_REPEATED_REPLIES:
