@@ -139,8 +139,10 @@ class ProfileWriteBatches:
             written = json.dumps(
                 [
                     {
+                        # Content and lifecycle flags only: the quotes are
+                        # already in the seed, and copying them into every
+                        # page would grow each request with the list.
                         "content": profile.get("content"),
-                        "source_span": profile.get("source_span"),
                         "has_storage_deadline": profile.get("explicit_storage_deadline")
                         is not None,
                         "has_forget_quote": profile.get("explicit_forget_quote")
