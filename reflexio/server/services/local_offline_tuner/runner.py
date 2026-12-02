@@ -741,6 +741,9 @@ def finish_local_playbook_attempt(
         attempt.configurator, attempt.storage, attempt.gates, stop_requested
     )
     sent: list[bool] = []
+    # Read when the hook refuses an unsent call, not when the attempt ends:
+    # the switch may be back on by then, or go off after another failure.
+    withheld: list[bool] = []
 
     def recording_hook(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
@@ -755,7 +758,14 @@ def finish_local_playbook_attempt(
             return within(seconds) if callable(within) else dispatch()
 
         send.within = send_within  # type: ignore[attr-defined]
-        return hook(params, hard_timeout, send)
+        try:
+            return hook(params, hard_timeout, send)
+        except BaseException:
+            if not sent and _stopped_or_switched_off(
+                attempt.configurator, stop_requested
+            ):
+                withheld.append(True)
+            raise
 
     try:
         with completion_io_scope(recording_hook):
@@ -776,11 +786,7 @@ def finish_local_playbook_attempt(
         )
         raise
     label = outcome_label(result)
-    if (
-        result.decision is None
-        and not sent
-        and _stopped_or_switched_off(attempt.configurator, stop_requested)
-    ):
+    if result.decision is None and withheld and not sent:
         # Switched off or stopping before the first model call: no model was
         # asked, so the playbook stays eligible, as after a rate limit.
         label = RETRY_ELIGIBLE_OUTCOME

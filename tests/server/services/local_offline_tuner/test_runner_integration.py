@@ -277,7 +277,7 @@ def test_switching_off_mid_run_stops_the_next_model_call(
     assert json.loads(sidecar.read_text()) == {"enabled": False}
 
 
-@pytest.mark.parametrize("cause", ["switch_off", "stop"])
+@pytest.mark.parametrize("cause", ["switch_off", "stop", "switched_back_on"])
 def test_a_switch_off_or_stop_before_the_first_call_keeps_the_playbook(
     cli_context: Any, monkeypatch: pytest.MonkeyPatch, cause: str
 ) -> None:
@@ -296,10 +296,21 @@ def test_a_switch_off_or_stop_before_the_first_call_keeps_the_playbook(
     start = runner.begin_local_playbook_attempt(cli_context)
     assert start.attempt is not None
     stopping = cause == "stop"
-    if cause == "switch_off":
+    if cause != "stop":
         cli_context.configurator.set_offline_tuner_config(
             OfflineTunerConfig(enabled=False)
         )
+    if cause == "switched_back_on":
+        # On again before the attempt ends: the refusal itself is what counts.
+        real_label = runner.outcome_label
+
+        def label_after_switching_on(result: Any) -> str:
+            cli_context.configurator.set_offline_tuner_config(
+                OfflineTunerConfig(enabled=True)
+            )
+            return real_label(result)
+
+        monkeypatch.setattr(runner, "outcome_label", label_after_switching_on)
 
     label = runner.finish_local_playbook_attempt(
         start.attempt, stop_requested=lambda: stopping
