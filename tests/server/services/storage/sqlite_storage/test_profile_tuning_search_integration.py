@@ -263,15 +263,29 @@ def test_confirmed_correction_is_served_as_the_canonical_profile(
 
 
 @pytest.mark.usefixtures("customer_search")
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE profiles SET tags = '[\"edited\"]' WHERE profile_id = ?",
+        # A re-embedded predecessor (same text, new vector) is a drift too.
+        "UPDATE profiles SET embedding = json_array(1.0) WHERE profile_id = ?",
+    ],
+)
 def test_changed_predecessor_stops_serving(
-    world: SearchWorld, storage: SQLiteStorage
+    world: SearchWorld, storage: SQLiteStorage, change: str
 ) -> None:
+    """A proposal saved earlier is served only while the predecessor is unchanged."""
     world.pending(world.load())
-    storage.conn.execute(
-        "UPDATE profiles SET tags = '[\"edited\"]' WHERE profile_id = ?", (PROFILE,)
-    )
+    storage.conn.execute(change, (PROFILE,))
     storage.conn.commit()
-    assert_canonical(storage)
+    if "embedding" in change:
+        # The tea vector is gone, so only lexical retrieval can find the row.
+        assert search(storage, "coffee") == []
+        (canonical,) = search(storage, "tea")
+        assert canonical.content == "Drinks tea."
+        assert PROVISIONAL_PROFILE_FEATURE not in (canonical.custom_features or {})
+    else:
+        assert_canonical(storage)
 
 
 @pytest.mark.usefixtures("customer_search")
@@ -533,3 +547,13 @@ def test_a_served_marker_is_never_stored(
     assert storage.update_user_profile_by_id(USER, PROFILE, edited)
     (stored,) = storage.get_user_profile(USER)
     assert PROVISIONAL_PROFILE_FEATURE not in (stored.custom_features or {})
+
+
+@pytest.mark.usefixtures("customer_search")
+def test_coverage_keeps_the_final_token_prefix_match(
+    world: SearchWorld, storage: SQLiteStorage
+) -> None:
+    world.add_profile("profile-colors", "Likes black colors.", [world.anchor])
+    world.pending(world.load(), content="Drinks black coffee.")
+    (first,) = search(storage, "black coff", top_k=1)
+    assert first.profile_id == PROFILE

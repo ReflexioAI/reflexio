@@ -363,27 +363,29 @@ class ProfileSearchMixin:
     ) -> list[float]:
         """Share of the query's terms each row matches in its own FTS index.
 
-        Each term is matched by the index itself, so the tokenizer and Porter
-        stemming are the ones the lexical leg used. Indexed content only: the
+        Each term is matched by the index itself, so the tokenizer, Porter
+        stemming and the final token's prefix match are the ones the lexical
+        leg used (``_sanitize_fts_query``). Indexed content only: the
         ``content`` column of ``profiles_fts``, the one of the pending index.
         """
-        terms = sorted(
-            {
-                token.lower()
-                for token in _FTS_TOKEN_RE.findall(unicodedata.normalize("NFKC", query))
-                if token not in _FTS_OPERATORS
-            }
-        )
+        tokens = [
+            token
+            for token in _FTS_TOKEN_RE.findall(unicodedata.normalize("NFKC", query))
+            if token not in _FTS_OPERATORS
+        ]
+        terms = {'"' + token.lower().replace('"', '""') + '"' for token in tokens[:-1]}
+        if tokens:
+            terms.add('"' + tokens[-1].lower().replace('"', '""') + '"*')
         if not rows or not terms:
             return [0.0] * len(rows)
         keys = json.dumps([row[row_key] for row in rows])
         hits: dict[Any, int] = {}
-        for term in terms:
+        for term in sorted(terms):
             search_runtime.checkpoint()
             matched = self._fetchall(
                 f"SELECT {key_column} FROM {table} WHERE {table} MATCH ? "  # noqa: S608
                 f"AND {key_column} IN (SELECT value FROM json_each(?))",
-                ('content: "' + term.replace('"', '""') + '"', keys),
+                ("content: " + term, keys),
             )
             for (key,) in matched:
                 hits[key] = hits.get(key, 0) + 1
@@ -459,6 +461,7 @@ class ProfileSearchMixin:
                       LIMIT ?"""
             params_list: list[object] = [fts_query, *lexical_params, overfetch]
             fts_rows = self._fetchall(sql, tuple(params_list))
+            pending_rows: list[Any] = []
             if overlays:
                 pending_sql = f"""SELECT p.*, a.attempt_id AS overlay_attempt_id
                               FROM profile_tuning_pending_fts f
@@ -473,6 +476,7 @@ class ProfileSearchMixin:
                 pending_rows = self._fetchall(
                     pending_sql, (fts_query, pending_ids, *params)
                 )
+            if pending_rows:
                 fts_rows = _merge_by_coverage(
                     fts_rows,
                     self._term_coverage(
