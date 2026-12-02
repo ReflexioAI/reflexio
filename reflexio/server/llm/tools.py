@@ -227,6 +227,10 @@ class ToolLoopResult(BaseModel):
     # ... from``) and durable work can tell a provider outage from its own
     # failure. Never serialized; its message may hold tenant text.
     error: BaseException | None = Field(default=None, exclude=True, repr=False)
+    # Runtime-only: the provider finish reason of the accepted structured
+    # answer. ``"length"`` means the reply was cut off by its output limit and
+    # the client salvaged its complete list items, so the answer may be short.
+    finish_reason: str | None = Field(default=None, exclude=True)
 
     @property
     def failure_label(self) -> str:
@@ -893,6 +897,7 @@ def run_tool_loop(
                             # one LLM call consumed, mirroring the finish_tool path.
                             max_steps_remaining=max_steps - _step - 1,
                             provenance=provenance,
+                            finish_reason=completion.finish_reason,
                         )
                 # No response_format requested (or nothing parseable): the finish
                 # handler did NOT run, so no structured output was committed.

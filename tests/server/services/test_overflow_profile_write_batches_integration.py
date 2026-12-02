@@ -343,3 +343,30 @@ def test_reply_that_never_fits_is_bounded_by_the_truncation_guard(
     }
     assert storage.count_all_profiles() == 0
     assert "ProfileWriteTruncatedError" not in caplog.text
+
+
+def test_salvaged_cut_off_page_does_not_end_the_write(pipeline, monkeypatch):
+    """A cut-off reply whose complete profiles the client salvaged is not "done".
+
+    The salvaged page is shorter than asked, which read as the model's last
+    page and published only what fit before the cut.
+    """
+    salvaged: list[int] = []
+
+    def cut_mid_list(params, hard_timeout):
+        size = _requested_size(params)
+        if _extraction_request(params) and size is not None and size > 2:
+            last = str(params["messages"][-1].get("content", ""))
+            remaining = [p for p in _POOL if p["content"] not in last]
+            if len(remaining) > 2:
+                salvaged.append(1)
+                complete = json.dumps({"profiles": remaining[:2]})[:-2]
+                body = complete + ', {"content": "The user'
+                cap = params.get("max_tokens") or 8192
+                return _response(body, "length", cap)
+        return _model(params, hard_timeout)
+
+    storage, _window_id, _dispatch = _run(pipeline, monkeypatch, cut_mid_list, turns=0)
+    assert salvaged
+    assert storage.extraction_status("u", "batched")["status"] == "done"
+    assert _published(storage) == sorted(profile["content"] for profile in _POOL)

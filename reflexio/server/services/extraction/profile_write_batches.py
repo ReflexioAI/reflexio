@@ -14,10 +14,11 @@ profiles, none of those already written. An empty reply, or a reply with fewer
 than ``size`` profiles all of which are new, ends the child. A reply
 that only repeats written profiles does not: the next request carries a
 correction, and ``PROFILE_WRITE_MAX_REPEATED_REPLIES`` bounds such replies in a
-row. At most ``size`` new profiles of a reply are kept, so an oversized reply
-never ends the child and its remainder is asked for again. A reply cut off by
-its output limit halves ``size`` for the next request, so the retry is a
-different request. At a single profile the identical request is resent; the
+row. A reply with more than ``size`` new profiles keeps them all but is charged
+one page per ``size`` of them, so the batch allowance still bounds the total,
+and it never ends the child. A reply cut off by its output limit halves
+``size`` for the next request, so the retry is a different request; when the
+client salvaged its complete profiles, they are kept but never end the child. At a single profile the identical request is resent; the
 coordinator's ``MAX_TRUNCATED_REQUEST_DISPATCHES`` guard and the child's step
 budget bound those resends, as they bound every truncated request.
 
@@ -111,7 +112,7 @@ class ProfileWriteBatches:
     # Consecutive replies that added nothing and were not empty.
     repeated: int = 0
     last_returned: int = field(default=0, compare=False)
-    last_dropped: int = field(default=0, compare=False)
+    last_oversized: bool = field(default=False, compare=False)
 
     @classmethod
     def restore(cls, saved: Any) -> ProfileWriteBatches:
@@ -196,19 +197,25 @@ class ProfileWriteBatches:
         return [{"role": "user", "content": text}]
 
     def accept(
-        self, output: BaseModel | None, provenance: ModelProvenance | None = None
+        self,
+        output: BaseModel | None,
+        provenance: ModelProvenance | None = None,
+        *,
+        cut_off: bool = False,
     ) -> bool:
         """Record one validated reply; return whether the child has finished.
 
-        Only an explicit empty reply, or a short one whose every profile is new,
-        ends the write. A reply that adds nothing gets a bounded correction. Raises
-        before changing any state, so a failed turn resends the saved request.
+        Only an explicit empty reply, or a short one whose every profile is new
+        and that was not cut off by its output limit (``cut_off``: the client
+        salvaged the complete items of a truncated reply), ends the write. A
+        reply that adds nothing gets a bounded correction. Raises before
+        changing any state, so a failed turn resends the saved request.
         """
         if not isinstance(output, StructuredProfilesOutput):
             raise ExtractionInputIntegrityError("Profile write reply schema changed")
         batch = [profile.model_dump(mode="json") for profile in output.profiles or []]
         self.last_returned = len(batch)
-        self.last_dropped = 0
+        self.last_oversized = False
         if not batch:
             return True
         seen = {_identity(profile) for profile in self.profiles}
@@ -227,22 +234,24 @@ class ProfileWriteBatches:
                 )
             self.repeated += 1
             return False
-        if self.batches >= PROFILE_WRITE_MAX_BATCHES:
+        # The size is enforced against the allowance: a reply over it is
+        # charged one page per ``size`` new profiles. Its profiles are kept,
+        # not dropped, because they are validated and the model need not
+        # return them again.
+        pages = -(-len(new) // self.size)
+        if self.batches + pages > PROFILE_WRITE_MAX_BATCHES:
             raise InputBudgetExceededError("Profile write exceeded its batch allowance")
-        # The size is enforced, not only requested. The dropped profiles are
-        # not lost: a reply over the size never ends the write, and the next
-        # request asks for every profile not yet listed.
-        kept = new[: self.size]
-        self.last_dropped = len(new) - len(kept)
-        for profile in kept:
+        self.last_oversized = len(batch) > self.size
+        for profile in new:
             self.profiles.append(profile)
             self.models.append(asdict(provenance or ModelProvenance()))
-        self.batches += 1
+        self.batches += pages
         self.repeated = 0
-        # A short reply ends the write as the instruction says, unless it also
-        # repeated a written profile: a model that is not following the list
-        # is not trusted to have run out, so the next page asks again.
-        return len(batch) < self.size and len(new) == len(batch)
+        # A short reply ends the write as the instruction says, unless it was
+        # cut off, or it also repeated a written profile: a model that is not
+        # following the list is not trusted to have run out. Either way the
+        # next page asks again.
+        return not cut_off and len(batch) < self.size and len(new) == len(batch)
 
     def record_turn(
         self, result: ToolLoopResult, *, completed: bool, log_context: str
@@ -256,17 +265,27 @@ class ProfileWriteBatches:
         """
         if completed:
             before = len(self.profiles)
-            finished = self.accept(result.structured_output, result.provenance)
+            cut_off = result.finish_reason == "length"
+            finished = self.accept(
+                result.structured_output, result.provenance, cut_off=cut_off
+            )
+            size = self.size
+            if cut_off:
+                # The salvaged page did not fit: ask for fewer next time.
+                self.shrink()
             _ops_logger.info(
                 "event=profile_write_batch %s batch=%d returned=%d added=%d "
-                "dropped=%d repeated=%d total=%d size=%d finished=%s",
+                "oversized=%s cut_off=%s repeated=%d total=%d size=%d "
+                "next_size=%d finished=%s",
                 log_context,
                 self.batches,
                 self.last_returned,
                 len(self.profiles) - before,
-                self.last_dropped,
+                self.last_oversized,
+                cut_off,
                 self.repeated,
                 len(self.profiles),
+                size,
                 self.size,
                 finished,
             )

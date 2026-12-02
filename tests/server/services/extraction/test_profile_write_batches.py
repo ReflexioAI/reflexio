@@ -104,18 +104,38 @@ def test_repeated_duplicate_only_replies_are_bounded_and_never_finish():
     assert [p["content"] for p in restored.profiles] == ["fact 0"]
 
 
-def test_an_oversized_reply_keeps_at_most_size_new_profiles():
-    """#1264 item 4: the size is enforced, not only requested."""
+def test_an_oversized_reply_is_charged_by_size_and_loses_nothing():
+    """#1264 item 4: the size is enforced against the allowance, not dropped."""
     state = ProfileWriteBatches(size=2)
+    # Five new profiles at size 2: all kept (they are validated, and nothing
+    # makes the model return them again), charged as three pages, and the
+    # reply never ends the write.
     assert not state.accept(_reply(0, 1, 2, 3, 4))
-    assert [p["content"] for p in state.profiles] == ["fact 0", "fact 1"]
-    assert len(state.models) == 2
-    # Duplicates are dropped before the size is applied, and an oversized
-    # reply never ends the write: the dropped profiles are asked for again.
-    assert not state.accept(_reply(0, 1, 2, 3, 4))
-    assert [p["content"] for p in state.profiles] == [f"fact {i}" for i in range(4)]
-    assert state.accept(_reply(4))
+    assert [p["content"] for p in state.profiles] == [f"fact {i}" for i in range(5)]
+    assert len(state.models) == 5
+    assert state.batches == 3
+    # Even when the next reply says none remain, nothing was dropped.
+    assert state.accept(_reply())
     assert len(state.output().profiles or []) == 5
+
+
+def test_an_oversized_reply_cannot_exceed_the_allowance():
+    state = ProfileWriteBatches(size=1)
+    for index in range(PROFILE_WRITE_MAX_BATCHES - 1):
+        state.accept(_reply(index))
+    before = state.snapshot()
+    with pytest.raises(InputBudgetExceededError):
+        state.accept(_reply(100, 101))
+    assert state.snapshot() == before
+
+
+def test_a_salvaged_cut_off_reply_is_kept_but_never_ends_the_write():
+    """A reply cut off by its output limit can parse as a short page."""
+    state = ProfileWriteBatches(size=8)
+    assert not state.accept(_reply(0), cut_off=True)
+    assert [p["content"] for p in state.profiles] == ["fact 0"]
+    assert state.accept(_reply(1, 2))
+    assert len(state.profiles) == 3
 
 
 def test_a_repeat_that_adds_a_storage_instruction_is_kept():
@@ -311,3 +331,23 @@ def test_exclusion_list_lets_a_later_page_add_a_storage_instruction():
     text = state.request_suffix()[0]["content"]
     assert '"has_storage_deadline": false' in text
     assert "only to add an explicit storage deadline or forget quote" in text
+
+
+def test_record_turn_reads_a_salvaged_cut_off_from_the_finish_reason():
+    from reflexio.server.llm.tools import ToolLoopResult, ToolLoopTrace
+
+    state = ProfileWriteBatches()
+    result = ToolLoopResult(
+        ctx=None,
+        trace=ToolLoopTrace(),
+        finished_reason="structured_output",
+        structured_output=_reply(0),
+        finish_reason="length",
+    )
+    assert state.record_turn(result, completed=True, log_context="") == "progress"
+    assert state.size == PROFILE_WRITE_BATCH_SIZE // 2  # it did not fit
+    stopped = result.model_copy(
+        update={"structured_output": _reply(1), "finish_reason": "stop"}
+    )
+    assert state.record_turn(stopped, completed=True, log_context="") == "finished"
+    assert len(state.profiles) == 2

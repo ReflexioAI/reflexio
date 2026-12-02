@@ -218,9 +218,11 @@ does: the next request carries a correction, and after
 `PROFILE_WRITE_MAX_REPEATED_REPLIES` (2) such replies in a row the next one
 fails the turn (`ProfileWriteRepeatedError`), an ordinary charged retry that
 resends the saved correction request and parks at the window ceiling rather
-than publishing an incomplete set. At most the asked number of new profiles is
-kept from a reply; an oversized reply never completes the child, so the rest
-are asked for again. Exact repeats are kept once, and each profile keeps the
+than publishing an incomplete set. A reply with more new profiles than asked
+keeps them all, is charged one page per batch size of them against the
+allowance, and never completes the child; nor does a reply cut off by its
+output limit whose complete profiles the client salvaged (they are kept and
+the batch halves). Exact repeats are kept once, and each profile keeps the
 model of the batch that wrote it. A reply cut off by its output limit halves
 the batch, so the retry is a different request. At a single profile the
 identical request is resent within the turn, as for any truncated request:
