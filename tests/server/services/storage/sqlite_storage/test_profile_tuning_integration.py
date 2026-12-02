@@ -1265,11 +1265,13 @@ def test_send_hold_lasts_until_the_call_physically_retires(
     selected = world.load()
     assert storage.reserve_profile_tuning(selected)
     reap = _send_outliving_its_caller(storage, selected)
-    assert _holds(storage) == 1
-    with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
-        world.erase()
-    storage.conn.rollback()
-    reap()
+    try:
+        assert _holds(storage) == 1
+        with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+            world.erase()
+    finally:
+        storage.conn.rollback()
+        reap()
     assert _holds(storage) == 0
     assert not list(Path(storage.db_path).parent.glob(".profile-tuning-send-*"))
     world.erase()
@@ -1282,14 +1284,16 @@ def test_a_later_scope_keeps_a_running_calls_hold(
     selected = world.load()
     assert storage.reserve_profile_tuning(selected)
     reap = _send_outliving_its_caller(storage, selected)
-    with _admitted_scope(storage, selected):
-        admit_external_compute()
-        assert _holds(storage) == 2
-    assert _holds(storage) == 1
-    with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
-        world.erase()
-    storage.conn.rollback()
-    reap()
+    try:
+        with _admitted_scope(storage, selected):
+            admit_external_compute()
+            assert _holds(storage) == 2
+        assert _holds(storage) == 1
+        with pytest.raises(sqlite3.IntegrityError, match="profile tuner send"):
+            world.erase()
+    finally:
+        storage.conn.rollback()
+        reap()
     assert _holds(storage) == 0
     world.erase()
 
