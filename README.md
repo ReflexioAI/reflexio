@@ -630,7 +630,8 @@ then `apply_input_budget_recovery`; a re-armed window gets one more attempt.
 A window that can never fit the input budget (`input_budget_exceeded`: the
 prompt, a protected record, output truncation or the provider attempt budget) is
 not parked: the worker skips it at once, without learning from it or billing it,
-and the user's later inputs are learned as usual. Its requests report
+and the user's later inputs are learned as usual; the next window does not
+reuse the skipped window's inputs as overlap context. Its requests report
 `learning_status` `skipped` with reason `input_budget_exceeded`, and the worker
 logs one WARNING `event=extraction_window_skipped` with the failure's class and
 source location. Configuration, integrity, replayed-failure and retry-ceiling
@@ -644,7 +645,8 @@ For operational measurement, `storage.learning_completion_report(start, end)`
 reports a mature acceptance cohort of at most 24 hours, using server acceptance
 time through coverage by every required extractor. Each publish counts once;
 queue waits and retries count toward the fixed 60-second target. Empty valid
-results count as coverage. The report includes overdue unfinished work and
+results count as coverage; a request covered by a skipped window counts as
+`skipped`, in the denominator but never on time. The report includes overdue unfinished work and
 unknown historical completion times in its denominator; erased/inapplicable
 inputs are explicit exclusions. It reads only bounded metadata pages, raises
 on incomplete pagination or its row cap, and cannot reconstruct erased or

@@ -56,6 +56,9 @@ _WINDOW_COMPUTE_ADMITTED = "interrupted_compute"
 # The only hold the worker closes instead of parking: a window the input
 # budget can never fit (``skip_extraction_window``). Every other hold parks.
 SKIPPABLE_HOLDS = frozenset({"input_budget_exceeded"})
+# Matches a skipped window's ``effects`` text on every backend: ``json.dumps``
+# and PostgreSQL's ``jsonb`` text both render a key as ``"key": "value"``.
+SKIP_EFFECTS_PATTERN = '%"skip_reason": "%'
 # A policy mismatch parks as a configuration error, held directly or by the
 # retry ceiling; ``reset_legacy_extraction_policy`` applies to no other hold.
 LEGACY_POLICY_HOLDS = frozenset(
@@ -947,6 +950,10 @@ class ExtractionStreamStore:
             db, user_id, kind, after, width, project_id=project_id, context=True
         )
         needed = max(stride, width - len(context)) if cursor["started"] else width
+        if context and self._skipped_at(db, user_id, kind, project_id, after):
+            # A skipped window's inputs could not fit; showing its tail to the
+            # next window as overlap context could make that window fail too.
+            context = []
         new = self._inputs(db, user_id, kind, after, width, project_id=project_id)
         # A force barrier covers all preceding work, including full windows.
         end_expr = db.admission_value("max_seq")
@@ -997,6 +1004,24 @@ class ExtractionStreamStore:
             ),
         )
         return window, 0
+
+    @staticmethod
+    def _skipped_at(
+        db: StreamSQL, user_id: str, kind: str, project_id: str, end_seq: int
+    ) -> bool:
+        """Whether the completed window ending at ``end_seq`` was skipped.
+
+        One indexed point read on the completed-window index; ``effects`` is
+        read as text so every backend filters it without a JSON function.
+        """
+        return bool(
+            db.query(
+                f"SELECT 1 AS skipped FROM {db.table('extraction_windows')} "
+                "WHERE user_id=? AND kind=? AND project_id=? AND completed=1 "
+                "AND end_seq=? AND CAST(effects AS TEXT) LIKE ? LIMIT 1",
+                (user_id, kind, project_id, end_seq, SKIP_EFFECTS_PATTERN),
+            )
+        )
 
     def prepare_extraction(self, user_id: str, token: str) -> Window | None:
         from .learning_transition import fence_learning_transition_db
@@ -1724,7 +1749,8 @@ class ExtractionStreamStore:
         attempt journal kept -- under the same lease fence, in one transaction.
         Old readers see an ordinary completed window. Its ``effects`` record
         ``skip_reason`` and ``error`` so the learning status reports the request
-        as ``skipped`` rather than covered.
+        as ``skipped`` rather than covered, and so the next window is selected
+        without this window's tail as overlap context (``_select``).
 
         Args:
             window (Window): The active window being skipped.
@@ -1835,14 +1861,22 @@ class ExtractionStreamStore:
                 ),
             )
         # Same backlog-clock rule as a completion: progress restarts it
-        # unless a sibling cursor is still failing.
+        # unless a sibling cursor is still failing or waiting out a provider.
         db.query(
             f"UPDATE {db.table('learning_work')} SET due_at=0,"
             "pending_since=CASE WHEN pending_since>0 AND NOT EXISTS ("
-            f"SELECT 1 FROM {db.table('extraction_cursors')} WHERE user_id=? AND attempts>0"
+            f"SELECT 1 FROM {db.table('extraction_cursors')} WHERE user_id=? "
+            "AND (attempts>0 OR last_error LIKE ?)"
             ") THEN ? ELSE pending_since END "
             "WHERE org_id=? AND user_id=? AND lease_token=?",
-            (window.user_id, now, self.org_id, window.user_id, token),
+            (
+                window.user_id,
+                f"{PROVIDER_WAIT_PREFIX}%",
+                now,
+                self.org_id,
+                window.user_id,
+                token,
+            ),
         )
 
     def suspend_extraction(self, window: Window, token: str) -> None:
@@ -1988,7 +2022,7 @@ class ExtractionStreamStore:
                     surviving,
                     surviving,
                     surviving,
-                    '%"skip_reason": "%',
+                    SKIP_EFFECTS_PATTERN,
                 ),
             )
             if rows:

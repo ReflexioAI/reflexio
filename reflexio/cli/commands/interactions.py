@@ -243,6 +243,15 @@ def _render_publish_result(
             f"  Extraction: deferred{suffix}; it continues in the background. "
             "Check results with 'reflexio user-profiles list'."
         )
+    elif learning_status == "skipped":
+        # A window too large for the input budget was closed unlearned; zero
+        # counts here are not an empty extraction.
+        reason = getattr(result, "learning_reason", None)
+        suffix = f" ({reason})" if reason else ""
+        print_info(
+            f"  Extraction: skipped{suffix}; this input was too large to learn "
+            "from. Later interactions are learned as usual."
+        )
     elif profiles_added is not None or playbooks_added is not None:
         parts: list[str] = []
         if profiles_added is not None:
