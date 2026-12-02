@@ -29,7 +29,8 @@ one storage writer scope, so every check holds until its write commits. A
 confirmation that would publish also holds the owner's extraction lease
 (busy: ``profile_work_busy``, nothing written), claimed only after a replay,
 an unknown or closed proposal, the switch and the learning hold have been
-answered without it, and fenced again before the writes commit:
+answered without it, and fenced inside the writer before and after the
+writes, so a lost lease rolls the confirmation back:
 
 * Confirmation re-reads the proposal with ``lock=True`` (its predecessor and
   every evidence row unchanged), checks the predecessor's version, then in
@@ -414,6 +415,8 @@ def _publish_in_scope(
         _receipt_key(storage, user_id, operation_id),
         {"input_sha256": digest[0], "profile_id": successor.profile_id},
     )
+    # And still ours once every write is staged: a loss rolls them all back.
+    fence_explicit_extraction(cast("BaseStorage", storage))
     return ProfileTuningReview("confirmed", profile_id=successor.profile_id)
 
 

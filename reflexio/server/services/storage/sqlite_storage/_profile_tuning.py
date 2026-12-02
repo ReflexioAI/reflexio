@@ -226,9 +226,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_tuning_one_pending
     ON profile_tuning_attempts(profile_id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_pending_user
     ON profile_tuning_attempts(user_id) WHERE status = 'pending';
--- The review page's keyset: pending rows in reservation order.
-CREATE INDEX IF NOT EXISTS idx_profile_tuning_pending_order
-    ON profile_tuning_attempts(attempt_id) WHERE status = 'pending';
 -- An admitted send holds off its subject's erasure until hold_until (Unix
 -- time). No key to the attempt: no cascade or invalidation may end a hold.
 -- One row per dispatch scope, so a later scope for the same packet never
@@ -1373,14 +1370,16 @@ class SQLiteProfileTuningMixin:
             raise ValueError("Pending profile tuner page needs a positive limit")
         now = int(time.time())
         with self._lock:
-            # At most ``limit`` candidates, seeking the pending-order partial
-            # index from the cursor; every filter runs on those candidates, so
-            # neither the decision history nor the rest of the queue is read.
+            # At most ``limit`` candidates, read from the pending-only partial
+            # index so the retained decision history is never scanned (it
+            # holds at most one row per profile); every filter runs on those
+            # candidates.
             rows = self.conn.execute(
                 "SELECT a.attempt_id, a.user_id, a.operation_id, a.served_model, "
                 "a.reserved_at, a.governance_subject_ref, "
                 "p.content AS predecessor_content, p.expiration_timestamp "
-                "FROM profile_tuning_attempts a JOIN profiles p "
+                "FROM profile_tuning_attempts a "
+                "INDEXED BY idx_profile_tuning_pending_user JOIN profiles p "
                 "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
                 "WHERE a.status = 'pending' AND a.attempt_id > ? "
                 "ORDER BY a.attempt_id LIMIT ?",

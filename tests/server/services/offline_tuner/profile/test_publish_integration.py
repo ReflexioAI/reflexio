@@ -298,6 +298,30 @@ def test_a_lost_lease_publishes_nothing(
     assert _status(storage) == ["pending"]
 
 
+def test_a_lease_lost_mid_write_rolls_the_confirmation_back(
+    world: World, storage: SQLiteStorage, monkeypatch
+) -> None:
+    correction = world.pending(world.load())
+    before = business_state(storage)
+    real = storage.fence_user_extraction
+    fenced: list[bool] = []
+
+    def lost_after_writes(*args: Any, **kwargs: Any) -> None:
+        fenced.append(True)
+        if len(fenced) > 1:
+            raise LeaseLostError("taken over while writing")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "fence_user_extraction", lost_after_writes)
+
+    review = _confirm(storage, correction.operation_id)
+
+    assert review == ProfileTuningReview("conflict", conflict="profile_work_busy")
+    assert len(fenced) == 2
+    assert business_state(storage) == before
+    assert _status(storage) == ["pending"]
+
+
 def _lease_state(storage: SQLiteStorage) -> list[list[tuple]]:
     return [
         [tuple(row) for row in storage.conn.execute(f"SELECT * FROM {table}")]  # noqa: S608
