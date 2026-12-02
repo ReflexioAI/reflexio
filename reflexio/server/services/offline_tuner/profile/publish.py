@@ -43,7 +43,8 @@ storage writer scope, so every check holds until its write commits:
 * ``not_found``: the owner has no proposal with that id. ``conflict``: it
   exists but cannot be settled this way -- the subject is being erased, the
   proposal is closed, its predecessor or evidence changed, or (confirmation
-  only) the saved offline-tuner switch is off. A conflict writes nothing.
+  only) the saved offline-tuner switch is off or the dataset's learning
+  authority holds learning. A conflict writes nothing.
 """
 
 from __future__ import annotations
@@ -57,6 +58,7 @@ from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 from reflexio.models.api_schema.domain.entities import LineageContext, UserProfile
+from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
 from reflexio.server.services.offline_tuner.profile.dispatch import (
     OfflineTunerSwitch,
 )
@@ -75,6 +77,9 @@ from reflexio.server.services.profile.lifecycle_deadlines import (
 )
 from reflexio.server.services.storage.error import SubjectWriteBarrierError
 from reflexio.server.services.storage.storage_base import EntityType
+from reflexio.server.services.storage.storage_base.learning_transition import (
+    LearningPolicyAuthority,
+)
 from reflexio.server.work_scope import current_project_id
 
 #: The lineage actor recorded on a confirmed successor.
@@ -83,6 +88,7 @@ PROFILE_TUNER_ACTOR = "profile_offline_tuner"
 ReviewOutcome = Literal["confirmed", "rejected", "not_found", "conflict"]
 ConflictCode = Literal[
     "offline_tuner_disabled",
+    "learning_held",
     "subject_erasing",
     "proposal_closed",
     "proposal_changed",
@@ -109,6 +115,8 @@ class ProfileTuningPublisherStorage(ProfileTuningStore, Protocol):
     """The storage members a review uses: the tuner port plus profile writes."""
 
     def commit_scope(self) -> AbstractContextManager[None]: ...
+
+    def read_learning_policy_authority(self) -> LearningPolicyAuthority | None: ...
 
     def governance_subject_ref_for_user(self, user_id: str) -> str: ...
 
@@ -286,6 +294,15 @@ def _confirm_in_scope(
         return _conflict("proposal_closed")
     if not configurator.get_offline_tuner_config(read_saved=True).enabled:
         return _conflict("offline_tuner_disabled")
+    # A confirmed successor is a learning write: held while the dataset's
+    # learning authority is sealed, armed, absent or on another policy.
+    authority = storage.read_learning_policy_authority()
+    if (
+        authority is None
+        or authority.phase != "open"
+        or authority.active_policy != PROFILE_AUTHORING_POLICY
+    ):
+        return _conflict("learning_held")
     pending = storage.get_pending_profile_tuning(
         user_id=user_id, proposal_id=operation_id, lock=True
     )

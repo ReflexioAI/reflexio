@@ -11,6 +11,7 @@ import json
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import litellm
@@ -237,6 +238,46 @@ def test_confirm_refuses_while_the_switch_is_off(
     assert _status(storage) == ["pending"]
 
 
+@pytest.mark.parametrize("phase", [None, "sealed", "armed", "other-policy"])
+def test_confirm_refuses_while_learning_is_held(
+    world: World, storage: SQLiteStorage, monkeypatch, phase: str | None
+) -> None:
+    correction = world.pending(world.load())
+    authority = storage.read_learning_policy_authority()
+    assert authority is not None and authority.phase == "open"
+    held = (
+        None
+        if phase is None
+        else SimpleNamespace(phase="open", active_policy="another-policy")
+        if phase == "other-policy"
+        else SimpleNamespace(phase=phase, active_policy=authority.active_policy)
+    )
+    monkeypatch.setattr(storage, "read_learning_policy_authority", lambda: held)
+    changes = storage.conn.total_changes
+
+    review = _confirm(storage, correction.operation_id)
+
+    assert review == ProfileTuningReview("conflict", conflict="learning_held")
+    assert storage.conn.total_changes == changes
+    assert _status(storage) == ["pending"]
+
+
+def test_the_open_authority_is_read_inside_the_writer(
+    world: World, storage: SQLiteStorage, monkeypatch
+) -> None:
+    correction = world.pending(world.load())
+    real = storage.read_learning_policy_authority
+    seen: list[bool] = []
+
+    def read():
+        seen.append(storage.in_commit_scope)
+        return real()
+
+    monkeypatch.setattr(storage, "read_learning_policy_authority", read)
+    assert _confirm(storage, correction.operation_id).outcome == "confirmed"
+    assert seen == [True]
+
+
 def test_unknown_or_foreign_proposal_is_not_found(
     world: World, storage: SQLiteStorage
 ) -> None:
@@ -458,6 +499,25 @@ def test_pending_page_hides_a_proposal_whose_predecessor_changed(
     storage.conn.commit()
     page = storage.page_pending_profile_tunings(limit=10)
     assert page.items == [] and page.next_cursor is None
+
+
+def test_pending_page_hides_an_expired_predecessor(
+    world: World, storage: SQLiteStorage
+) -> None:
+    correction = world.pending(world.load())
+    storage.conn.execute(
+        "UPDATE profiles SET expiration_timestamp = 1 WHERE profile_id = ?", (PROFILE,)
+    )
+    # Rebind the guard, so only the passage of time separates the proposal
+    # from a servable one.
+    storage.conn.execute(
+        "UPDATE profile_tuning_attempts SET predecessor_guard = ? "
+        "WHERE status = 'pending'",
+        (storage._predecessor_guard(PROFILE, USER),),
+    )
+    storage.conn.commit()
+    assert storage.page_pending_profile_tunings(limit=10).items == []
+    assert _confirm(storage, correction.operation_id).conflict == "proposal_changed"
 
 
 def test_pending_page_hides_an_erasing_subject(

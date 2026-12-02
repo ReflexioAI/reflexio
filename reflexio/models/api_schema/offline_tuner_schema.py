@@ -57,7 +57,7 @@ class OfflineTunerRefusalDetail(BaseModel):
     ``admission_timed_out``, ``learning_held``, ``daily_cap_reached``,
     ``rate_limit_paused``, ``codex_allowance_low`` or
     ``codex_allowance_unknown``; for a profile correction review,
-    ``proposal_not_found`` (404), ``subject_erasing``, ``proposal_closed`` or
+    ``proposal_not_found`` (404), ``subject_erasing``, ``learning_held``, ``proposal_closed`` or
     ``proposal_changed``.
     """
 

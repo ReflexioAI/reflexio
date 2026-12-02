@@ -1378,11 +1378,13 @@ class SQLiteProfileTuningMixin:
                 "INDEXED BY idx_profile_tuning_pending_user JOIN profiles p "
                 "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
                 "WHERE a.status = 'pending' AND a.attempt_id > ? "
+                # Confirmation refuses an expired predecessor; so does the page.
+                "AND p.expiration_timestamp >= ? "
                 "AND NOT EXISTS (SELECT 1 FROM subject_write_barriers b "
                 "WHERE b.org_id = ? AND b.subject_ref = a.governance_subject_ref "
                 "AND b.status IN ('erasing', 'erased')) "
                 "ORDER BY a.attempt_id LIMIT ?",
-                (after, self.org_id, limit),
+                (after, int(time.time()), self.org_id, limit),
             ).fetchall()
             items = []
             for row in rows:

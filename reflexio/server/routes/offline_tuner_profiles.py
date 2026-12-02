@@ -175,7 +175,7 @@ def confirm_profile_correction(
 
     Raises:
         HTTPException: 404 ``proposal_not_found``; 409 ``tuner_not_composed``,
-            ``offline_tuner_disabled``, ``subject_erasing``,
+            ``offline_tuner_disabled``, ``learning_held``, ``subject_erasing``,
             ``proposal_closed`` or ``proposal_changed``.
     """
     review = confirm_profile_tuning(

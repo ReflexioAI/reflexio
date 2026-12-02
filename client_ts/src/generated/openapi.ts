@@ -2655,7 +2655,7 @@ export interface paths {
          *
          *     Raises:
          *         HTTPException: 404 ``proposal_not_found``; 409 ``tuner_not_composed``,
-         *             ``offline_tuner_disabled``, ``subject_erasing``,
+         *             ``offline_tuner_disabled``, ``learning_held``, ``subject_erasing``,
          *             ``proposal_closed`` or ``proposal_changed``.
          */
         post: operations["confirm_profile_correction_api_offline_tuner_profiles__proposal_id__confirm_post"];
@@ -4379,7 +4379,7 @@ export interface components {
          *     ``admission_timed_out``, ``learning_held``, ``daily_cap_reached``,
          *     ``rate_limit_paused``, ``codex_allowance_low`` or
          *     ``codex_allowance_unknown``; for a profile correction review,
-         *     ``proposal_not_found`` (404), ``subject_erasing``, ``proposal_closed`` or
+         *     ``proposal_not_found`` (404), ``subject_erasing``, ``learning_held``, ``proposal_closed`` or
          *     ``proposal_changed``.
          */
         OfflineTunerRefusalDetail: {
