@@ -98,7 +98,11 @@ def _answer(
     )
 
 
-@router.get("", response_model=PendingProfileCorrectionPage)
+@router.get(
+    "",
+    response_model=PendingProfileCorrectionPage,
+    responses={409: _REVIEW_RESPONSES[409]},
+)
 def list_pending_profile_corrections(
     after: int = Query(default=0, ge=0, le=MAX_CURSOR),
     limit: int = Query(default=20, ge=1, le=MAX_PAGE),
@@ -113,6 +117,10 @@ def list_pending_profile_corrections(
 
     Returns:
         PendingProfileCorrectionPage: The page and its continuation cursor.
+
+    Raises:
+        HTTPException: 409 ``tuner_not_composed`` when this storage holds no
+            profile tuner corrections.
     """
     page = _tuner_storage(context).page_pending_profile_tunings(
         after=after, limit=limit

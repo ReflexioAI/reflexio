@@ -2616,6 +2616,10 @@ export interface paths {
          *
          *     Returns:
          *         PendingProfileCorrectionPage: The page and its continuation cursor.
+         *
+         *     Raises:
+         *         HTTPException: 409 ``tuner_not_composed`` when this storage holds no
+         *             profile tuner corrections.
          */
         get: operations["list_pending_profile_corrections_api_offline_tuner_profiles_get"];
         put?: never;
@@ -10122,6 +10126,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PendingProfileCorrectionPage"];
+                };
+            };
+            /** @description Refused; nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
                 };
             };
             /** @description Validation Error */
