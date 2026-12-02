@@ -10,6 +10,7 @@ import httpx
 import litellm
 import pytest
 
+from reflexio.server.llm import token_accounting
 from reflexio.server.llm._litellm_types import (
     CompletionResult,
     LiteLLMClientError,
@@ -682,7 +683,7 @@ def test_a_review_cut_off_by_its_output_limit_is_resent_with_thinking_off(
 
 
 def test_a_cut_off_stage_turn_keeps_the_reported_reasoning_count(
-    minimax_client,
+    minimax_client, monkeypatch
 ) -> None:
     """The retained turn says whether the cut-off was spent on reasoning.
 
@@ -695,6 +696,7 @@ def test_a_cut_off_stage_turn_keeps_the_reported_reasoning_count(
     replies.extend([truncated, _minimax_reply("tool_calls")])
     assert _review(client, on_reasoning_exhausted=MagicMock()) == []
     assert [turn.reasoning_tokens for turn in client.trace.turns] == [16_300, None]
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
     dumped = client.trace.model_dump(mode="json")["turns"]
     assert dumped[0]["reasoning_tokens"] == 16_300
     assert "reasoning_tokens" not in dumped[1]

@@ -928,6 +928,9 @@ def test_mixed_transport_resume_and_ack_keep_cumulative_usage_exactly_once(
     cached_replay,
 ):
     from reflexio.models.config_schema import LLMConfig
+    from reflexio.server.llm import token_accounting
+
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
     from reflexio.server import metering_events
     from reflexio.server.llm._litellm_types import ProviderRequestGuardError
     from reflexio.server.services.durable_learning.user_lease import (

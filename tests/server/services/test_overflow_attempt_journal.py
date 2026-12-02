@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from reflexio.lib._base import create_generation_litellm_client
+from reflexio.server.llm import token_accounting
 from reflexio.server.llm._litellm_types import (
     LiteLLMConfig,
     ModelProvenance,
@@ -214,23 +215,27 @@ def test_actual_client_guard_rechecks_locked_journal_and_preserves_unknown_usage
 
 
 @pytest.mark.parametrize(
-    ("completion_details", "expected_usage"),
+    ("persist", "completion_details", "expected_usage"),
     [
         # MiniMax-M3 reports the hidden-reasoning share of the output.
-        ({"reasoning_tokens": 2}, {**USAGE, "reasoning_tokens": 2}),
+        (True, {"reasoning_tokens": 2}, {**USAGE, "reasoning_tokens": 2}),
         # A provider that reports no count records none -- never a 0.
-        (None, USAGE),
-        ({"reasoning_tokens": None}, USAGE),
+        (True, None, USAGE),
+        (True, {"reasoning_tokens": None}, USAGE),
+        # Until the compatibility floor is lifted, a previous image must be
+        # able to resume this journal, so the record keeps four fields.
+        (False, {"reasoning_tokens": 2}, USAGE),
     ],
 )
 def test_attempt_usage_records_reasoning_only_when_reported(
-    journal_pipeline, monkeypatch, completion_details, expected_usage
+    journal_pipeline, monkeypatch, persist, completion_details, expected_usage
 ):
     """Each journaled attempt keeps the provider's reasoning count, if any.
 
     The journal starts with an attempt saved before reasoning was recorded, so
     the same run also proves old four-field records still load and sum.
     """
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", persist)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-no-provider")
     monkeypatch.setenv("MOCK_LLM_RESPONSE", "false")
     old = {"id": "old", "usage": USAGE, "model_provenance": None}

@@ -28,7 +28,10 @@ from reflexio.server.llm.llm_utils import (
     make_strict_json_schema,
 )
 from reflexio.server.llm.model_defaults import ModelRole
-from reflexio.server.llm.token_accounting import reported_reasoning_tokens
+from reflexio.server.llm.token_accounting import (
+    persists_reasoning_tokens,
+    reported_reasoning_tokens,
+)
 from reflexio.server.services.storage.error import execution_input_is_busy
 
 if TYPE_CHECKING:
@@ -182,8 +185,10 @@ class ToolLoopTurn(BaseModel):
     # from the dump when unreported, so traces from providers that do not
     # report it, and traces saved before it was recorded, keep their exact
     # serialized form (procedural checkpoints compare retained turns by value).
+    # Also omitted until ``PERSIST_REASONING_TOKENS`` allows durable writes.
     reasoning_tokens: int | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None,
+        exclude_if=lambda value: value is None or not persists_reasoning_tokens(),
     )
     cost_usd: float | None = None
 

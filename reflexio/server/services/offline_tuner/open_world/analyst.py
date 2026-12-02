@@ -2072,7 +2072,7 @@ class _LiteLLMOpenWorldModelClient:
                         **served,
                         "usage_observed_responses": usage_responses,
                         "observed_response_token_lower_bounds": {
-                            **dataclasses.asdict(usage),
+                            **usage.usage_record(),
                             "total_tokens": usage.prompt_tokens
                             + usage.completion_tokens,
                         },

@@ -52,6 +52,37 @@ USAGE_RECORD_FIELDS = (
 #: the field existed) keep exactly :data:`USAGE_RECORD_FIELDS`.
 REASONING_TOKENS = "reasoning_tokens"
 
+#: Whether durable records (:meth:`RunTokenTotals.usage_record`, a dumped
+#: ``ToolLoopTurn``) WRITE :data:`REASONING_TOKENS`. Readers accept it either
+#: way; this pins only what is written.
+#:
+#: **A compatibility floor, not a feature switch.** A record written here is
+#: read back by whichever image resumes the window: mid-rollout, or after a
+#: rollback, that is the previous one. Images before this field existed refuse
+#: a usage record with a fifth key (``validate_extraction_overflow_manifest``
+#: compares the exact key set; procedural resume splats ``observed_usage`` into
+#: ``RunTokenTotals``) and silently drop an unknown trace-turn key, which the
+#: procedural checkpoint then rejects as rewritten retained work. Tolerance
+#: alone cannot protect this first addition, because the image that must
+#: tolerate it is the one already deployed (the same reasoning as
+#: ``window_codec._PERSISTED_TOKEN_FIELDS``).
+#:
+#: Removal condition: once every image that can resume a window -- serving,
+#: rolling back to, or self-hosted -- includes the tolerant readers shipped
+#: beside this constant, set it to True, then delete it in the same change.
+PERSIST_REASONING_TOKENS = False
+
+
+def persists_reasoning_tokens() -> bool:
+    """Whether durable records currently write :data:`REASONING_TOKENS`.
+
+    Read at call time so tests can exercise both sides of the floor.
+
+    Returns:
+        bool: The current :data:`PERSIST_REASONING_TOKENS`.
+    """
+    return PERSIST_REASONING_TOKENS
+
 
 def reported_reasoning_tokens(usage: Any) -> int | None:
     """Read a response's ``completion_tokens_details.reasoning_tokens``.
@@ -163,13 +194,14 @@ class RunTokenTotals:
         """Serialise for a durable usage record; see :func:`is_usage_record`.
 
         ``reasoning_tokens`` is written only when known, so an unreported count
-        is absent rather than a fabricated 0.
+        is absent rather than a fabricated 0, and only once
+        :data:`PERSIST_REASONING_TOKENS` allows it.
 
         Returns:
             dict[str, int]: The record.
         """
         record = {name: getattr(self, name) for name in USAGE_RECORD_FIELDS}
-        if self.reasoning_tokens is not None:
+        if self.reasoning_tokens is not None and persists_reasoning_tokens():
             record[REASONING_TOKENS] = self.reasoning_tokens
         return record
 

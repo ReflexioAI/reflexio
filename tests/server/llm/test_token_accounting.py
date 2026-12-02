@@ -11,6 +11,7 @@ import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+from reflexio.server.llm import token_accounting
 from reflexio.server.llm.token_accounting import (
     USAGE_RECORD_FIELDS,
     RunTokenCapture,
@@ -280,8 +281,21 @@ def test_capture_forwards_reasoning_tokens() -> None:
     assert capture.totals.reasoning_tokens == 8
 
 
-def test_usage_record_omits_unreported_reasoning() -> None:
+def test_usage_record_holds_reasoning_back_until_the_floor_allows_it() -> None:
+    """Until readers everywhere tolerate the key, records keep four fields.
+
+    A previous image resuming the window refuses a fifth usage key, so the
+    known count stays in memory (and in logs) but is not written yet.
+    """
+    totals = RunTokenTotals(prompt_tokens=10, completion_tokens=8)
+    totals.add(prompt_tokens=0, completion_tokens=0, reasoning_tokens=6)
+    assert totals.reasoning_tokens == 6
+    assert totals.usage_record() == _BILLED
+
+
+def test_usage_record_omits_unreported_reasoning(monkeypatch) -> None:
     """The durable record is exactly the billed fields when nothing was reported."""
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", True)
     totals = RunTokenTotals(prompt_tokens=10, completion_tokens=8)
     assert totals.usage_record() == _BILLED
     assert tuple(totals.usage_record()) == USAGE_RECORD_FIELDS
