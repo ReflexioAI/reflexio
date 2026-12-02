@@ -16,6 +16,7 @@ import reflexio.provider_bootstrap  # noqa: F401
 
 # isort: split
 
+import contextlib
 import json
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -25,9 +26,19 @@ from typing import Any
 
 import litellm
 import pytest
-from litellm.exceptions import InternalServerError
+from litellm.exceptions import (
+    APIConnectionError,
+    APIError,
+    InternalServerError,
+    RateLimitError,
+    ServiceUnavailableError,
+    Timeout,
+)
 
 from reflexio.models.api_schema.domain.entities import UserProfile
+from reflexio.server.llm import ProviderRequestGuardError
+from reflexio.server.llm._provider_concurrency import ProviderCapSaturatedError
+from reflexio.server.llm.completion_io import _completion_io
 from reflexio.server.llm.compute_admission import admit_external_compute
 from reflexio.server.llm.litellm_client import (
     LiteLLMClient,
@@ -45,6 +56,7 @@ from reflexio.server.services.offline_tuner.profile.dispatch import (
     dispatch_profile_tuning,
     parse_profile_tuning_reply,
     profile_tuning_messages,
+    refused_before_answer,
 )
 from reflexio.server.services.offline_tuner.profile.method import (
     prepare_decision_request,
@@ -111,6 +123,7 @@ class FakeStore:
     reserved: list[str] = field(default_factory=list)
     scopes: list[str] = field(default_factory=list)
     finished: list[dict[str, Any]] = field(default_factory=list)
+    released: list[str] = field(default_factory=list)
     in_scope: bool = False
 
     def reserve_profile_tuning(self, selected: ProfileTuningInput) -> bool:
@@ -148,6 +161,13 @@ class FakeStore:
         )
         return True
 
+    def release_profile_tuning_reservation(self, selected: ProfileTuningInput) -> bool:
+        assert not self.in_scope
+        assert self.reserved == [selected.packet.packet_id]
+        assert not self.finished
+        self.released.append(selected.packet.packet_id)
+        return True
+
     def __getattr__(self, name: str) -> Any:
         raise AssertionError(f"dispatch must not call {name}")
 
@@ -159,6 +179,7 @@ class Harness:
     configurator: DefaultConfigurator
     saved_switch: DefaultConfigurator
     replies: list[str]
+    failures: list[BaseException]
     calls: list[dict[str, Any]]
     embedded: list[str]
     store: FakeStore
@@ -200,10 +221,13 @@ def harness(
     refuse_network(monkeypatch)
 
     replies: list[str] = []
+    failures: list[BaseException] = []
     calls: list[dict[str, Any]] = []
 
     def dispatch(_self: Any, params: dict[str, Any], _deadline: Any) -> Any:
         calls.append(params)
+        if failures:
+            raise failures.pop(0)
         if replies and replies[0] == TRANSIENT:
             replies.pop(0)
             raise InternalServerError(
@@ -244,6 +268,7 @@ def harness(
         configurator=configurator,
         saved_switch=saved_switch,
         replies=replies,
+        failures=failures,
         calls=calls,
         embedded=embedded,
         store=FakeStore(),
@@ -452,6 +477,193 @@ def test_no_op_repair_fails(h: Harness, content: str) -> None:
     h.replies.append(_repair(content))
 
     _assert_failed(h, h.run())
+
+
+def _refusal(kind: str, route: Route) -> BaseException:
+    """A provider failure of ``kind``, shaped the way LiteLLM raises it."""
+    provider, model = route.provider, route.model
+    if kind == "rate-limit":
+        return RateLimitError("slow down", llm_provider=provider, model=model)
+    if kind == "unavailable":
+        return ServiceUnavailableError("down", llm_provider=provider, model=model)
+    if kind == "overloaded":
+        return APIError(529, "overloaded", llm_provider=provider, model=model)
+    if kind == "cap-saturated":
+        return ProviderCapSaturatedError("no permit")
+    if kind == "timeout":
+        return Timeout("timed out", model=model, llm_provider=provider)
+    if kind == "gateway-timeout":
+        return APIError(504, "gateway timeout", llm_provider=provider, model=model)
+    if kind == "connection":
+        return APIConnectionError("reset", llm_provider=provider, model=model)
+    assert kind == "server-error"
+    return InternalServerError("boom", llm_provider=provider, model=model)
+
+
+@pytest.mark.parametrize("kind", ["rate-limit", "overloaded", "cap-saturated"])
+def test_a_refusal_before_any_answer_releases_the_reservation(
+    h: Harness, kind: str
+) -> None:
+    """Retry later: the packet is not spent on a provider that said no."""
+    h.failures.append(_refusal(kind, h.route))
+    h.replies.append(PRESERVE)
+
+    result = h.run()
+
+    assert (result.outcome, result.served_model, result.saved) == (
+        "released",
+        None,
+        True,
+    )
+    assert len(h.calls) == 1
+    assert h.store.released == [_selected().packet.packet_id]
+    assert h.store.finished == []
+
+
+@pytest.mark.parametrize(
+    # LiteLLM can report an ambiguous upstream 500 as a 503.
+    "kind",
+    ["unavailable", "timeout", "gateway-timeout", "connection", "server-error"],
+)
+def test_an_ambiguous_provider_failure_stays_terminal(h: Harness, kind: str) -> None:
+    """The provider may have read the request: the packet is spent."""
+    h.failures.append(_refusal(kind, h.route))
+
+    result = h.run()
+
+    assert (result.outcome, result.served_model) == ("failed", None)
+    assert h.store.released == []
+    assert h.store.finished == [
+        {"outcome": "failed", "embedding": None, "served_model": None}
+    ]
+
+
+class _WalkingClient:
+    """A client whose walk sends ``first`` and then tries one more attempt.
+
+    The walk's final error is built from the second attempt alone, the way
+    a fallback or credential-retry rung reports it, so the first physical
+    call's failure is not in its chain.
+    """
+
+    def __init__(self, first: BaseException, second: str) -> None:
+        self.first, self.second, self.sent = first, second, 0
+
+    def generate_chat_response_with_provenance(self, *_: Any, **__: Any) -> Any:
+        hook = _completion_io.get()
+        assert hook is not None
+
+        def send() -> Any:
+            self.sent += 1
+            raise self.first
+
+        # The walk moves on to its next attempt.
+        with contextlib.suppress(BaseException):
+            hook({}, 1.0, send)
+        if self.second == "cap-saturated":
+            raise LiteLLMClientError("walk exhausted") from ProviderCapSaturatedError(
+                "no permit"
+            )
+        try:
+            hook({}, 1.0, send)
+        except ProviderRequestGuardError as vetoed:
+            raise vetoed from None
+        raise AssertionError("the dispatcher sends one physical call")
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "released"),
+    [
+        # A sent request timed out; the next rung found the cap full.
+        ("timeout", "cap-saturated", False),
+        # The only request sent was refused; its credential retry was vetoed.
+        ("rate-limit", "credential-retry", True),
+        ("timeout", "credential-retry", False),
+    ],
+)
+def test_release_is_decided_by_the_physical_call(
+    h: Harness, first: str, second: str, released: bool
+) -> None:
+    client = _WalkingClient(_refusal(first, h.route), second)
+    h.client = client  # type: ignore[assignment]
+
+    result = h.run()
+
+    assert client.sent == 1
+    assert result.outcome == ("released" if released else "failed")
+    assert bool(h.store.released) is released
+
+
+def test_a_correction_the_store_rejects_is_settled_failed(h: Harness) -> None:
+    """A wrong-size vector must not leave the packet reserved forever."""
+    h.replies.append(_repair())
+    rejected: list[Any] = []
+    finish = h.store.finish_profile_tuning
+
+    def strict_finish(selected: Any, outcome: Any, **kwargs: Any) -> bool:
+        if not isinstance(outcome, str):
+            rejected.append(outcome)
+            raise ValueError("Profile tuner correction requires a 4-dim embedding")
+        return finish(selected, outcome, **kwargs)
+
+    h.store.finish_profile_tuning = strict_finish  # type: ignore[method-assign]
+
+    result = h.run()
+
+    assert len(rejected) == 1
+    assert (result.outcome, result.served_model) == ("failed", h.route.served)
+    assert h.store.finished == [
+        {"outcome": "failed", "embedding": None, "served_model": h.route.served}
+    ]
+
+
+def test_a_refusal_after_an_answer_stays_terminal(h: Harness) -> None:
+    """The embedding provider refuses after the model answered: no retry."""
+    h.replies.append(_repair())
+    probes = 0
+
+    def embed(text: str) -> list[float]:
+        nonlocal probes
+        probes += 1
+        if probes > 1:
+            raise LiteLLMClientError("embedding refused") from _refusal(
+                "rate-limit", h.route
+            )
+        return list(VECTOR)
+
+    h.embed = embed
+
+    result = h.run()
+
+    assert (result.outcome, result.served_model) == ("failed", h.route.served)
+    assert h.store.released == []
+    assert h.store.finished == [
+        {"outcome": "failed", "embedding": None, "served_model": h.route.served}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error_type", "status", "released"),
+    [
+        ("RateLimitError", None, True),
+        ("ServiceUnavailableError", None, False),
+        (None, 503, False),
+        (None, 429, True),
+        (None, 529, True),
+        ("Timeout", None, False),
+        ("APIConnectionError", None, False),
+        ("InternalServerError", None, False),
+        (None, 504, False),
+    ],
+)
+def test_refusal_is_read_across_the_subprocess_boundary(
+    error_type: str | None, status: int | None, released: bool
+) -> None:
+    """A subprocess call keeps only the upstream type name and status."""
+    error = LiteLLMClientError(
+        "provider failed", upstream_error_type=error_type, upstream_status_code=status
+    )
+    assert refused_before_answer(error) is released
 
 
 def test_switch_off_between_reserve_and_dispatch_makes_no_call(h: Harness) -> None:

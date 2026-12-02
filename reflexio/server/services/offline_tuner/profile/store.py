@@ -11,7 +11,11 @@ Decision lifecycle, keyed by ``packet_id`` (unique per project)::
     pending  -> confirmed | rejected | invalidated
 
 ``reserved``
-    Written by ``reserve_profile_tuning`` before any provider I/O.
+    Written by ``reserve_profile_tuning`` before any provider I/O. To retry
+    the packet, only ``release_profile_tuning_reservation`` removes it, and
+    only while it is still ``reserved`` after a provider refusal. Erasure is
+    separate: deleting the profile, clearing the user or purging the profile
+    removes the profile's attempts in any status, settled ones included.
 ``preserve``
     The model kept the profile unchanged. Terminal.
 ``failed``
@@ -27,7 +31,8 @@ Decision lifecycle, keyed by ``packet_id`` (unique per project)::
     The owner withdrew the proposal. Terminal.
 
 Because ``packet_id`` holds no wall-clock value (see ``inputs``), a reserved
-packet is never dispatched again, on any later day.
+packet is never dispatched again, on any later day, unless its reservation
+was released because the provider refused before answering.
 
 Once erasure of a subject has begun, no member may dispatch, write or return
 that subject's tuning content: writes return False and reads return nothing.
@@ -141,6 +146,19 @@ class ProfileTuningStore(Protocol):
         """
         ...
 
+    def release_profile_tuning_reservation(self, selected: ProfileTuningInput) -> bool:
+        """Remove a packet's reservation so it can be dispatched again later.
+
+        Only for a definite refusal before any answer: a rate limit, an
+        overloaded provider, an open breaker or a full local compute cap. A
+        timeout or a server or gateway error (500/502/503/504) may have reached
+        the model and stays terminal. Call it only when no answer was received.
+        Atomically removes the packet and its evidence while the packet is
+        still ``reserved``; returns False, changing nothing, once it reached
+        any other status or no longer exists.
+        """
+        ...
+
     def finish_profile_tuning(
         self,
         selected: ProfileTuningInput,
@@ -153,7 +171,9 @@ class ProfileTuningStore(Protocol):
 
         ``served_model`` records the model the provider reported, or None when
         no provider answered. A correction requires its ``embedding`` and becomes
-        ``pending``; changed evidence settles the packet as ``invalidated``.
+        ``pending``. A correction or a ``preserve`` whose evidence or reserved
+        predecessor changed since the reservation settles the packet as
+        ``invalidated`` instead, and returns False.
         """
         ...
 

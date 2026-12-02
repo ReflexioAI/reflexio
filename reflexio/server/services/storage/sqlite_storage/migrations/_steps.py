@@ -301,6 +301,12 @@ class SQLiteSchemaMigrationsMixin:
         with self._lock:
             migrate_open_world(self.conn)
 
+    def _apply_profile_tuning_migration(self) -> None:
+        from .._profile_tuning import migrate_profile_tuning
+
+        with self._lock:
+            migrate_profile_tuning(self.conn)
+
     def _init_stall_state(self) -> None:
         init_stall_state_table(self.conn)
 

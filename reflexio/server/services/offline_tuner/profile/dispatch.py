@@ -29,7 +29,16 @@ Call sequence for one selected input:
 5. A repair is embedded through the storage's document embedding path, again
    inside the dispatch scope, then settled with ``finish_profile_tuning``
    together with the served model the provider reported. Anything else
-   settles the reservation as ``preserve`` or ``failed``.
+   settles the reservation as ``preserve`` or ``failed`` -- except a definite
+   refusal before any answer (``refused_before_answer``: a rate limit, an
+   overloaded provider, an open breaker or a full local cap),
+   which releases the reservation with ``release_profile_tuning_reservation``
+   so a later run tries the input again. It is judged from the one physical
+   call's own failure, never from the walk's final error, which a later rung
+   or a vetoed retry can replace. A timeout, a lost connection, a
+   server error or an "unavailable" (LiteLLM reports some upstream 500s as
+   503) may have reached the model, and a failure after an answer
+   arrived did, so those stay ``failed``.
 
 The request messages are the method's request, unchanged: the prompt followed
 by the decision JSON schema as the system message, and the payload as the user
@@ -55,8 +64,14 @@ from reflexio.server.llm import ProviderRequestGuardError
 from reflexio.server.llm._litellm_types import ModelProvenance
 from reflexio.server.llm.completion_io import completion_io_scope
 from reflexio.server.llm.compute_admission import external_compute_admission
-from reflexio.server.llm.failure import classify_llm_failure
+from reflexio.server.llm.failure import (
+    OutageWait,
+    Transient,
+    classify_llm_failure,
+    exception_chain,
+)
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMClientError
+from reflexio.server.llm.provider_circuit import ProviderCircuitOpenError
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
 )
@@ -96,7 +111,17 @@ RefusalCode = Literal[
     "needs_embeddings",
     "not_reserved",
 ]
-DispatchOutcome = Literal["refused", "not_dispatched", "preserve", "repair", "failed"]
+DispatchOutcome = Literal[
+    "refused", "not_dispatched", "released", "preserve", "repair", "failed"
+]
+
+#: Failures that say the provider refused the request before reading it.
+#: Type names, so the ``litellm``/``openai`` hierarchies are not imported here.
+_REFUSAL_ERROR_NAMES = frozenset({"RateLimitError"})
+#: Too many requests, overloaded. An unavailable (503: LiteLLM maps some
+#: upstream 500s to it), a gateway timeout (504), a bad gateway (502) and a
+#: server error (500) may follow a request the model read.
+_REFUSAL_STATUS_CODES = frozenset({429, 529})
 
 #: A document embedding: text in, vector out. Raises
 #: ``EmbeddingUnavailableError`` or returns an empty vector when no provider
@@ -118,8 +143,10 @@ class ProfileTuningDispatchResult:
 
     ``refused`` wrote nothing and called nothing; ``refusal`` says why.
     ``not_dispatched`` reserved the input but no provider call was made; the
-    reservation was settled ``failed``. ``preserve``, ``repair`` and ``failed``
-    name the settled decision. ``served_model`` is the model the provider
+    reservation was settled ``failed``. ``released``: the provider refused
+    before answering, so the reservation was removed (``saved`` says whether
+    the store released it) and a later run may dispatch the input again.
+    ``preserve``, ``repair`` and ``failed`` name the settled decision. ``served_model`` is the model the provider
     reported, or None when no provider answered or the route reports none.
     ``saved`` is what ``finish_profile_tuning`` returned.
     """
@@ -221,6 +248,42 @@ def accept_profile_tuning_decision(
         ):
             raise ValueError("Profile correction requires changed content")
     return decision
+
+
+def refused_before_answer(exc: BaseException) -> bool:
+    """Whether a failed call is a definite refusal that read nothing.
+
+    Provider-neutral: decided from the shared failure verdict and typed
+    attributes, never from message text or a provider, host or model name.
+    True for a full local capacity cap or an open breaker (nothing was sent),
+    and for a rate limit or an overloaded provider. False for anything that
+    may have reached the model: a timeout anywhere in the chain, a lost
+    connection, an unavailable, gateway or server error, or any other failure.
+    The caller also requires that no response arrived.
+
+    Args:
+        exc (BaseException): The failure, as the dispatcher caught it.
+
+    Returns:
+        bool: True only for a definite refusal before any answer.
+    """
+    # The breaker's state is not evidence about this call: a timeout while it
+    # is open is still a timeout.
+    verdict = classify_llm_failure(exc, consult_breaker=False)
+    if isinstance(verdict, OutageWait):
+        return True  # our own cap was full: no request was sent
+    if not isinstance(verdict, Transient) or verdict.timed_out:
+        return False
+    for link in exception_chain(exc):
+        if isinstance(link, ProviderCircuitOpenError):
+            return True
+        names = {type(link).__name__, getattr(link, "upstream_error_type", None)}
+        status = getattr(link, "upstream_status_code", None)
+        if status is None:
+            status = getattr(link, "status_code", None)
+        if names & _REFUSAL_ERROR_NAMES or status in _REFUSAL_STATUS_CODES:
+            return True
+    return False
 
 
 def _embedding(vector: Sequence[float] | None) -> list[float] | None:
@@ -364,19 +427,24 @@ def dispatch_profile_tuning(
         return ProfileTuningDispatchResult("refused", "not_reserved")
 
     dispatched = False
+    answered = False
+    #: How the one physical call failed. Release is decided from it, never from
+    #: the walk's final error: a later rung or retry can replace the evidence.
+    sent_failure: BaseException | None = None
     observed_model: str | None = None
 
     def observe(provenance: ModelProvenance) -> None:
         # Runs on each response before the client can reject it, so a decision
         # that fails later still records the model that answered.
-        nonlocal observed_model
+        nonlocal answered, observed_model
+        answered = True
         observed_model = provenance.model_name
 
     def admit_once(
         params: dict[str, Any], hard_timeout: float, dispatch: Callable[[], Any]
     ) -> Any:
         # Never alters the request: refuses before the provider, or sends it.
-        nonlocal dispatched
+        nonlocal dispatched, sent_failure
         del params, hard_timeout
         if dispatched:
             raise ProviderRequestGuardError(
@@ -387,7 +455,11 @@ def dispatch_profile_tuning(
                 "profile tuning was switched off or stopped; the call was not made"
             )
         dispatched = True
-        return dispatch()
+        try:
+            return dispatch()
+        except BaseException as failure:
+            sent_failure = failure
+            raise
 
     served_model: str | None = None
     vector: list[float] | None = None
@@ -428,6 +500,18 @@ def dispatch_profile_tuning(
             if vector is None:
                 raise EmbeddingUnavailableError("No embedding for the correction")
     except Exception as exc:  # noqa: BLE001 - settle the reservation, isolate the input
+        evidence = sent_failure if dispatched else exc
+        if not answered and evidence is not None and refused_before_answer(evidence):
+            # Retry later: the provider said no before reading the request.
+            released = store.release_profile_tuning_reservation(selected)
+            logger.log(
+                TUNER_OUTCOME_LOG_LEVEL,
+                "event=profile_tuner_released packet=%s error_class=%s released=%s",
+                packet.packet_id,
+                type(evidence).__name__,
+                released,
+            )
+            return ProfileTuningDispatchResult("released", saved=released)
         if not dispatched:
             # The provider was never reached: switched off, stopped, or the
             # reservation could no longer authorize the upload.
@@ -450,9 +534,24 @@ def dispatch_profile_tuning(
         outcome = "failed"
         vector = None
     # Settled once, outside the handler: a store failure is not a model failure.
-    saved = store.finish_profile_tuning(
-        selected, outcome, embedding=vector, served_model=served_model
-    )
+    try:
+        saved = store.finish_profile_tuning(
+            selected, outcome, embedding=vector, served_model=served_model
+        )
+    except ValueError as exc:
+        if isinstance(outcome, str):
+            raise
+        # The store rejected the correction (a vector of the wrong size, say):
+        # settle it failed rather than leave the packet reserved for good.
+        logger.warning(
+            "event=profile_tuner_correction_rejected packet=%s error_class=%s",
+            packet.packet_id,
+            type(exc).__name__,
+        )
+        outcome = "failed"
+        saved = store.finish_profile_tuning(
+            selected, outcome, served_model=served_model
+        )
     label: DispatchOutcome = outcome if isinstance(outcome, str) else "repair"
     return ProfileTuningDispatchResult(label, None, served_model, saved)
 

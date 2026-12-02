@@ -60,6 +60,26 @@ def _catalog(conn: sqlite3.Connection, limit: int) -> list[dict[str, Any]]:
     ]
 
 
+def _profile_tuning_catalog() -> list[dict[str, Any]]:
+    """Catalog rows the profile tuner migration adds over its base tables."""
+    from ._profile_tuning import migrate_profile_tuning
+
+    reference = sqlite3.connect(":memory:")
+    reference.row_factory = sqlite3.Row
+    try:
+        reference.executescript(
+            "CREATE TABLE profiles(profile_id TEXT PRIMARY KEY, created_at, status);"
+            "CREATE TABLE interactions(interaction_id INTEGER PRIMARY KEY);"
+            "CREATE TABLE requests(request_id TEXT PRIMARY KEY);"
+            "CREATE TABLE subject_write_barriers(subject_ref TEXT, status TEXT);"
+        )
+        base = _catalog(reference, 1_000)
+        migrate_profile_tuning(reference)
+        return [row for row in _catalog(reference, 1_000) if row not in base]
+    finally:
+        reference.close()
+
+
 def _owned_identifier(name: str) -> str:
     # Only names from the packaged, independently qualified schema contract.
     return '"' + name.replace('"', '""') + '"'
@@ -76,9 +96,11 @@ def _check_upgrade_schema(
     from ._extraction_stream import CURSOR_WINDOW_INDEX_DDL, CURSOR_WINDOW_INDEX_NAME
 
     expected = contract["catalog"]
-    # The authority, the optional index, the vector-pending table and the
-    # publication job-id indexes may coexist. Read one more row so no addition
-    # can hide an unsupported trailing catalog object.
+    tuning_objects = _profile_tuning_catalog()
+    # The authority, the optional index, the vector-pending table, the
+    # publication job-id indexes and the profile tuner schema may coexist.
+    # Read one more row so no addition can hide an unsupported trailing
+    # catalog object.
     job_id_indexes = [
         {
             "type": "index",
@@ -90,7 +112,9 @@ def _check_upgrade_schema(
         }
         for name, table in PUBLICATION_JOB_ID_INDEXES
     ]
-    observed = _catalog(conn, len(expected) + 4 + len(job_id_indexes))
+    observed = _catalog(
+        conn, len(expected) + 4 + len(job_id_indexes) + len(tuning_objects)
+    )
     window_index = {
         "type": "index",
         "name": CURSOR_WINDOW_INDEX_NAME,
@@ -119,11 +143,16 @@ def _check_upgrade_schema(
     has_identity = any(row["table"] == "_dataset_identity" for row in observed)
     if not has_identity:
         expected = [row for row in expected if row["table"] != "_dataset_identity"]
+    # The tuner schema is one migration step: wholly absent or wholly present.
+    present = [row for row in observed if row in tuning_objects]
+    if present and len(present) != len(tuning_objects):
+        raise _upgrade_refused("incomplete profile tuner schema")
     historical_objects = [
         row
         for row in observed
         if row not in authority_objects
         and row not in (window_index, vec_pending, *job_id_indexes)
+        and row not in tuning_objects
     ]
     if historical_objects != expected:
         raise _upgrade_refused("unsupported historical schema")
@@ -267,6 +296,24 @@ def upgrade_existing_sqlite_dataset(
             conn.commit()
             check_target()
             return SQLiteDatasetUpgradeResult(retained, False, None)
+        # Every tuner store, including the ones no foreign key or trigger
+        # keeps consistent with the attempts (orphaned evidence, indexed
+        # proposal text, send holds), must be empty before first activation.
+        for name in (
+            "profile_tuning_attempts",
+            "profile_tuning_daily_progress",
+            "profile_tuning_evidence",
+            "profile_tuning_send_holds",
+            "profile_tuning_pending_fts",
+            "profile_tuning_pending_unicode_fts",
+        ):
+            if (
+                any(row["name"] == name for row in catalog)
+                and conn.execute(
+                    f"SELECT 1 FROM {_owned_identifier(name)} LIMIT 1"  # noqa: S608 -- Fixed tuner table names.
+                ).fetchone()
+            ):
+                raise _upgrade_refused(f"retained independent control {name}")
         for name in contract["empty_controls"]:
             if conn.execute(
                 f"SELECT 1 FROM {_owned_identifier(name)} LIMIT 1"  # noqa: S608 -- Exact packaged ordinary-control table list.
