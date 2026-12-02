@@ -22,6 +22,8 @@ Call sequence for one selected input:
    A completion hook re-reads the saved switch and the stop flag immediately
    before the provider is reached and refuses a second physical call, so a
    parse retry or corrective turn is never sent. It never alters the request.
+   A switch or stop it finds there asked no model, so the reservation is
+   released (as for a refusal in step 5) and the input is tried again later.
 4. Parse the reply strictly (``parse_profile_tuning_reply``), validate it with
    the method's own prepared object, then apply two checks the method leaves
    to its host: a repair cites only the input's user messages, and it changes
@@ -179,7 +181,8 @@ class _OneCall:
     through the host's ``call_gate``. ``sent_failure`` is how the one physical
     call failed: release is decided from it, never from the walk's final
     error, which a later rung or retry can replace. ``gate_refusal`` is the
-    host gate's refusal when it refused before sending.
+    host gate's refusal when it refused before sending. ``withheld`` says
+    ``may_dispatch`` refused it: switched off or stopped, nothing sent.
     """
 
     def __init__(
@@ -191,6 +194,7 @@ class _OneCall:
         self.answered = False
         self.sent_failure: BaseException | None = None
         self.gate_refusal: BaseException | None = None
+        self.withheld = False
         self.observed_model: str | None = None
 
     def observe(self, provenance: ModelProvenance) -> None:
@@ -210,6 +214,7 @@ class _OneCall:
                 "profile tuning sends one model call; a retry was not sent"
             )
         if not self._may_dispatch():
+            self.withheld = True
             raise ProviderRequestGuardError(
                 "profile tuning was switched off or stopped; the call was not made"
             )
@@ -239,10 +244,13 @@ class ProfileTuningDispatchResult:
     """What one dispatch did.
 
     ``refused`` wrote nothing and called nothing; ``refusal`` says why.
-    ``not_dispatched`` reserved the input but no provider call was made; the
-    reservation was settled ``failed``. ``released``: the provider refused
-    before answering, so the reservation was removed (``saved`` says whether
-    the store released it) and a later run may dispatch the input again.
+    ``not_dispatched`` reserved the input but no provider call was made
+    because the reservation could no longer authorize it; it was settled
+    ``failed``. ``released``: nothing answered -- the switch went off or a
+    stop arrived before the call, the host's ``call_gate`` refused it, or the
+    provider refused before answering -- so the reservation was removed
+    (``saved`` says whether the store released it) and a later run may
+    dispatch the input again.
     ``preserve``, ``repair`` and ``failed`` name the settled decision. ``served_model`` is the model the provider
     reported, or None when no provider answered or the route reports none.
     ``saved`` is what ``finish_profile_tuning`` returned.
@@ -574,38 +582,38 @@ def dispatch_profile_tuning(
             if vector is None:
                 raise EmbeddingUnavailableError("No embedding for the correction")
     except Exception as exc:  # noqa: BLE001 - settle the reservation, isolate the input
+        release: tuple[str, BaseException] | None = None
+        evidence = call.sent_failure if call.dispatched else exc
         if call.gate_refusal is not None and not call.dispatched:
             # The host's gate refused before sending: nothing reached the
             # provider, so the input waits for the gate to open.
-            released = store.release_profile_tuning_reservation(selected)
-            logger.log(
-                TUNER_OUTCOME_LOG_LEVEL,
-                "event=profile_tuner_released packet=%s reason=call_gate "
-                "error_class=%s released=%s",
-                packet.packet_id,
-                type(call.gate_refusal).__name__,
-                released,
-            )
-            return ProfileTuningDispatchResult("released", saved=released)
-        evidence = call.sent_failure if call.dispatched else exc
-        if (
+            release = ("call_gate", call.gate_refusal)
+        elif call.withheld and not call.dispatched:
+            # Switched off or stopped after the reservation, before the call:
+            # no model was asked, so the input is decided once it runs again.
+            release = ("stopped", exc)
+        elif (
             not call.answered
             and evidence is not None
             and refused_before_answer(evidence)
         ):
             # Retry later: the provider said no before reading the request.
+            release = ("provider_refused", evidence)
+        if release is not None:
             released = store.release_profile_tuning_reservation(selected)
             logger.log(
                 TUNER_OUTCOME_LOG_LEVEL,
-                "event=profile_tuner_released packet=%s error_class=%s released=%s",
+                "event=profile_tuner_released packet=%s reason=%s "
+                "error_class=%s released=%s",
                 packet.packet_id,
-                type(evidence).__name__,
+                release[0],
+                type(release[1]).__name__,
                 released,
             )
             return ProfileTuningDispatchResult("released", saved=released)
         if not call.dispatched:
-            # The provider was never reached: switched off, stopped, or the
-            # reservation could no longer authorize the upload.
+            # The provider was never reached: the reservation could no longer
+            # authorize the upload.
             if not isinstance(
                 exc, ProviderRequestGuardError | ProfileTuningDispatchUnavailableError
             ):

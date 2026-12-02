@@ -666,20 +666,28 @@ def test_refusal_is_read_across_the_subprocess_boundary(
     assert refused_before_answer(error) is released
 
 
-def test_switch_off_between_reserve_and_dispatch_makes_no_call(h: Harness) -> None:
+def test_switch_off_between_reserve_and_dispatch_releases_the_packet(
+    h: Harness,
+) -> None:
+    """No model was asked, so the packet is not spent: a later run decides it."""
     h.store.on_reserve = h.switch_off
     h.replies.append(PRESERVE)
 
     result = h.run()
 
-    assert (result.outcome, result.served_model) == ("not_dispatched", None)
+    assert (result.outcome, result.served_model, result.saved) == (
+        "released",
+        None,
+        True,
+    )
     assert h.calls == []
-    assert h.store.finished == [
-        {"outcome": "failed", "embedding": None, "served_model": None}
-    ]
+    assert h.store.finished == []
+    assert h.store.released == [_selected().packet.packet_id]
 
 
-def test_stop_flag_between_reserve_and_dispatch_makes_no_call(h: Harness) -> None:
+def test_stop_flag_between_reserve_and_dispatch_releases_the_packet(
+    h: Harness,
+) -> None:
     stop = False
 
     def reserve() -> None:
@@ -691,9 +699,10 @@ def test_stop_flag_between_reserve_and_dispatch_makes_no_call(h: Harness) -> Non
 
     result = h.run(should_stop=lambda: stop)
 
-    assert result.outcome == "not_dispatched"
+    assert result.outcome == "released"
     assert h.calls == []
-    assert h.store.finished[0]["outcome"] == "failed"
+    assert h.store.finished == []
+    assert h.store.released == [_selected().packet.packet_id]
 
 
 def test_reserve_false_makes_no_call(h: Harness) -> None:

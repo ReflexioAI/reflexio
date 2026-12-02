@@ -451,6 +451,55 @@ def test_a_profile_deleted_while_the_call_waits_on_the_gates_is_never_sent(
     assert _ledger(context).calls.get(PROFILE, 0) == 0, "an unsent call was charged"
 
 
+@pytest.mark.parametrize("cause", ["switch_off", "stop"])
+def test_a_switch_off_or_stop_after_the_reservation_keeps_the_packet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any], cause: str
+) -> None:
+    """Reserved, then switched off or stopped before the call: nothing was asked.
+
+    The reservation is released and the day's cursor stays before the packet,
+    so the next turn decides the same packet instead of skipping it as failed.
+    """
+    route = ROUTES[0]
+    context, provider, world = _install(tmp_path, monkeypatch, contexts, route)
+    packet_id = world.load().packet.packet_id
+    stopping = [False]
+    real_reserve = context.storage.reserve_profile_tuning
+
+    def reserve(selected: Any) -> bool:
+        reserved = real_reserve(selected)
+        if cause == "switch_off":
+            context.configurator.set_offline_tuner_config(
+                OfflineTunerConfig(enabled=False)
+            )
+        else:
+            stopping[0] = True
+        return reserved
+
+    monkeypatch.setattr(context.storage, "reserve_profile_tuning", reserve)
+
+    blocked = profile_step.run_local_profile_tuner_once(
+        context, clock=idle_clock, stop_requested=lambda: stopping[0]
+    )
+
+    expected = (
+        "offline_tuner_disabled" if cause == "switch_off" else "scheduler_stopping"
+    )
+    assert (blocked.outcome, blocked.refused) == ("refused", expected), blocked
+    assert provider.profile_calls == []
+    assert _attempts(context) == [], "the unasked packet was settled"
+
+    monkeypatch.setattr(context.storage, "reserve_profile_tuning", real_reserve)
+    context.configurator.set_offline_tuner_config(OfflineTunerConfig(enabled=True))
+    stopping[0] = False
+    retried = _turn(context)
+
+    assert retried.outcome == "repair", retried
+    assert provider.profile_calls == [route]
+    (row,) = world.rows("profile_tuning_attempts")
+    assert (row["packet_id"], row["status"]) == (packet_id, "pending")
+
+
 @pytest.mark.parametrize("route", ROUTES)
 def test_a_call_lock_timeout_keeps_the_packet_for_a_later_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contexts: list[Any], route: str
