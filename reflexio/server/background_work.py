@@ -10,6 +10,9 @@ deployment replaces tasks loses nothing; reporting it at ERROR pages for a
 non-event. :func:`report_background_failure` is the single place that decides
 between a WARNING (transient, retried) and an ERROR (a bug, or an outage that
 has outlasted a rollout), and :func:`report_background_success` ends a streak.
+A failure whose condition another component already reports on its own
+throttled cadence (:func:`configure_owner_reported_failure_classifier`) is
+logged at DEBUG instead, so one condition is not reported once per tick.
 
 Escalation counts CONSECUTIVE failures of one unit of work, reset by that
 unit's next success -- the shape of a Kubernetes ``failureThreshold`` or a
@@ -61,6 +64,8 @@ _monotonic: Callable[[], float] = time.monotonic
 
 _classifier: Callable[[BaseException], bool] | None = None
 _classifier_failure_warned = False
+_owner_reported: Callable[[BaseException], bool] | None = None
+_owner_reported_failure_warned = False
 # scope -> (consecutive transient failures, first failure, last failure),
 # times from ``_monotonic``.
 _streaks: dict[str, tuple[int, float, float]] = {}
@@ -100,6 +105,29 @@ def configure_transient_failure_classifier(
     global _classifier, _classifier_failure_warned
     _classifier = fn
     _classifier_failure_warned = False
+
+
+def configure_owner_reported_failure_classifier(
+    fn: Callable[[BaseException], bool] | None,
+) -> None:
+    """Install a process-global "already reported by its owner" classifier.
+
+    Some failures are a local refusal standing in for a condition another
+    component owns and reports on its own throttled cadence -- in enterprise, a
+    database dial refused because the pooler said the target does not exist,
+    which the dial breaker reports once per backoff window. Every worker tick
+    of every unit on that target would otherwise log the same refusal, so a
+    failure this classifier accepts is logged at DEBUG, no streak changes, and
+    :func:`report_failure_at_interval` returns False. With nothing registered
+    (plain OSS) no failure is ever treated this way.
+
+    Args:
+        fn (Callable[[BaseException], bool] | None): Returns True when one
+            exception (a single link, not its chain) is such a refusal.
+    """
+    global _owner_reported, _owner_reported_failure_warned
+    _owner_reported = fn
+    _owner_reported_failure_warned = False
 
 
 def _cause_chain(exc: BaseException) -> Iterator[BaseException]:
@@ -149,6 +177,52 @@ def is_transient_failure(exc: BaseException) -> bool:
                 )
             return False
     return False
+
+
+def is_owner_reported_failure(exc: BaseException) -> bool:
+    """Whether ``exc``, or what it was raised ``from``, is reported by its owner.
+
+    Args:
+        exc (BaseException): The failure a worker caught.
+
+    Returns:
+        bool: False when no classifier is configured, or when the classifier
+            raises (a broken classifier must never hide a failure).
+    """
+    global _owner_reported_failure_warned
+    classifier = _owner_reported
+    if classifier is None:
+        return False
+    for link in _cause_chain(exc):
+        try:
+            if classifier(link):
+                return True
+        except Exception as classifier_exc:  # noqa: BLE001
+            if not _owner_reported_failure_warned:
+                _owner_reported_failure_warned = True
+                _policy_logger.warning(
+                    "event=owner_reported_failure_classifier_failed "
+                    "error_class=%s error=%s",
+                    type(classifier_exc).__name__,
+                    classifier_exc,
+                )
+            return False
+    return False
+
+
+def _log_owner_reported(
+    logger: logging.Logger, event: str, exc: BaseException, scope: str, context: str
+) -> None:
+    # DEBUG, one line, no traceback and no message text: the owner already
+    # reported the condition, and the refusal's own text names no new fact.
+    logger.debug(
+        "event=%s owner_reported=true scope=%s error_class=%s%s",
+        event,
+        scope,
+        type(exc).__name__,
+        context,
+        stacklevel=3,
+    )
 
 
 def _extend_streak(scope: str) -> tuple[int, float] | None:
@@ -213,6 +287,8 @@ def report_background_failure(
     - Transient, and the streak has reached ``_ESCALATE_AFTER_FAILURES``
       failures over at least ``_ESCALATE_AFTER_SECONDS``: ERROR with the
       traceback, marked ``escalated=true``, so a real outage still pages.
+    - Reported by its owner (:func:`configure_owner_reported_failure_classifier`):
+      DEBUG, and the streak is left as it was.
 
     Args:
         logger (logging.Logger): The worker's own logger.
@@ -231,6 +307,9 @@ def report_background_failure(
         **fields (object): Extra ``key=value`` context for the log line.
     """
     context = "".join(f" {key}={value}" for key, value in fields.items())
+    if is_owner_reported_failure(exc):
+        _log_owner_reported(logger, event, exc, scope, context)
+        return
     exc_info: BaseException | None = None if detail is not None else exc
     rendered = f" {_one_line(detail(exc))}" if detail is not None else ""
     if not is_transient_failure(exc):
@@ -310,7 +389,12 @@ def report_failure_at_interval(
             :data:`SLOW_RETRY_SECONDS`. The failure is logged directly at ERROR
             with ``retry_promised=false`` or ``slow_retry=true`` respectively;
             callers choosing a capture level should treat it as an error.
+            False for a failure reported by its owner, which is logged at DEBUG.
     """
+    if is_owner_reported_failure(exc):
+        context = "".join(f" {key}={value}" for key, value in fields.items())
+        _log_owner_reported(logger, event, exc, scope, context)
+        return False
     if interval_seconds is not None and interval_seconds <= SLOW_RETRY_SECONDS:
         report_background_failure(
             logger, event, exc, scope=scope, detail=detail, **fields
