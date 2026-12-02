@@ -230,6 +230,8 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
         self._steps = tuple(steps)
         self._clock = clock
         self._last_started: str | None = None
+        #: Steps whose backlog read failed and has not succeeded since.
+        self._failed_backlogs: set[str] = set()
 
     def tick(self) -> LocalSchedulerTick:
         """Run one tick: the switch-gated attempt unit, then retention.
@@ -284,8 +286,33 @@ class LocalOfflineTunerScheduler(ThreadedScheduler):
         """This tick's turn order; a lone tuner needs no backlog read."""
         if len(self._steps) < 2:
             return self._steps
-        backlogs = [step.backlog(context) for step in self._steps]
+        backlogs = [self._backlog(step, context) for step in self._steps]
         return turn_order(self._steps, backlogs, self._last_started)
+
+    def _backlog(self, step: LocalTunerStep, context: Any) -> int:
+        """One step's backlog; a failed read orders it as empty, reported.
+
+        The backlog only orders the turns, so one tuner's failing read must
+        not keep the other from its turn.
+        """
+        scope = f"local-tuner-backlog:{self._org_id}:{step.name}"
+        try:
+            backlog = step.backlog(context)
+        except Exception as exc:
+            report_background_failure(
+                logger,
+                "local_offline_tuner_backlog_failed",
+                exc,
+                scope=scope,
+                step=step.name,
+            )
+            self._failed_backlogs.add(step.name)
+            return 0
+        if step.name in self._failed_backlogs:
+            # Ends the failure streak; a healthy read reports nothing.
+            self._failed_backlogs.discard(step.name)
+            report_background_success(scope)
+        return backlog
 
     def _retain(self, context: Any, *, now: int, failed: list[str]) -> int | None:
         retention_scope = f"local-tuner-retention:{self._org_id}"

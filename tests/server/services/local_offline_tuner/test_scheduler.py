@@ -428,3 +428,22 @@ def test_the_profile_step_runs_scheduled_turns_with_the_ticks_clock(
     assert profile.name == profile_step.PROFILE_TUNER
     assert profile.backlog is profile_step.profile_backlog
     assert seen == [{"require_idle": True, "stop_requested": stop, "clock": clock}]
+
+
+def test_a_failing_backlog_read_does_not_keep_the_other_tuner_from_its_turn() -> None:
+    playbook = _Step("playbook", EMPTY)
+    profile = _Step("profile", EMPTY)
+    steps = [playbook.step(), profile.step()]
+
+    def broken(_context: Any) -> int:
+        raise RuntimeError("profile evidence read failed")
+
+    steps[1] = scheduler.LocalTunerStep(
+        name="profile", run=steps[1].run, backlog=broken
+    )
+    tick = scheduler.LocalOfflineTunerScheduler(
+        org_id="local", context_provider=_context, steps=steps, clock=lambda: NOW
+    ).tick()
+
+    assert tick.failed == ()
+    assert [name for name, _ in tick.steps] == ["playbook", "profile"]
