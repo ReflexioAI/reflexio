@@ -393,3 +393,100 @@ def test_capture_does_not_inherit_other_policy_tests_duplicate_history(caplog):
         assert record.exc_info and record.exc_info[1].args == ("bad row",)
     finally:
         _LOGGER.removeFilter(duplicate_filter)
+
+
+# --- owner-reported refusals ------------------------------------------------
+
+
+class _OwnerReportedError(RuntimeError):
+    """A local refusal whose condition another component already reports."""
+
+
+@pytest.fixture
+def owner_reported_classifier():
+    background_work.configure_owner_reported_failure_classifier(
+        lambda exc: isinstance(exc, _OwnerReportedError)
+    )
+    yield _OwnerReportedError
+    background_work.configure_owner_reported_failure_classifier(None)
+
+
+def test_owner_reported_failure_is_debug_and_keeps_the_streak(
+    caplog, clock, transient_failure_classifier, owner_reported_classifier
+):
+    _report(caplog, _raised(transient_failure_classifier("blip")))
+    for _ in range(5):
+        clock[0] += 200
+        record = _report(caplog, _raised(owner_reported_classifier("refused")))
+        assert record.levelno == logging.DEBUG
+        assert not record.exc_info
+        assert "owner_reported=true" in record.getMessage()
+        assert "refused" not in record.getMessage()
+    assert background_work._streaks[_SCOPE][0] == 1
+
+
+def test_owner_reported_cause_is_owner_reported(caplog, owner_reported_classifier):
+    try:
+        raise RuntimeError("wrapper") from owner_reported_classifier("refused")
+    except RuntimeError as exc:
+        wrapped = exc
+
+    assert _report(caplog, wrapped).levelno == logging.DEBUG
+
+
+def test_owner_reported_at_interval_is_debug_and_not_an_error(
+    caplog, owner_reported_classifier
+):
+    caplog.clear()
+    escalate = background_work.report_failure_at_interval(
+        _LOGGER,
+        "worker_failed",
+        _raised(owner_reported_classifier("refused")),
+        scope=_SCOPE,
+        interval_seconds=None,
+    )
+
+    records = [r for r in caplog.records if r.name == _LOGGER.name]
+    assert escalate is False
+    assert [r.levelno for r in records] == [logging.DEBUG]
+
+
+def test_without_an_owner_classifier_the_failure_is_still_an_error(caplog):
+    record = _report(caplog, _raised(_OwnerReportedError("refused")))
+
+    assert record.levelno == logging.ERROR
+
+
+def test_raising_owner_classifier_never_hides_a_failure(caplog):
+    def broken(exc: BaseException) -> bool:
+        raise ValueError("classifier bug")
+
+    background_work.configure_owner_reported_failure_classifier(broken)
+    try:
+        caplog.clear()
+        report_background_failure(
+            _LOGGER, "worker_failed", _raised(RuntimeError("bug")), scope=_SCOPE
+        )
+    finally:
+        background_work.configure_owner_reported_failure_classifier(None)
+
+    levels = [r.levelno for r in caplog.records if r.name == _LOGGER.name]
+    assert levels == [logging.ERROR]
+
+
+def test_a_release_blocking_report_is_never_left_to_the_owner(
+    caplog, owner_reported_classifier
+):
+    caplog.clear()
+    escalate = background_work.report_failure_at_interval(
+        _LOGGER,
+        "health_unavailable",
+        _raised(owner_reported_classifier("refused")),
+        scope=_SCOPE,
+        interval_seconds=None,
+        release_blocking="true",
+    )
+
+    records = [r for r in caplog.records if r.name == _LOGGER.name]
+    assert escalate is True
+    assert [r.levelno for r in records] == [logging.ERROR]
