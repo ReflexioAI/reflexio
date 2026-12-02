@@ -24,10 +24,12 @@ writes it as the predecessor's successor in the profile store, or rejects it::
     ) -> ProfileTuningReview
     reject_profile_tuning(storage, *, user_id, proposal_id) -> ProfileTuningReview
 
-``proposal_id`` is the correction's ``operation_id``. Each call holds the
-owner's extraction lease (busy: ``profile_work_busy``, nothing written) and
-runs in one storage writer scope, so every check holds until its write
-commits:
+``proposal_id`` is the correction's ``operation_id``. Each settlement runs in
+one storage writer scope, so every check holds until its write commits. A
+confirmation that would publish also holds the owner's extraction lease
+(busy: ``profile_work_busy``, nothing written), claimed only after a replay,
+an unknown or closed proposal, the switch and the learning hold have been
+answered without it, and fenced again before the writes commit:
 
 * Confirmation re-reads the proposal with ``lock=True`` (its predecessor and
   every evidence row unchanged), checks the predecessor's version, then in
@@ -53,8 +55,8 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
@@ -63,6 +65,7 @@ from reflexio.models.api_schema.domain.entities import LineageContext, UserProfi
 from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
 from reflexio.server.services.durable_learning.user_lease import (
     UserLeaseBusyError,
+    fence_explicit_extraction,
     user_extraction_lease,
 )
 from reflexio.server.services.offline_tuner.profile.dispatch import (
@@ -82,9 +85,10 @@ from reflexio.server.services.profile.lifecycle_deadlines import (
     profile_version,
 )
 from reflexio.server.services.storage.error import SubjectWriteBarrierError
-from reflexio.server.services.storage.storage_base import EntityType
+from reflexio.server.services.storage.storage_base import EntityType, LeaseLostError
 from reflexio.server.services.storage.storage_base.learning_transition import (
     LearningPolicyAuthority,
+    LearningTransitionBlockedError,
 )
 from reflexio.server.work_scope import current_project_id
 
@@ -240,25 +244,6 @@ def profile_tuning_successor(
     )
 
 
-@contextmanager
-def _review_scope(
-    storage: ProfileTuningPublisherStorage, user_id: str
-) -> Iterator[None]:
-    """The owner's extraction lease, then one writer scope.
-
-    The lease keeps an extraction already computing a replacement for the
-    same profiles from committing it after this review; the writer keeps
-    every check until its write commits.
-    """
-    with (
-        user_extraction_lease(
-            cast("BaseStorage", storage), user_id, max_wait_seconds=0
-        ),
-        storage.commit_scope(),
-    ):
-        yield
-
-
 def _receipt_key(
     storage: ProfileTuningPublisherStorage, user_id: str, proposal_id: UUID
 ) -> str:
@@ -291,23 +276,41 @@ def confirm_profile_tuning(
     """
     operation_id = UUID(str(proposal_id))
     try:
-        with _review_scope(storage, user_id):
+        # A replay, an unknown or closed proposal and every hold answer here,
+        # before the owner's lease is claimed: claiming records user state.
+        with storage.commit_scope():
+            refused = _confirm_refusal(storage, user_id, operation_id, configurator)
+        if refused is not None:
+            return refused
+        # The lease keeps an extraction already computing against the
+        # predecessor from committing a second replacement after this one.
+        with (
+            user_extraction_lease(
+                cast("BaseStorage", storage), user_id, max_wait_seconds=0
+            ),
+            storage.commit_scope(),
+        ):
+            refused = _confirm_refusal(storage, user_id, operation_id, configurator)
+            if refused is not None:
+                return refused
             # Read inside the writer: admission may have waited.
             at = int(time.time()) if now is None else now
-            return _confirm_in_scope(storage, user_id, operation_id, configurator, at)
+            return _publish_in_scope(storage, user_id, operation_id, at)
     except SubjectWriteBarrierError:
         return _conflict("subject_erasing")
-    except UserLeaseBusyError:
+    except LearningTransitionBlockedError:
+        return _conflict("learning_held")
+    except (UserLeaseBusyError, LeaseLostError):
         return _conflict("profile_work_busy")
 
 
-def _confirm_in_scope(
+def _confirm_refusal(
     storage: ProfileTuningPublisherStorage,
     user_id: str,
     operation_id: UUID,
     configurator: OfflineTunerSwitch,
-    now: int,
-) -> ProfileTuningReview:
+) -> ProfileTuningReview | None:
+    """Every answer that needs no write, or None when the proposal may publish."""
     status = storage.get_profile_tuning_status(
         user_id=user_id, proposal_id=operation_id
     )
@@ -334,6 +337,15 @@ def _confirm_in_scope(
         or authority.active_policy != PROFILE_AUTHORING_POLICY
     ):
         return _conflict("learning_held")
+    return None
+
+
+def _publish_in_scope(
+    storage: ProfileTuningPublisherStorage,
+    user_id: str,
+    operation_id: UUID,
+    now: int,
+) -> ProfileTuningReview:
     pending = storage.get_pending_profile_tuning(
         user_id=user_id, proposal_id=operation_id, lock=True
     )
@@ -363,6 +375,8 @@ def _confirm_in_scope(
         )
     except ValueError:
         return _conflict("proposal_changed")
+    # The lease must still be ours when the writes commit.
+    fence_explicit_extraction(cast("BaseStorage", storage))
     storage.add_user_profile(
         user_id,
         [successor],
@@ -397,7 +411,8 @@ def _confirm_in_scope(
         raise RuntimeError("Profile correction proposal was not pending")
     digest = profile_correction_input_digests(correction, tuple(correction.evidence))
     storage.create_operation_state(
-        key, {"input_sha256": digest[0], "profile_id": successor.profile_id}
+        _receipt_key(storage, user_id, operation_id),
+        {"input_sha256": digest[0], "profile_id": successor.profile_id},
     )
     return ProfileTuningReview("confirmed", profile_id=successor.profile_id)
 
@@ -421,7 +436,8 @@ def reject_profile_tuning(
     """
     operation_id = UUID(str(proposal_id))
     try:
-        with _review_scope(storage, user_id):
+        # No lease: a rejection writes no profile, only the proposal's status.
+        with storage.commit_scope():
             status = storage.get_profile_tuning_status(
                 user_id=user_id, proposal_id=operation_id
             )
@@ -438,8 +454,6 @@ def reject_profile_tuning(
             return ProfileTuningReview("rejected")
     except SubjectWriteBarrierError:
         return _conflict("subject_erasing")
-    except UserLeaseBusyError:
-        return _conflict("profile_work_busy")
 
 
 __all__ = [

@@ -12,12 +12,13 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import litellm
 import pytest
 
 from reflexio.models.api_schema.domain.entities import UserProfile
+from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 from reflexio.server.services.configurator.configurator import DefaultConfigurator
 from reflexio.server.services.durable_learning.learning_admission import (
@@ -49,6 +50,10 @@ from reflexio.server.services.offline_tuner.profile.records import (
 )
 from reflexio.server.services.profile import lifecycle
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+from reflexio.server.services.storage.storage_base import LeaseLostError
+from reflexio.server.services.storage.storage_base.learning_transition import (
+    _change_learning_policy_authority_db,
+)
 from reflexio.test_support.learning_transition import qualify_empty_learning_scope
 from tests.server.services.local_offline_tuner.support import (
     PROVIDER_KEYS,
@@ -252,27 +257,106 @@ def test_confirm_refuses_while_the_switch_is_off(
     assert _status(storage) == ["pending"]
 
 
-@pytest.mark.parametrize("action", ["confirm", "reject"])
-def test_a_review_waits_for_no_running_extraction(
-    world: World, storage: SQLiteStorage, action: str
+def test_confirm_waits_for_no_running_extraction(
+    world: World, storage: SQLiteStorage
 ) -> None:
     correction = world.pending(world.load())
     before = business_state(storage)
     with user_extraction_lease(storage, USER, max_wait_seconds=0):
-        review = (
-            _confirm(storage, correction.operation_id)
-            if action == "confirm"
-            else _reject(storage, correction.operation_id)
-        )
+        review = _confirm(storage, correction.operation_id)
+        # A rejection writes no profile, so it needs no lease.
+        assert _reject(storage, uuid.uuid4()).outcome == "not_found"
     assert review == ProfileTuningReview("conflict", conflict="profile_work_busy")
     assert business_state(storage) == before
-    # Once the extraction is done, the same review goes through.
-    after = (
-        _confirm(storage, correction.operation_id)
-        if action == "confirm"
-        else _reject(storage, correction.operation_id)
+    # Once the extraction is done, the same confirmation goes through.
+    assert _confirm(storage, correction.operation_id).outcome == "confirmed"
+
+
+def test_a_rejection_does_not_wait_for_extraction(
+    world: World, storage: SQLiteStorage
+) -> None:
+    correction = world.pending(world.load())
+    with user_extraction_lease(storage, USER, max_wait_seconds=0):
+        assert _reject(storage, correction.operation_id).outcome == "rejected"
+
+
+def test_a_lost_lease_publishes_nothing(
+    world: World, storage: SQLiteStorage, monkeypatch
+) -> None:
+    correction = world.pending(world.load())
+    before = business_state(storage)
+
+    def lost(*_args: Any, **_kwargs: Any) -> None:
+        raise LeaseLostError("taken over")
+
+    monkeypatch.setattr(storage, "fence_user_extraction", lost)
+
+    review = _confirm(storage, correction.operation_id)
+
+    assert review == ProfileTuningReview("conflict", conflict="profile_work_busy")
+    assert business_state(storage) == before
+    assert _status(storage) == ["pending"]
+
+
+def _lease_state(storage: SQLiteStorage) -> list[list[tuple]]:
+    return [
+        [tuple(row) for row in storage.conn.execute(f"SELECT * FROM {table}")]  # noqa: S608
+        for table in ("learning_work", "extraction_cursors")
+    ]
+
+
+def test_answers_needing_no_write_claim_no_lease(
+    world: World, storage: SQLiteStorage
+) -> None:
+    correction = world.pending(world.load())
+    lease = _lease_state(storage)
+    assert _confirm(storage, correction.operation_id, user_id="user-b").outcome == (
+        "not_found"
     )
-    assert after.outcome == ("confirmed" if action == "confirm" else "rejected")
+    assert _confirm(storage, uuid.uuid4()).outcome == "not_found"
+    assert _confirm(storage, correction.operation_id, enabled=False).conflict == (
+        "offline_tuner_disabled"
+    )
+    assert _reject(storage, correction.operation_id, "user-b").outcome == "not_found"
+    assert _lease_state(storage) == lease
+
+
+@pytest.mark.parametrize("phase", ["sealed", "armed"])
+def test_a_persisted_learning_hold_refuses_confirmation(
+    world: World, storage: SQLiteStorage, phase: str
+) -> None:
+    correction = world.pending(world.load())
+    _transition(storage, "seal", target=PROFILE_AUTHORING_POLICY)
+    if phase == "armed":
+        _transition(storage, "arm")
+    before = business_state(storage)
+    lease = _lease_state(storage)
+
+    review = _confirm(storage, correction.operation_id)
+
+    assert review == ProfileTuningReview("conflict", conflict="learning_held")
+    assert business_state(storage) == before
+    assert _lease_state(storage) == lease
+    # Withdrawing a proposal creates no learning: it is not held.
+    assert _reject(storage, correction.operation_id).outcome == "rejected"
+
+
+def _transition(
+    storage: SQLiteStorage,
+    action: Literal["seal", "arm"],
+    *,
+    target: str | None = None,
+):
+    with storage._learning_policy_authority_scope() as (db, root):
+        assert root is not None
+        return _change_learning_policy_authority_db(
+            db,
+            action=action,
+            operation_id="op",
+            expected_nonce=root.authority_nonce,
+            expected_generation=root.generation,
+            target_policy=target,
+        )
 
 
 @pytest.mark.parametrize("phase", [None, "sealed", "armed", "other-policy"])
@@ -312,7 +396,8 @@ def test_the_open_authority_is_read_inside_the_writer(
 
     monkeypatch.setattr(storage, "read_learning_policy_authority", read)
     assert _confirm(storage, correction.operation_id).outcome == "confirmed"
-    assert seen == [True]
+    # Once to answer without the lease, again under it before publishing.
+    assert seen == [True, True]
 
 
 def test_unknown_or_foreign_proposal_is_not_found(

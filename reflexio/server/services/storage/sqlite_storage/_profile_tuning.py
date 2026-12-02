@@ -1371,26 +1371,29 @@ class SQLiteProfileTuningMixin:
         """Settleable pending corrections after ``after``, in reservation order."""
         if limit <= 0:
             raise ValueError("Pending profile tuner page needs a positive limit")
+        now = int(time.time())
         with self._lock:
+            # At most ``limit`` candidates, seeking the pending-order partial
+            # index from the cursor; every filter runs on those candidates, so
+            # neither the decision history nor the rest of the queue is read.
             rows = self.conn.execute(
                 "SELECT a.attempt_id, a.user_id, a.operation_id, a.served_model, "
-                "a.reserved_at, p.content AS predecessor_content "
-                # Seeks the pending-order partial index from the cursor, so
-                # neither the retained decision history nor the rest of the
-                # pending queue is scanned.
+                "a.reserved_at, a.governance_subject_ref, "
+                "p.content AS predecessor_content, p.expiration_timestamp "
                 "FROM profile_tuning_attempts a JOIN profiles p "
                 "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
                 "WHERE a.status = 'pending' AND a.attempt_id > ? "
-                # Confirmation refuses an expired predecessor; so does the page.
-                "AND p.expiration_timestamp >= ? "
-                "AND NOT EXISTS (SELECT 1 FROM subject_write_barriers b "
-                "WHERE b.org_id = ? AND b.subject_ref = a.governance_subject_ref "
-                "AND b.status IN ('erasing', 'erased')) "
                 "ORDER BY a.attempt_id LIMIT ?",
-                (after, int(time.time()), self.org_id, limit),
+                (after, limit),
             ).fetchall()
             items = []
             for row in rows:
+                # Confirmation refuses an expired predecessor; so does the page.
+                if row["expiration_timestamp"] < now or (
+                    self._active_subject_barrier_locked(row["governance_subject_ref"])
+                    is not None
+                ):
+                    continue
                 # As a confirmation would read it: a proposal whose predecessor
                 # changed can be settled by neither action, so it is not shown.
                 proposal = self._pending(row["user_id"], row["operation_id"], lock=True)

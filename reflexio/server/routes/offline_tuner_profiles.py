@@ -211,8 +211,7 @@ def reject_profile_correction(
 
     Raises:
         HTTPException: 404 ``proposal_not_found``; 409 ``tuner_not_composed``,
-            ``profile_work_busy``, ``subject_erasing``, ``proposal_closed`` or
-            ``proposal_changed``.
+            ``subject_erasing``, ``proposal_closed`` or ``proposal_changed``.
     """
     review = reject_profile_tuning(
         _tuner_storage(context), user_id=body.user_id, proposal_id=proposal_id

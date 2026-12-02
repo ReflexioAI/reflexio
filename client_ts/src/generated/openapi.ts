@@ -2689,8 +2689,7 @@ export interface paths {
          *
          *     Raises:
          *         HTTPException: 404 ``proposal_not_found``; 409 ``tuner_not_composed``,
-         *             ``profile_work_busy``, ``subject_erasing``, ``proposal_closed`` or
-         *             ``proposal_changed``.
+         *             ``subject_erasing``, ``proposal_closed`` or ``proposal_changed``.
          */
         post: operations["reject_profile_correction_api_offline_tuner_profiles__proposal_id__reject_post"];
         delete?: never;
