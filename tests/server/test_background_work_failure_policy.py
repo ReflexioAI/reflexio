@@ -472,3 +472,21 @@ def test_raising_owner_classifier_never_hides_a_failure(caplog):
 
     levels = [r.levelno for r in caplog.records if r.name == _LOGGER.name]
     assert levels == [logging.ERROR]
+
+
+def test_a_release_blocking_report_is_never_left_to_the_owner(
+    caplog, owner_reported_classifier
+):
+    caplog.clear()
+    escalate = background_work.report_failure_at_interval(
+        _LOGGER,
+        "health_unavailable",
+        _raised(owner_reported_classifier("refused")),
+        scope=_SCOPE,
+        interval_seconds=None,
+        release_blocking="true",
+    )
+
+    records = [r for r in caplog.records if r.name == _LOGGER.name]
+    assert escalate is True
+    assert [r.levelno for r in records] == [logging.ERROR]

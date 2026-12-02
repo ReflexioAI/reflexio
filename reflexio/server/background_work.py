@@ -31,7 +31,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -210,6 +210,18 @@ def is_owner_reported_failure(exc: BaseException) -> bool:
     return False
 
 
+def _defer_to_owner(exc: BaseException, fields: Mapping[str, object]) -> bool:
+    """Whether to leave reporting to the failure's owner.
+
+    Never for a report its caller marked ``release_blocking=true``: that line
+    says required work could not run, which the owner's report of the cause
+    does not say for it.
+    """
+    if str(fields.get("release_blocking", "")).lower() == "true":
+        return False
+    return is_owner_reported_failure(exc)
+
+
 def _log_owner_reported(
     logger: logging.Logger, event: str, exc: BaseException, scope: str, context: str
 ) -> None:
@@ -287,8 +299,9 @@ def report_background_failure(
     - Transient, and the streak has reached ``_ESCALATE_AFTER_FAILURES``
       failures over at least ``_ESCALATE_AFTER_SECONDS``: ERROR with the
       traceback, marked ``escalated=true``, so a real outage still pages.
-    - Reported by its owner (:func:`configure_owner_reported_failure_classifier`):
-      DEBUG, and the streak is left as it was.
+    - Reported by its owner (:func:`configure_owner_reported_failure_classifier`)
+      and not marked ``release_blocking=true``: DEBUG, and the streak is left
+      as it was.
 
     Args:
         logger (logging.Logger): The worker's own logger.
@@ -307,7 +320,7 @@ def report_background_failure(
         **fields (object): Extra ``key=value`` context for the log line.
     """
     context = "".join(f" {key}={value}" for key, value in fields.items())
-    if is_owner_reported_failure(exc):
+    if _defer_to_owner(exc, fields):
         _log_owner_reported(logger, event, exc, scope, context)
         return
     exc_info: BaseException | None = None if detail is not None else exc
@@ -391,7 +404,7 @@ def report_failure_at_interval(
             callers choosing a capture level should treat it as an error.
             False for a failure reported by its owner, which is logged at DEBUG.
     """
-    if is_owner_reported_failure(exc):
+    if _defer_to_owner(exc, fields):
         context = "".join(f" {key}={value}" for key, value in fields.items())
         _log_owner_reported(logger, event, exc, scope, context)
         return False
