@@ -186,7 +186,6 @@ def test_unknown_or_missing_tuner_is_422(
     client = _client(context)
 
     for body in (
-        {"tuner": "profile"},
         {"tuner": "nope"},
         {},
         {"tuner": "playbook", "x": 1},

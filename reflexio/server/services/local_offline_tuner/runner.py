@@ -126,7 +126,7 @@ _REFUSAL_MESSAGES: dict[str, str] = {
     "offline_tuner_disabled": "Offline tuning is switched off.",
     "attempt_already_running": "A tuning attempt is already running.",
     "needs_embeddings": (
-        "Playbook tuning needs a working embedding provider, and none is "
+        "Tuning needs a working embedding provider, and none is "
         "serving. Configure or start embeddings, then run again."
     ),
     "tuner_not_composed": (
@@ -625,8 +625,13 @@ def _dispatch_only_while_enabled(
     storage: Any,
     gates: LocalTunerGates,
     stop_requested: Callable[[], bool] | None = None,
+    *,
+    tuner: str = PLAYBOOK_TUNER,
 ) -> Callable[[dict[str, Any], float, Callable[[], Any]], Any]:
     """A completion hook that re-reads the switch and authority per dispatch.
+
+    ``tuner`` is the name the gates charge the call to; every local tuner's
+    calls go through this one hook.
 
     It never alters the request: it either refuses before the provider is
     reached or calls the unchanged dispatch. Refused when the caller is
@@ -661,7 +666,7 @@ def _dispatch_only_while_enabled(
         # gates does I/O, and a change while they ran must still keep this
         # call from starting.
         return gates.dispatch(
-            PLAYBOOK_TUNER,
+            tuner,
             params,
             hard_timeout,
             dispatch,

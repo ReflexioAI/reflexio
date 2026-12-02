@@ -51,7 +51,7 @@ from reflexio.server.background_work import (
     report_background_success,
 )
 from reflexio.server.scheduling import ThreadedScheduler
-from reflexio.server.services.local_offline_tuner import runner
+from reflexio.server.services.local_offline_tuner import profile_step, runner
 from reflexio.server.services.offline_tuner.retention import (
     run_optimization_retention_sweep,
 )
@@ -102,13 +102,25 @@ def _playbook_turn(
     )
 
 
-#: The tuners a tick offers a turn, in declaration order for ties. A new tuner
-#: (the profile tuner) is appended here.
+def _profile_turn(
+    context: Any, stop_requested: Callable[[], bool], clock: Callable[[], float]
+) -> runner.LocalTunerTickResult:
+    return profile_step.run_local_profile_tuner_once(
+        context, require_idle=True, stop_requested=stop_requested, clock=clock
+    )
+
+
+#: The tuners a tick offers a turn, in declaration order for ties.
 LOCAL_TUNER_STEPS: tuple[LocalTunerStep, ...] = (
     LocalTunerStep(
         name=runner.PLAYBOOK_TUNER,
         run=_playbook_turn,
         backlog=runner.playbook_backlog,
+    ),
+    LocalTunerStep(
+        name=profile_step.PROFILE_TUNER,
+        run=_profile_turn,
+        backlog=profile_step.profile_backlog,
     ),
 )
 

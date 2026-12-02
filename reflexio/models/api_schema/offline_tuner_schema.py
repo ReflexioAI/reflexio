@@ -6,8 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-#: The tuners a run can name. ``profile`` joins when the profile tuner ships.
-OfflineTunerName = Literal["playbook"]
+#: The tuners a run can name.
+OfflineTunerName = Literal["playbook", "profile"]
 
 
 class OfflineTunerRunRequest(BaseModel):
@@ -35,10 +35,13 @@ class OfflineTunerConfigResponse(BaseModel):
 class OfflineTunerRunResponse(BaseModel):
     """Answer to ``POST /api/offline_tuner/run``.
 
-    ``accepted`` (202) means the evidence is frozen and the attempt's model
-    calls are running in the background; it does not mean anything was tuned.
-    ``queue_empty`` (200) means every eligible playbook already had its turn
-    today, so nothing started.
+    ``accepted`` (202) means the attempt's model calls are running in the
+    background; it does not mean anything was tuned. For the playbook tuner
+    the evidence is frozen first and the playbook and job are named; the
+    profile tuner's turn re-checks every gate and takes the next waiting
+    profile itself, so it names neither. ``queue_empty`` (200) means every
+    eligible playbook or profile already had its turn today, so nothing
+    started.
     """
 
     status: Literal["accepted", "queue_empty"]

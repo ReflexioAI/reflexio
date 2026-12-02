@@ -332,6 +332,13 @@ playbooks left today and recent outcomes. Tuning uses the configured generation
 model (an API-key provider or a `local-cli/<host>` route) and needs a working
 embedding provider. Two runs never overlap.
 
+The same switch runs the profile tuner: once a day it reads each user profile
+against the messages that arrived since it was last changed, with one model
+call per profile, and proposes a corrected profile when those messages
+contradict it. `POST /api/offline_tuner/run` with `{"tuner": "profile"}` runs
+the next waiting profile now (202, or 200 `queue_empty`). The scheduler
+alternates the two tuners, starting with the one that has more waiting.
+
 While the switch is on, the server also tunes on its own, within limits that
 protect your model allowance: one model call at a time, at most 10 calls per
 tuner per day on a `local-cli/<host>` subscription login (50 on an API key),

@@ -7,7 +7,9 @@ THE RUN ROUTE SPENDS MODEL CALLS. It is split where the work stops being cheap:
 the gate, queue read, embedding probe and evidence freeze run inside the
 request, so every refusal answers 409 with its own code; the analyst calls run
 in a background task after the 202 is sent. Poll ``GET /status`` for the
-outcome.
+outcome. The profile tuner's request answers the same refusals without writing
+anything; its background turn re-checks every gate and takes the next waiting
+profile itself.
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ from reflexio.server.api_endpoints.request_context import RequestContext
 from reflexio.server.auth import default_get_org_id
 from reflexio.server.cache import reflexio_cache
 from reflexio.server.middleware import backstop_for
-from reflexio.server.services.local_offline_tuner import runner
+from reflexio.server.services.local_offline_tuner import profile_step, runner
 from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
 
 logger = logging.getLogger(__name__)
@@ -87,6 +89,21 @@ def _finish_in_background(attempt: runner.LocalPlaybookAttempt) -> None:
         )
 
 
+def _profile_turn_in_background(context: RequestContext) -> None:
+    """Take one profile turn as a run-now request: every gate but idle."""
+    try:
+        result = profile_step.run_local_profile_tuner_once(context, require_idle=False)
+    except Exception:  # noqa: BLE001 - nothing above this frame can report it
+        logger.exception("event=local_profile_tuner_run_failed org=%s", context.org_id)
+        return
+    logger.info(
+        "event=local_profile_tuner_run org=%s outcome=%s refused=%s",
+        context.org_id,
+        result.outcome,
+        result.refused,
+    )
+
+
 def _request_started() -> float:
     """When this request began being handled, for its admission deadline.
 
@@ -116,7 +133,7 @@ def run_offline_tuner(
     started: float = Depends(_request_started),  # noqa: B008
     context: RequestContext = Depends(get_local_tuner_context),  # noqa: B008
 ) -> OfflineTunerRunResponse:
-    """Freeze one playbook attempt now and run its model calls in background.
+    """Start one tuner turn now and run its model calls in background.
 
     Args:
         body (OfflineTunerRunRequest): Which tuner to run.
@@ -126,8 +143,9 @@ def run_offline_tuner(
         context (RequestContext): The org's request context.
 
     Returns:
-        OfflineTunerRunResponse: 202 ``accepted`` with the playbook and job, or
-        200 ``queue_empty`` when every playbook already had its turn today.
+        OfflineTunerRunResponse: 202 ``accepted`` (with the playbook and job
+        for the playbook tuner), or 200 ``queue_empty`` when every playbook or
+        profile already had its turn today.
 
     Raises:
         HTTPException: 409 with ``code`` ``offline_tuner_disabled``,
@@ -138,6 +156,18 @@ def run_offline_tuner(
             ``codex_allowance_low`` or ``codex_allowance_unknown``.
     """
     deadline = started + _ADMISSION_SHARE_OF_BACKSTOP * backstop_for(_RUN_PATH, False)
+    if body.tuner == "profile":
+        try:
+            waiting = profile_step.check_local_profile_turn(
+                context, admission_deadline=deadline
+            )
+        except runner.LocalTunerRefusedError as exc:
+            raise _refusal(exc) from exc
+        if not waiting:
+            response.status_code = status.HTTP_200_OK
+            return OfflineTunerRunResponse(status="queue_empty", tuner=body.tuner)
+        background_tasks.add_task(_profile_turn_in_background, context)
+        return OfflineTunerRunResponse(status="accepted", tuner=body.tuner)
     try:
         start = runner.begin_local_playbook_attempt(
             context, admission_deadline=deadline
