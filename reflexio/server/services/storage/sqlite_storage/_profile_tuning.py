@@ -104,10 +104,13 @@ from reflexio.server.services.offline_tuner.profile.records import (
     profile_tuning_operation_id,
 )
 from reflexio.server.services.offline_tuner.profile.store import (
+    PendingProfileTuningPage,
+    PendingProfileTuningReview,
     ProfileTuningOutcome,
     ProfileTuningStatus,
 )
 from reflexio.server.services.profile.lifecycle_deadlines import profile_version
+from reflexio.server.services.storage.error import SubjectWriteBarrierError
 from reflexio.server.work_scope import current_project_id
 
 if TYPE_CHECKING:
@@ -1340,6 +1343,74 @@ class SQLiteProfileTuningMixin:
         """Withdraw a pending proposal still bound to the current profile."""
         return self._close_pending(
             user_id, str(proposal_id), "rejected", require_current=True
+        )
+
+    def get_profile_tuning_status(
+        self, *, user_id: str, proposal_id: str | UUID
+    ) -> ProfileTuningStatus | None:
+        """The owner's decision status; refuses once the subject is being erased."""
+        with self._lock:
+            subject_ref = self.governance_subject_ref_for_user(user_id)
+            if self._active_subject_barrier_locked(subject_ref) is not None:
+                raise SubjectWriteBarrierError(
+                    f"subject {subject_ref} is blocked by an erasure barrier"
+                )
+            row = self.conn.execute(
+                "SELECT status FROM profile_tuning_attempts "
+                "WHERE user_id = ? AND operation_id = ?",
+                (user_id, str(proposal_id)),
+            ).fetchone()
+        return None if row is None else row["status"]
+
+    def page_pending_profile_tunings(
+        self, *, after: int = 0, limit: int
+    ) -> PendingProfileTuningPage:
+        """Settleable pending corrections after ``after``, in reservation order."""
+        if limit <= 0:
+            raise ValueError("Pending profile tuner page needs a positive limit")
+        now = int(time.time())
+        with self._lock:
+            # At most ``limit`` candidates, read from the pending-only partial
+            # index so the retained decision history is never scanned (it
+            # holds at most one row per profile); every filter runs on those
+            # candidates.
+            rows = self.conn.execute(
+                "SELECT a.attempt_id, a.user_id, a.operation_id, a.served_model, "
+                "a.reserved_at, a.governance_subject_ref, "
+                "p.content AS predecessor_content, p.expiration_timestamp "
+                "FROM profile_tuning_attempts a "
+                "INDEXED BY idx_profile_tuning_pending_user JOIN profiles p "
+                "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
+                "WHERE a.status = 'pending' AND a.attempt_id > ? "
+                "ORDER BY a.attempt_id LIMIT ?",
+                (after, limit),
+            ).fetchall()
+            items = []
+            for row in rows:
+                # Confirmation refuses an expired predecessor; so does the page.
+                if row["expiration_timestamp"] < now or (
+                    self._active_subject_barrier_locked(row["governance_subject_ref"])
+                    is not None
+                ):
+                    continue
+                # As a confirmation would read it: a proposal whose predecessor
+                # changed can be settled by neither action, so it is not shown.
+                proposal = self._pending(row["user_id"], row["operation_id"], lock=True)
+                if proposal is not None:
+                    items.append(
+                        PendingProfileTuningReview(
+                            user_id=row["user_id"],
+                            predecessor_content=row["predecessor_content"],
+                            proposal=proposal,
+                            served_model=row["served_model"],
+                            reserved_at=datetime.fromtimestamp(
+                                row["reserved_at"], tz=UTC
+                            ),
+                        )
+                    )
+        return PendingProfileTuningPage(
+            items=items,
+            next_cursor=rows[-1]["attempt_id"] if len(rows) == limit else None,
         )
 
     def _close_pending(

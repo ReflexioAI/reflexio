@@ -14,7 +14,9 @@ from reflexio.server.services.offline_tuner.profile.records import (
     ProfileTuningTarget,
 )
 from reflexio.server.services.offline_tuner.profile.store import (
+    PendingProfileTuningPage,
     ProfileTuningOutcome,
+    ProfileTuningStatus,
     ProfileTuningStore,
 )
 
@@ -31,6 +33,8 @@ MEMBERS = {
     "list_pending_profile_tunings",
     "mark_profile_tuning_confirmed",
     "reject_pending_profile_tuning",
+    "get_profile_tuning_status",
+    "page_pending_profile_tunings",
     "recent_profile_tuning_outcomes",
 }
 
@@ -104,6 +108,16 @@ class _EmptyStore:
         self, *, user_id: str, proposal_id: str | UUID
     ) -> bool:
         return False
+
+    def get_profile_tuning_status(
+        self, *, user_id: str, proposal_id: str | UUID
+    ) -> ProfileTuningStatus | None:
+        return None
+
+    def page_pending_profile_tunings(
+        self, *, after: int = 0, limit: int
+    ) -> PendingProfileTuningPage:
+        return PendingProfileTuningPage(items=[], next_cursor=None)
 
     def recent_profile_tuning_outcomes(
         self, *, limit: int

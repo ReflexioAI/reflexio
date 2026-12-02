@@ -2598,6 +2598,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/offline_tuner/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Pending Profile Corrections
+         * @description Return one page of pending corrections, oldest first.
+         *
+         *     Args:
+         *         after (int): The previous page's ``next_cursor``; 0 starts the scan.
+         *         limit (int): Most proposals the page scans.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         PendingProfileCorrectionPage: The page and its continuation cursor.
+         *
+         *     Raises:
+         *         HTTPException: 409 ``tuner_not_composed`` when this storage holds no
+         *             profile tuner corrections.
+         */
+        get: operations["list_pending_profile_corrections_api_offline_tuner_profiles_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/profiles/{proposal_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Profile Correction
+         * @description Make a pending correction the profile's canonical successor.
+         *
+         *     Repeating it returns the same successor.
+         *
+         *     Args:
+         *         proposal_id (UUID): The correction's id.
+         *         body (ProfileCorrectionReviewRequest): The proposal's owner.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         ProfileCorrectionReviewResponse: ``confirmed`` and the successor id.
+         *
+         *     Raises:
+         *         HTTPException: 404 ``proposal_not_found``; 409 ``tuner_not_composed``,
+         *             ``offline_tuner_disabled``, ``learning_held``, ``profile_work_busy``,
+         *             ``subject_erasing``,
+         *             ``proposal_closed`` or ``proposal_changed``.
+         */
+        post: operations["confirm_profile_correction_api_offline_tuner_profiles__proposal_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/profiles/{proposal_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reject Profile Correction
+         * @description Stop serving a pending correction and never propose it again.
+         *
+         *     Args:
+         *         proposal_id (UUID): The correction's id.
+         *         body (ProfileCorrectionReviewRequest): The proposal's owner.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         ProfileCorrectionReviewResponse: ``rejected``, also when it already was.
+         *
+         *     Raises:
+         *         HTTPException: 404 ``proposal_not_found``; 409 ``tuner_not_composed``,
+         *             ``subject_erasing``, ``proposal_closed`` or ``proposal_changed``.
+         */
+        post: operations["reject_profile_correction_api_offline_tuner_profiles__proposal_id__reject_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -4279,7 +4379,9 @@ export interface components {
          *     ``needs_embeddings``, ``tuner_not_composed``, ``evidence_not_eligible``,
          *     ``admission_timed_out``, ``learning_held``, ``daily_cap_reached``,
          *     ``rate_limit_paused``, ``codex_allowance_low`` or
-         *     ``codex_allowance_unknown``.
+         *     ``codex_allowance_unknown``; for a profile correction review,
+         *     ``proposal_not_found`` (404), ``subject_erasing``, ``learning_held``, ``profile_work_busy``, ``proposal_closed`` or
+         *     ``proposal_changed``.
          */
         OfflineTunerRefusalDetail: {
             /** Code */
@@ -4437,6 +4539,48 @@ export interface components {
              * @default 0
              */
             progress_percentage?: number;
+        };
+        /**
+         * PendingProfileCorrection
+         * @description A provisional profile correction awaiting review.
+         */
+        PendingProfileCorrection: {
+            /** Proposal Id */
+            proposal_id: string;
+            /** User Id */
+            user_id: string;
+            /**
+             * Profile Id
+             * @description The profile the correction replaces.
+             */
+            profile_id: string;
+            /** Current Content */
+            current_content: string;
+            /** Proposed Content */
+            proposed_content: string;
+            /** Evidence */
+            evidence: components["schemas"]["ProfileCorrectionCitation"][];
+            /** Served Model */
+            served_model?: string | null;
+            /**
+             * Reserved At
+             * @description Unix seconds the decision was reserved.
+             */
+            reserved_at: number;
+        };
+        /**
+         * PendingProfileCorrectionPage
+         * @description Answer to ``GET /api/offline_tuner/profiles``.
+         *
+         *     Pass ``next_cursor`` back as ``after`` for the next page; it is null once
+         *     the scan reached the end. A page may hold fewer items than its limit
+         *     while ``next_cursor`` is set.
+         */
+        PendingProfileCorrectionPage: {
+            /** Items */
+            items: components["schemas"]["PendingProfileCorrection"][];
+            /** Next Cursor */
+            next_cursor?: number | null;
         };
         /** PendingToolCallListResponse */
         PendingToolCallListResponse: {
@@ -4709,6 +4853,41 @@ export interface components {
             success: boolean;
             /** Profile Change Logs */
             profile_change_logs: components["schemas"]["ProfileChangeLogView"][];
+        };
+        /**
+         * ProfileCorrectionCitation
+         * @description One user message a profile correction cites.
+         */
+        ProfileCorrectionCitation: {
+            /** Interaction Id */
+            interaction_id: number;
+            /** Request Id */
+            request_id: string;
+            /** Quote */
+            quote: string;
+        };
+        /**
+         * ProfileCorrectionReviewRequest
+         * @description The owner of the proposal being confirmed or rejected.
+         */
+        ProfileCorrectionReviewRequest: {
+            /** User Id */
+            user_id: string;
+        };
+        /**
+         * ProfileCorrectionReviewResponse
+         * @description Answer to a confirm or reject. ``profile_id`` names a confirmed successor.
+         */
+        ProfileCorrectionReviewResponse: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "confirmed" | "rejected";
+            /** Proposal Id */
+            proposal_id: string;
+            /** Profile Id */
+            profile_id?: string | null;
         };
         /**
          * ProfileTimeToLive
@@ -9910,6 +10089,153 @@ export interface operations {
                 };
             };
             /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_pending_profile_corrections_api_offline_tuner_profiles_get: {
+        parameters: {
+            query?: {
+                after?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PendingProfileCorrectionPage"];
+                };
+            };
+            /** @description Refused; nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_profile_correction_api_offline_tuner_profiles__proposal_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileCorrectionReviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileCorrectionReviewResponse"];
+                };
+            };
+            /** @description No such proposal. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Refused; nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reject_profile_correction_api_offline_tuner_profiles__proposal_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileCorrectionReviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileCorrectionReviewResponse"];
+                };
+            };
+            /** @description No such proposal. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Refused; nothing changed. */
             409: {
                 headers: {
                     [name: string]: unknown;
