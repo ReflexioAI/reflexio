@@ -15,6 +15,9 @@ from reflexio.server.extensions import CapabilityRegistry
 from reflexio.server.routes.offline_tuner import get_local_tuner_context
 from reflexio.test_support.learning_transition import qualify_empty_learning_scope
 from tests.server.services.local_offline_tuner.support import host_cli, local_context
+from tests.server.services.offline_tuner.profile.test_publish_integration import (
+    business_state,
+)
 from tests.server.services.storage.sqlite_storage.test_profile_tuning_integration import (
     PROFILE,
     USER,
@@ -81,11 +84,11 @@ def test_list_then_confirm_is_idempotent(setup) -> None:
         "SELECT content FROM profiles WHERE profile_id = ?", (successor,)
     ).fetchone()["content"] == ("Drinks coffee.")
 
-    changes = storage.conn.total_changes
+    before = business_state(storage)
     again = _post(client, correction.operation_id, "confirm")
     assert again.status_code == 200, again.text
     assert again.json() == answer
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
     assert client.get(BASE).json() == {"items": [], "next_cursor": None}
 
 
@@ -145,13 +148,13 @@ def test_a_changed_predecessor_is_409_and_writes_nothing(setup, action: str) -> 
         (PROFILE,),
     )
     storage.conn.commit()
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     refused = _post(client, correction.operation_id, action)
 
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"]["code"] == "proposal_changed"
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
 
 
 @pytest.mark.parametrize("action", ["confirm", "reject"])
@@ -159,13 +162,13 @@ def test_an_erasing_subject_is_409_and_writes_nothing(setup, action: str) -> Non
     client, storage, world = setup
     correction = world.pending(world.load())
     world.erase()
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     refused = _post(client, correction.operation_id, action)
 
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"]["code"] == "subject_erasing"
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
 
 
 def test_confirm_needs_the_switch_on(setup) -> None:
@@ -174,13 +177,13 @@ def test_confirm_needs_the_switch_on(setup) -> None:
     assert client.put(
         "/api/offline_tuner/config", json={"enabled": False}
     ).status_code == (200)
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     refused = _post(client, correction.operation_id, "confirm")
 
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"]["code"] == "offline_tuner_disabled"
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
 
 
 @pytest.mark.parametrize(

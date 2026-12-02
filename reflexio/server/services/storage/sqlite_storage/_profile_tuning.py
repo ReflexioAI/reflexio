@@ -226,6 +226,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_tuning_one_pending
     ON profile_tuning_attempts(profile_id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_profile_tuning_pending_user
     ON profile_tuning_attempts(user_id) WHERE status = 'pending';
+-- The review page's keyset: pending rows in reservation order.
+CREATE INDEX IF NOT EXISTS idx_profile_tuning_pending_order
+    ON profile_tuning_attempts(attempt_id) WHERE status = 'pending';
 -- An admitted send holds off its subject's erasure until hold_until (Unix
 -- time). No key to the attempt: no cascade or invalidation may end a hold.
 -- One row per dispatch scope, so a later scope for the same packet never
@@ -1372,10 +1375,10 @@ class SQLiteProfileTuningMixin:
             rows = self.conn.execute(
                 "SELECT a.attempt_id, a.user_id, a.operation_id, a.served_model, "
                 "a.reserved_at, p.content AS predecessor_content "
-                # Only the pending rows, never the retained decision history:
-                # the partial index holds at most one row per profile.
-                "FROM profile_tuning_attempts a "
-                "INDEXED BY idx_profile_tuning_pending_user JOIN profiles p "
+                # Seeks the pending-order partial index from the cursor, so
+                # neither the retained decision history nor the rest of the
+                # pending queue is scanned.
+                "FROM profile_tuning_attempts a JOIN profiles p "
                 "ON p.profile_id = a.profile_id AND p.user_id = a.user_id "
                 "WHERE a.status = 'pending' AND a.attempt_id > ? "
                 # Confirmation refuses an expired predecessor; so does the page.

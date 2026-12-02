@@ -24,8 +24,10 @@ writes it as the predecessor's successor in the profile store, or rejects it::
     ) -> ProfileTuningReview
     reject_profile_tuning(storage, *, user_id, proposal_id) -> ProfileTuningReview
 
-``proposal_id`` is the correction's ``operation_id``. Each call runs in one
-storage writer scope, so every check holds until its write commits:
+``proposal_id`` is the correction's ``operation_id``. Each call holds the
+owner's extraction lease (busy: ``profile_work_busy``, nothing written) and
+runs in one storage writer scope, so every check holds until its write
+commits:
 
 * Confirmation re-reads the proposal with ``lock=True`` (its predecessor and
   every evidence row unchanged), checks the predecessor's version, then in
@@ -51,14 +53,18 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 from reflexio.models.api_schema.domain.entities import LineageContext, UserProfile
 from reflexio.profile_authoring_protocol import PROFILE_AUTHORING_POLICY
+from reflexio.server.services.durable_learning.user_lease import (
+    UserLeaseBusyError,
+    user_extraction_lease,
+)
 from reflexio.server.services.offline_tuner.profile.dispatch import (
     OfflineTunerSwitch,
 )
@@ -82,6 +88,9 @@ from reflexio.server.services.storage.storage_base.learning_transition import (
 )
 from reflexio.server.work_scope import current_project_id
 
+if TYPE_CHECKING:
+    from reflexio.server.services.storage.storage_base import BaseStorage
+
 #: The lineage actor recorded on a confirmed successor.
 PROFILE_TUNER_ACTOR = "profile_offline_tuner"
 
@@ -89,6 +98,7 @@ ReviewOutcome = Literal["confirmed", "rejected", "not_found", "conflict"]
 ConflictCode = Literal[
     "offline_tuner_disabled",
     "learning_held",
+    "profile_work_busy",
     "subject_erasing",
     "proposal_closed",
     "proposal_changed",
@@ -230,6 +240,25 @@ def profile_tuning_successor(
     )
 
 
+@contextmanager
+def _review_scope(
+    storage: ProfileTuningPublisherStorage, user_id: str
+) -> Iterator[None]:
+    """The owner's extraction lease, then one writer scope.
+
+    The lease keeps an extraction already computing a replacement for the
+    same profiles from committing it after this review; the writer keeps
+    every check until its write commits.
+    """
+    with (
+        user_extraction_lease(
+            cast("BaseStorage", storage), user_id, max_wait_seconds=0
+        ),
+        storage.commit_scope(),
+    ):
+        yield
+
+
 def _receipt_key(
     storage: ProfileTuningPublisherStorage, user_id: str, proposal_id: UUID
 ) -> str:
@@ -262,12 +291,14 @@ def confirm_profile_tuning(
     """
     operation_id = UUID(str(proposal_id))
     try:
-        with storage.commit_scope():
+        with _review_scope(storage, user_id):
             # Read inside the writer: admission may have waited.
             at = int(time.time()) if now is None else now
             return _confirm_in_scope(storage, user_id, operation_id, configurator, at)
     except SubjectWriteBarrierError:
         return _conflict("subject_erasing")
+    except UserLeaseBusyError:
+        return _conflict("profile_work_busy")
 
 
 def _confirm_in_scope(
@@ -390,7 +421,7 @@ def reject_profile_tuning(
     """
     operation_id = UUID(str(proposal_id))
     try:
-        with storage.commit_scope():
+        with _review_scope(storage, user_id):
             status = storage.get_profile_tuning_status(
                 user_id=user_id, proposal_id=operation_id
             )
@@ -407,6 +438,8 @@ def reject_profile_tuning(
             return ProfileTuningReview("rejected")
     except SubjectWriteBarrierError:
         return _conflict("subject_erasing")
+    except UserLeaseBusyError:
+        return _conflict("profile_work_busy")
 
 
 __all__ = [

@@ -6,8 +6,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from reflexio.models.api_schema.validators import NonEmptyStr
-
 #: The tuners a run can name. ``profile`` joins when the profile tuner ships.
 OfflineTunerName = Literal["playbook"]
 
@@ -57,7 +55,7 @@ class OfflineTunerRefusalDetail(BaseModel):
     ``admission_timed_out``, ``learning_held``, ``daily_cap_reached``,
     ``rate_limit_paused``, ``codex_allowance_low`` or
     ``codex_allowance_unknown``; for a profile correction review,
-    ``proposal_not_found`` (404), ``subject_erasing``, ``learning_held``, ``proposal_closed`` or
+    ``proposal_not_found`` (404), ``subject_erasing``, ``learning_held``, ``profile_work_busy``, ``proposal_closed`` or
     ``proposal_changed``.
     """
 
@@ -150,7 +148,8 @@ class ProfileCorrectionReviewRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    user_id: NonEmptyStr
+    #: Exactly as listed: an owner id is matched verbatim, never normalized.
+    user_id: str = Field(min_length=1, pattern=r"\S")
 
 
 class ProfileCorrectionReviewResponse(BaseModel):

@@ -105,6 +105,20 @@ def _reject(storage: SQLiteStorage, proposal_id: Any, user_id: str = USER):
     return reject_profile_tuning(storage, user_id=user_id, proposal_id=proposal_id)
 
 
+def business_state(storage: SQLiteStorage) -> list[list[tuple]]:
+    """Every row a review could write, apart from the owner's lease claim."""
+    return [
+        [tuple(row) for row in storage.conn.execute(f"SELECT * FROM {table}")]  # noqa: S608
+        for table in (
+            "profiles",
+            "profile_tuning_attempts",
+            "profile_tuning_evidence",
+            "_operation_state",
+            "lineage_event",
+        )
+    ]
+
+
 def _profiles(storage: SQLiteStorage) -> dict[str, tuple[str, str | None]]:
     return {
         row["profile_id"]: (row["content"], row["status"])
@@ -203,12 +217,12 @@ def test_confirm_is_idempotent_even_with_the_switch_off(
     correction = world.pending(world.load())
     first = _confirm(storage, correction.operation_id)
     profiles = _profiles(storage)
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     again = _confirm(storage, str(correction.operation_id), enabled=False)
 
     assert again == first
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
     assert _profiles(storage) == profiles
 
 
@@ -229,13 +243,36 @@ def test_confirm_refuses_while_the_switch_is_off(
     world: World, storage: SQLiteStorage
 ) -> None:
     correction = world.pending(world.load())
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     review = _confirm(storage, correction.operation_id, enabled=False)
 
     assert review == ProfileTuningReview("conflict", conflict="offline_tuner_disabled")
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
     assert _status(storage) == ["pending"]
+
+
+@pytest.mark.parametrize("action", ["confirm", "reject"])
+def test_a_review_waits_for_no_running_extraction(
+    world: World, storage: SQLiteStorage, action: str
+) -> None:
+    correction = world.pending(world.load())
+    before = business_state(storage)
+    with user_extraction_lease(storage, USER, max_wait_seconds=0):
+        review = (
+            _confirm(storage, correction.operation_id)
+            if action == "confirm"
+            else _reject(storage, correction.operation_id)
+        )
+    assert review == ProfileTuningReview("conflict", conflict="profile_work_busy")
+    assert business_state(storage) == before
+    # Once the extraction is done, the same review goes through.
+    after = (
+        _confirm(storage, correction.operation_id)
+        if action == "confirm"
+        else _reject(storage, correction.operation_id)
+    )
+    assert after.outcome == ("confirmed" if action == "confirm" else "rejected")
 
 
 @pytest.mark.parametrize("phase", [None, "sealed", "armed", "other-policy"])
@@ -253,12 +290,12 @@ def test_confirm_refuses_while_learning_is_held(
         else SimpleNamespace(phase=phase, active_policy=authority.active_policy)
     )
     monkeypatch.setattr(storage, "read_learning_policy_authority", lambda: held)
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     review = _confirm(storage, correction.operation_id)
 
     assert review == ProfileTuningReview("conflict", conflict="learning_held")
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
     assert _status(storage) == ["pending"]
 
 
@@ -282,14 +319,14 @@ def test_unknown_or_foreign_proposal_is_not_found(
     world: World, storage: SQLiteStorage
 ) -> None:
     correction = world.pending(world.load())
-    changes = storage.conn.total_changes
+    before = business_state(storage)
     for proposal_id, user_id in (
         (uuid.uuid4(), USER),
         (correction.operation_id, "user-b"),
     ):
         assert _confirm(storage, proposal_id, user_id=user_id).outcome == "not_found"
         assert _reject(storage, proposal_id, user_id).outcome == "not_found"
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
 
 
 def test_a_decision_that_held_no_correction_is_not_a_proposal(
@@ -322,18 +359,18 @@ def test_a_changed_predecessor_or_evidence_conflicts_and_writes_nothing(
     storage.conn.execute(change.format(fresh=world.fresh_user))
     storage.conn.commit()
     profiles = _profiles(storage)
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     confirm = _confirm(storage, correction.operation_id)
 
     assert confirm == ProfileTuningReview("conflict", conflict="proposal_changed")
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
     assert _profiles(storage) == profiles
     assert _receipts(storage) == []
     if "profiles" in change:
         # Rejection needs the proposal bound to the current profile too.
         assert _reject(storage, correction.operation_id) == confirm
-        assert storage.conn.total_changes == changes
+        assert business_state(storage) == before
         assert _status(storage) == ["pending"]
 
 
@@ -346,12 +383,12 @@ def test_erased_evidence_closes_the_proposal(
     )
     storage.conn.commit()
     profiles = _profiles(storage)
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     closed = ProfileTuningReview("conflict", conflict="proposal_closed")
     assert _confirm(storage, correction.operation_id) == closed
     assert _reject(storage, correction.operation_id) == closed
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
     assert _profiles(storage) == profiles
     assert _status(storage) == ["invalidated"]
 
@@ -362,12 +399,12 @@ def test_subject_erasure_conflicts_and_writes_nothing(
     correction = world.pending(world.load())
     world.erase()
     profiles = _profiles(storage)
-    changes = storage.conn.total_changes
+    before = business_state(storage)
 
     erasing = ProfileTuningReview("conflict", conflict="subject_erasing")
     assert _confirm(storage, correction.operation_id) == erasing
     assert _reject(storage, correction.operation_id) == erasing
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
     assert _profiles(storage) == profiles
     assert _status(storage) == ["pending"]
 
@@ -395,9 +432,9 @@ def test_reject_is_idempotent_and_the_evidence_is_never_proposed_again(
     profiles = _profiles(storage)
 
     assert _reject(storage, correction.operation_id) == ProfileTuningReview("rejected")
-    changes = storage.conn.total_changes
+    before = business_state(storage)
     assert _reject(storage, correction.operation_id) == ProfileTuningReview("rejected")
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
 
     assert _status(storage) == ["rejected"]
     assert _profiles(storage) == profiles
@@ -418,11 +455,11 @@ def test_a_confirmed_proposal_cannot_be_rejected(
 ) -> None:
     correction = world.pending(world.load())
     assert _confirm(storage, correction.operation_id).outcome == "confirmed"
-    changes = storage.conn.total_changes
+    before = business_state(storage)
     assert _reject(storage, correction.operation_id) == ProfileTuningReview(
         "conflict", conflict="proposal_closed"
     )
-    assert storage.conn.total_changes == changes
+    assert business_state(storage) == before
     assert _status(storage) == ["confirmed"]
 
 
