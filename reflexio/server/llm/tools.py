@@ -897,7 +897,10 @@ def run_tool_loop(
                             # one LLM call consumed, mirroring the finish_tool path.
                             max_steps_remaining=max_steps - _step - 1,
                             provenance=provenance,
-                            finish_reason=completion.finish_reason,
+                            # CompletionResult always carries it; callers that
+                            # stand in for the client with ``value`` and
+                            # ``provenance`` only read as not cut off.
+                            finish_reason=getattr(completion, "finish_reason", None),
                         )
                 # No response_format requested (or nothing parseable): the finish
                 # handler did NOT run, so no structured output was committed.
