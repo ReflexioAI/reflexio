@@ -534,13 +534,15 @@ def create_app(  # noqa: C901
                 judge_mode()  # Validate the explicit mode without constructing a client.
                 log_publish_hardware_capacity()
                 validate_llm_availability()
+
                 # Window execution and deferred recovery share the durable owner
                 # below. Bootstrap seeds only the default single-ref discovery.
-                bootstrap_org_id = (
-                    local_org_id
-                    if local_org_id is not None
-                    else _resolve_lifespan_org_id(get_org_id)
-                )
+                def resolve_bootstrap_org_id() -> str:
+                    if local_org_id is not None:
+                        return local_org_id
+                    return _resolve_lifespan_org_id(get_org_id)
+
+                bootstrap_org_id = resolve_bootstrap_org_id()
                 # Register bounded missing-vector repair BEFORE starting the GC
                 # scheduler so its per-org hook participates in start conditions.
                 # A zero REFLEXIO_MISSING_VECTOR_BACKFILL_CAP skips registration.
@@ -548,6 +550,9 @@ def create_app(  # noqa: C901
                 gc_scheduler = maybe_start_lineage_gc(
                     lambda org_id: RequestContext(org_id=org_id),
                     bootstrap_org_id=bootstrap_org_id,
+                    # Re-resolved each tick: the org picked now can be deleted
+                    # later in the process lifetime.
+                    bootstrap_org_id_resolver=resolve_bootstrap_org_id,
                 )
                 # Durable learning drains per-user windows. The default provider discovers
                 # orgs-with-work via the bootstrap storage (single-ref). A deployment

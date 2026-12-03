@@ -304,6 +304,7 @@ class LineageGCScheduler(ThreadedScheduler):
         *,
         request_context_factory: Callable[[str], RequestContext],
         bootstrap_org_id: str,
+        bootstrap_org_id_resolver: Callable[[], str] | None = None,
         org_id_provider: Callable[[], list[str]] | None = None,
         eligible_continuation_orgs: Callable[[set[str]], set[str]] | None = None,
         leader_gate: LeaderGate | None = None,
@@ -320,6 +321,10 @@ class LineageGCScheduler(ThreadedScheduler):
         )
         self.request_context_factory = request_context_factory
         self.bootstrap_org_id = bootstrap_org_id
+        # Re-run at the start of every full tick. The bootstrap org is an
+        # ordinary tenant and can be deleted while the process lives; a value
+        # fixed at startup then fails every later tick until a restart.
+        self._bootstrap_org_id_resolver = bootstrap_org_id_resolver
         # Optional injectable org-id source. When set (managed/multi-tenant mode),
         # it is the authoritative enumeration seam; enterprise supplies a
         # provider that lists tenant orgs via the control-plane repository — the
@@ -1110,6 +1115,12 @@ class LineageGCScheduler(ThreadedScheduler):
         self._run_always_global_sweeps()
         poll_interval = self._schedule.interval_seconds
         try:
+            if self._bootstrap_org_id_resolver is not None:
+                # The resolver answers DEFAULT_ORG_ID when its lookup fails or
+                # finds no org; keep the last real org rather than dropping it.
+                resolved = self._bootstrap_org_id_resolver()
+                if resolved != DEFAULT_ORG_ID:
+                    self.bootstrap_org_id = resolved
             if (
                 self.bootstrap_org_id == DEFAULT_ORG_ID
                 and self.org_id_provider is not None
@@ -1144,6 +1155,7 @@ def maybe_start_lineage_gc(
     request_context_factory: Callable[[str], RequestContext],
     *,
     bootstrap_org_id: str,
+    bootstrap_org_id_resolver: Callable[[], str] | None = None,
     org_id_provider: Callable[[], list[str]] | None = None,
     leader_gate: LeaderGate | None = None,
 ) -> LineageGCScheduler | None:
@@ -1182,6 +1194,10 @@ def maybe_start_lineage_gc(
     Args:
         request_context_factory: Builds an org-scoped :class:`RequestContext`.
         bootstrap_org_id: Org used to read config and seed cross-org discovery.
+        bootstrap_org_id_resolver: Optional source of the bootstrap org, re-run
+            at the start of every full tick so a deleted bootstrap org is
+            replaced instead of failing every tick until restart. When
+            ``None``, ``bootstrap_org_id`` is used for the process lifetime.
         org_id_provider: Optional tenant-enumerating org-id source. When ``None``
             (OSS default), falls back to the module-level provider hook set via
             :func:`set_org_id_provider`; when both are ``None`` discovery uses
@@ -1302,6 +1318,7 @@ def maybe_start_lineage_gc(
     scheduler = LineageGCScheduler(
         request_context_factory=request_context_factory,
         bootstrap_org_id=bootstrap_org_id,
+        bootstrap_org_id_resolver=bootstrap_org_id_resolver,
         org_id_provider=effective_org_id_provider,
         eligible_continuation_orgs=eligible_continuation_orgs,
         leader_gate=leader_gate,
