@@ -1116,7 +1116,11 @@ class LineageGCScheduler(ThreadedScheduler):
         poll_interval = self._schedule.interval_seconds
         try:
             if self._bootstrap_org_id_resolver is not None:
-                self.bootstrap_org_id = self._bootstrap_org_id_resolver()
+                # The resolver answers DEFAULT_ORG_ID when its lookup fails or
+                # finds no org; keep the last real org rather than dropping it.
+                resolved = self._bootstrap_org_id_resolver()
+                if resolved != DEFAULT_ORG_ID:
+                    self.bootstrap_org_id = resolved
             if (
                 self.bootstrap_org_id == DEFAULT_ORG_ID
                 and self.org_id_provider is not None

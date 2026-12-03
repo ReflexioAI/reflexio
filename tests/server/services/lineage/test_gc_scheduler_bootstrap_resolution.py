@@ -9,6 +9,7 @@ import types
 
 import pytest
 
+from reflexio.server.auth import DEFAULT_ORG_ID
 from reflexio.server.services.lineage import gc_scheduler
 from reflexio.server.services.lineage.gc_scheduler import (
     LineageGCScheduler,
@@ -78,6 +79,27 @@ def test_deleted_bootstrap_org_is_replaced_on_the_next_tick(monkeypatch):
     assert built == ["25", "27"]
     assert scheduler.bootstrap_org_id == "27"
     assert len(swept) == 2
+
+
+def _org_repository_down() -> list[str]:
+    raise RuntimeError("org repository unavailable")
+
+
+def test_a_failed_lookup_keeps_the_last_real_bootstrap_org(monkeypatch):
+    """A resolver that falls back to DEFAULT_ORG_ID must not drop a usable org."""
+    factory, built = _fleet({"25"})
+    scheduler = LineageGCScheduler(
+        request_context_factory=factory,  # type: ignore[arg-type]
+        bootstrap_org_id="25",
+        bootstrap_org_id_resolver=lambda: DEFAULT_ORG_ID,
+        org_id_provider=_org_repository_down,
+    )
+    swept = _stub_tick_work(scheduler, monkeypatch)
+
+    assert scheduler._run_once() != gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    assert built == ["25"]
+    assert scheduler.bootstrap_org_id == "25"
+    assert len(swept) == 1
 
 
 def test_without_a_resolver_the_startup_org_is_kept(monkeypatch):
