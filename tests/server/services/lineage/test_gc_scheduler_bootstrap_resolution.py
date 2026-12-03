@@ -1,8 +1,8 @@
 """The lineage-GC bootstrap org is re-resolved every full tick.
 
-Regression for Sentry PYTHON-FASTAPI-1CB: the bootstrap org chosen at process
-start was deleted later, and every following tick failed reading its config
-("Organization 25 not found") until the process restarted.
+Regression: the bootstrap org chosen at process start was deleted later, and
+every following tick failed reading its config ("Organization 25 not found")
+until the process restarted.
 """
 
 import types

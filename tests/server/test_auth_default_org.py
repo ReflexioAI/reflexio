@@ -145,7 +145,7 @@ def test_multi_tenant_lifespan_re_resolves_the_gc_bootstrap_org(
     """The lineage-GC scheduler gets a resolver, not only the startup org.
 
     The startup org is an ordinary tenant and can be deleted later; the
-    scheduler re-runs this resolver each tick (Sentry PYTHON-FASTAPI-1CB).
+    scheduler re-runs this resolver each tick.
     """
     from reflexio.server.api_endpoints import request_context
     from reflexio.server.llm import model_defaults
