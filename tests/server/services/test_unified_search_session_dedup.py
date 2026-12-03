@@ -318,3 +318,31 @@ def test_attention_records_final_selector_ids_without_a_session(reformulator_cls
     kwargs = storage.record_served_profile_access.call_args.kwargs
     assert kwargs["user_id"] == "u1"
     assert kwargs["profile_ids"] == ["p6", "p7"]
+
+
+def test_only_a_live_provisional_marker_changes_a_profile_key():
+    from reflexio.server.services.unified_search_service import _entity_key
+
+    def profile(profile_id: str, marker: object | None) -> UserProfile:
+        return UserProfile(
+            profile_id=profile_id,
+            user_id="u1",
+            content="c",
+            last_modified_timestamp=1,
+            generated_from_request_id="r",
+            custom_features=None if marker is None else {"_profile_tuning": marker},
+        )
+
+    live = {"status": "provisional", "proposal_id": "prop-1"}
+    assert _entity_key("profile", profile("p1", None)) == ("profile", "p1")
+    assert _entity_key("profile", profile("p1", live)) == (
+        "profile_correction",
+        "prop-1:p1",
+    )
+    # One proposal names one profile; a copied marker cannot suppress another.
+    assert _entity_key("profile", profile("p2", live)) != _entity_key(
+        "profile", profile("p1", live)
+    )
+    # A stored dict that is not a live provisional marker keeps the plain key.
+    for stale in ({"proposal_id": "prop-1"}, {"status": "confirmed"}, "x"):
+        assert _entity_key("profile", profile("p1", stale)) == ("profile", "p1")
