@@ -186,17 +186,22 @@ def test_request_that_finishes_after_transient_truncation_is_learned(
 ):
     """Reasoning truncation is often transient; a later identical dispatch can finish.
 
-    A profile chunk child never resends a cut-off request unchanged: it halves
-    its batch (``profile_write_batches``) and fails fast once a single profile
-    is cut off, as an ordinary window retry (not a capacity skip). The retry
-    resends that single-profile request, which the coordinator still bounds at
-    ``MAX_TRUNCATED_REQUEST_DISPATCHES`` and which here finishes within that
-    bound.
+    A profile chunk child halves its batch after each cut-off reply
+    (``profile_write_batches``). At a single profile it resends the identical
+    request within the turn, and the coordinator still bounds it at
+    ``MAX_TRUNCATED_REQUEST_DISPATCHES``; here it finishes on its last allowed
+    dispatch. Each truncated turn spends a child step, so only the first page
+    at each size is cut off. The stub's one profile is then written, so the
+    next page answers that none remain.
     """
     truncate = _failing_extraction("length", "")
+    none_remain = _failing_extraction("stop", '{"profiles": []}')
     sent: dict[str, int] = {}
 
     def respond(params, hard_timeout):
+        first_page = "Earlier replies" not in json.dumps(params["messages"])
+        if _extraction_request(params) and not first_page:
+            return none_remain(params, hard_timeout)
         if _extraction_request(params):
             key = json.dumps(params.get("messages"), sort_keys=True, default=str)
             sent[key] = sent.get(key, 0) + 1
@@ -212,10 +217,11 @@ def test_request_that_finishes_after_transient_truncation_is_learned(
     assert MAX_TRUNCATED_REQUEST_DISPATCHES > 2
     assert storage.extraction_status("u", "truncated")["status"] == "done"
     assert storage.count_all_profiles() > 0
-    # The fail-fast retry, and the single-profile request it resent.
+    # The single-profile request was resent within the turn: no charged
+    # window retry.
     assert "event=profile_write_batch_truncated" in caplog.text
-    assert "next_size=1" in caplog.text
-    assert "error_type=ProfileWriteTruncatedError" in caplog.text
+    assert "size=1 next_size=1" in caplog.text
+    assert "Extraction window failed" not in caplog.text
     assert "event=extraction_window_skipped" not in caplog.text
 
 
