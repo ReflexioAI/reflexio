@@ -22,6 +22,7 @@ from reflexio.server.extensions import CapabilityRegistry
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
 )
+from reflexio.server.route_inventory import api_route_contexts
 from reflexio.server.routes import offline_tuner as offline_tuner_routes
 from reflexio.server.routes.offline_tuner import get_local_tuner_context
 from reflexio.server.services.offline_tuner.config import OfflineTunerConfig
@@ -218,12 +219,12 @@ def test_an_empty_queue_answers_200_and_starts_nothing(
 
 def test_an_app_with_capabilities_does_not_mount_the_local_routes() -> None:
     app = create_app(capabilities=CapabilityRegistry(capabilities=[]))
-    paths = {getattr(route, "path", "") for route in app.routes}
+    paths = {route.path for route in api_route_contexts(app)}
 
     assert "/api/offline_tuner/run" not in paths
     assert "/api/offline_tuner/status" not in paths
     assert "/api/offline_tuner/run" in {
-        getattr(route, "path", "") for route in create_app().routes
+        route.path for route in api_route_contexts(create_app())
     }
 
 
