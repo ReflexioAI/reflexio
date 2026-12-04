@@ -3,10 +3,12 @@
 import contextlib
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import litellm
 import pytest
+import yaml
 
 pytestmark = pytest.mark.integration
 
@@ -148,10 +150,9 @@ def mock_request_context(tmp_path, monkeypatch):
 
         # The session autouse cleanup runs after fixture teardown. This fixture
         # owns the DB, so join its scheduler before the driver can be closed.
+        target = context.org_id, Path(real_storage.db_path).resolve()
         with aggregation_scheduler._LOCAL_SCHEDULERS_LOCK:
-            scheduler = aggregation_scheduler._LOCAL_SCHEDULERS.pop(
-                context.org_id, None
-            )
+            scheduler = aggregation_scheduler._LOCAL_SCHEDULERS.pop(target, None)
         if scheduler is not None:
             scheduler.stop()
             assert not scheduler.is_running(), "test-owned scheduler did not stop"
@@ -320,7 +321,7 @@ def _setup_procedural_wire(service, *, noop=False):
 
     def wire(params, _timeout):
         calls.append(params)
-        body = json.loads(params["messages"][1]["content"])
+        body = yaml.safe_load(params["messages"][1]["content"])
         names = {tool["function"]["name"] for tool in params["tools"]}
         if "record_observation" in names:
             if noop:
@@ -338,7 +339,7 @@ def _setup_procedural_wire(service, *, noop=False):
                         "observation": "The user accepted the assistance.",
                     },
                 )
-        elif "create_procedure" in names:
+        elif "create_procedure" in names or "source_observations" in body:
             name, value = (
                 "create_procedure",
                 {
@@ -365,6 +366,21 @@ def _setup_procedural_wire(service, *, noop=False):
             )
         else:
             raise AssertionError(f"Unexpected retired semantic call: {names}")
+        if "return_procedural_batch" in names:
+            value = {
+                "calls": [
+                    {"id": "entry", "name": name, "arguments": value},
+                    {
+                        "id": "done",
+                        "name": "finish_batch",
+                        "arguments": {
+                            "status": "complete",
+                            "reason": "Complete declaration batch.",
+                        },
+                    },
+                ]
+            }
+            name = "return_procedural_batch"
         return litellm.ModelResponse(
             model=params["model"],
             choices=[
@@ -552,7 +568,6 @@ def test_multimodal_playbook_generation_with_storage(
         auto_run=False,  # Skip stride check for testing
     )
 
-    # Run playbook generation
     playbook_generation_service.run(request)
 
     # Verify storage was called with correct playbook
@@ -587,7 +602,6 @@ def test_playbook_generation_with_empty_interactions(
         auto_run=False,  # Skip stride check for testing
     )
 
-    # Run playbook generation
     playbook_generation_service.run(request)
 
     # Verify storage was not called
@@ -625,7 +639,6 @@ def test_playbook_generation_with_no_playbook_config(
         auto_run=False,  # Skip stride check for testing
     )
 
-    # Run playbook generation
     playbook_generation_service.run(request)
 
     # Verify storage was not called
@@ -644,7 +657,7 @@ def test_multimodal_playbook_generation_with_should_not_generate(
 
     # Exercise the automatic judge; manual runs deliberately bypass it.
     root_config = mock_request_context.configurator.get_config.return_value
-    root_config.skip_should_run_check = False
+    assert not root_config.extraction_eligibility_disabled
     root_config.playbook_stride_size = 1
 
     # Create request interaction data model
@@ -668,7 +681,6 @@ def test_multimodal_playbook_generation_with_should_not_generate(
         auto_run=True,
     )
 
-    # Run playbook generation
     playbook_generation_service.run(request)
 
     playbook_generation_service.client.generate_chat_response.assert_called_once()

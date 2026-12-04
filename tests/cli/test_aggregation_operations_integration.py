@@ -132,7 +132,8 @@ def test_cli_waits_for_its_queued_operation_behind_busy_aggregation(
         assert occupied.wait(5)
         busy = httpx.post(
             sdk.base_url + "/api/run_playbook_aggregation",
-            json={"agent_version": "v1"},
+            # Legacy-only versions still exercise immediate inline refusal.
+            json={"agent_version": "v" * 201},
             timeout=5,
         )
         assert busy.status_code == 503

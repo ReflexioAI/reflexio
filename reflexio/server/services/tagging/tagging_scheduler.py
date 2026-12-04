@@ -202,7 +202,13 @@ class TaggingScheduler:
                 logger.exception("Tagging callback failed for key=%s", key)
                 return
             wait = outage.delay_seconds
-            logger.warning(
+            # INFO, not WARNING: every waiting pass logs this once per retry,
+            # so an outage repeats it thousands of times. Each OutageWait cause
+            # is already reported at WARNING where it arises: an open breaker
+            # (``provider_circuit_opened`` / ``_reopened``) or a saturated
+            # local cap (``llm_provider_cap_saturated``). Anything else is not
+            # an OutageWait and is logged above at ERROR.
+            logger.info(
                 "event=tagging_provider_wait key=%s retry_in_seconds=%.0f error=%s",
                 key,
                 wait,

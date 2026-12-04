@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import Any
@@ -28,6 +29,7 @@ class _Response:
         self.status_code = status_code
         self.request = httpx.Request("GET", "http://inference/health")
         self.text = str(body)
+        self.headers = httpx.Headers()
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
@@ -39,6 +41,13 @@ class _Response:
 
     def json(self) -> dict[str, Any]:
         return self._body
+
+
+@pytest.fixture(autouse=True)
+def _isolate_response_guidance():
+    provider._embedding_batch_guidance.cache_clear()
+    yield
+    provider._embedding_batch_guidance.cache_clear()
 
 
 def _reset_cache(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,6 +181,191 @@ def test_one_health_request_caches_both_models(monkeypatch) -> None:
     capabilities = resolve_inference_service_capabilities()
     assert capabilities.reranker_ready is True
     assert calls == 1
+
+
+@pytest.mark.parametrize(
+    "hint,override,prefix,expected",
+    [
+        ({"bulk": 34, "interactive": 16}, None, "passage: ", [34, 6]),
+        ({"bulk": 34, "interactive": 16}, "", "query: ", [16, 16, 8]),
+        ({"bulk": 8, "interactive": 16}, None, "query: ", [16, 16, 8]),
+        ({"bulk": 34, "interactive": 16}, None, ("query: ", "passage: "), [32, 8]),
+        ({"bulk": 34, "interactive": 16}, "10", "passage: ", [10] * 4),
+        ({"bulk": True, "interactive": "16"}, None, "passage: ", [32, 8]),
+        (None, None, "passage: ", [32, 8]),
+    ],
+)
+def test_embedding_request_sizes_use_the_cached_receiver_contract(
+    monkeypatch, hint, override, prefix, expected
+):
+    _reset_cache(monkeypatch)
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    if override is None:
+        monkeypatch.delenv(
+            "REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", raising=False
+        )
+    else:
+        monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", override)
+    posted = []
+    texts = [
+        f"{prefix if isinstance(prefix, str) else prefix[i >= 32]}{i}"
+        for i in range(40)
+    ]
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "configured_model": CUSTOM_EMBEDDING_MODEL,
+                    "preferred_embedding_batch_sizes": hint,
+                },
+            )
+        payload = json.loads(request.content)
+        chunk = payload["input"]
+        posted.append(len(chunk))
+        assert payload["priority"] == (
+            "interactive" if chunk[0].startswith("query: ") else "bulk"
+        )
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": i, "embedding": [float(text.split()[-1])]}
+                    for i, text in enumerate(chunk)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        resolve_inference_service_capabilities()
+        assert get_service_embeddings(texts, model=CUSTOM_EMBEDDING_MODEL) == [
+            [float(i)] for i in range(40)
+        ]
+    assert posted == expected
+
+
+def test_explicit_model_learns_batch_guidance_without_health(monkeypatch):
+    from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
+
+    _reset_cache(monkeypatch)
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "local_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://explicit-receiver")
+    monkeypatch.delenv(
+        "REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", raising=False
+    )
+    model = "local/minilm-l6-v2"
+    texts = [str(index) for index in range(12)]
+    posted = []
+    advertise = True
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        payload = json.loads(request.content)
+        batch = payload["input"]
+        posted.append((payload["model"], payload["priority"], len(batch)))
+        return httpx.Response(
+            200,
+            headers={PREFERRED_EMBEDDING_BATCH_SIZE_HEADER: "4"} if advertise else {},
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(text)]}
+                    for index, text in enumerate(batch)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        expected = [[float(index)] for index in range(12)]
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted == [(model, "bulk", 12)]
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted[1:] == [(model, "bulk", 4)] * 3
+        assert get_service_embeddings(texts, model=model, purpose="query") == expected
+        assert posted[-1] == (model, "interactive", 12)
+        other = "local/independent"
+        assert get_service_embeddings(texts, model=other) == expected
+        assert posted[-1] == (other, "bulk", 12)
+        monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", "5")
+        before = len(posted)
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted[before:] == [(model, "bulk", size) for size in (5, 5, 2)]
+        monkeypatch.delenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST")
+        advertise = False
+        before = len(posted)
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted[before:] == [(model, "bulk", 4)] * 3
+        assert get_service_embeddings(texts, model=model) == expected
+        assert posted[-1] == (model, "bulk", 12)
+
+
+def test_withdrawing_response_guidance_does_not_restore_initial_health_hint(
+    monkeypatch,
+):
+    from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
+
+    _reset_cache(monkeypatch)
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://explicit-receiver")
+    monkeypatch.delenv(
+        "REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", raising=False
+    )
+    model = "local/minilm-l6-v2"
+    texts = [str(index) for index in range(12)]
+    advice = None
+    posted = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "configured_model": model,
+                    "preferred_embedding_batch_sizes": {"bulk": 4},
+                },
+            )
+        batch = json.loads(request.content)["input"]
+        posted.append(len(batch))
+        return httpx.Response(
+            200,
+            headers={PREFERRED_EMBEDDING_BATCH_SIZE_HEADER: advice} if advice else {},
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(text)]}
+                    for index, text in enumerate(batch)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        resolve_inference_service_capabilities()
+        get_service_embeddings(texts, model=model)
+        get_service_embeddings(texts, model=model)
+        assert posted == [4, 4, 4] * 2
+
+        advice = "6"
+        get_service_embeddings(texts, model=model)
+        advice = None
+        posted.clear()
+        get_service_embeddings(texts, model=model)
+        assert posted == [6, 6]
+        posted.clear()
+        get_service_embeddings(texts, model=model)
+        assert posted == [12]
+
+
+def test_cached_capability_keeps_independent_immutable_batch_guidance():
+    hinted = {"bulk": 34}
+    capabilities = provider.InferenceServiceCapabilities(
+        "custom", None, False, False, preferred_embedding_batch_sizes=hinted
+    )
+    hinted["bulk"] = 2
+    assert capabilities.preferred_embedding_batch_sizes == {"bulk": 34}
+    assert isinstance(hash(capabilities), int)
 
 
 def test_health_cache_is_scoped_by_service_url(monkeypatch) -> None:
@@ -428,3 +622,285 @@ def test_capability_http_timeout_uses_budget_remaining_after_lock(
         assert client.get.call_args.kwargs["timeout"] == pytest.approx(0.04)
     finally:
         search_runtime._scope.reset(token)
+
+
+@pytest.mark.parametrize(
+    "status,retry_after,count_error",
+    [
+        (413, None, False),
+        (413, "15", False),
+        (422, None, False),
+        (503, None, False),
+        (422, None, True),
+        (422, "15", True),
+    ],
+)
+def test_only_permanent_size_refusal_splits_the_unaccepted_batch(
+    monkeypatch, status, retry_after, count_error
+):
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", "3")
+    texts = ["first", "second", "third", "query: fourth", "fifth", "sixth"]
+    attempts = []
+    accepted = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        chunk = payload["input"]
+        attempts.append(chunk)
+        assert payload["priority"] == "bulk"
+        assert payload["dimensions"] == 2
+        if chunk == texts[3:]:
+            headers = {"Retry-After": retry_after} if retry_after else None
+            error: dict[str, Any] = {"error": "fixture refusal"}
+            if count_error:
+                error["detail"] = [
+                    {
+                        "type": "too_long",
+                        "loc": ["body", "input"],
+                        "ctx": {
+                            "field_type": "List",
+                            "max_length": 2,
+                            "actual_length": 3,
+                        },
+                    }
+                ]
+            return httpx.Response(status, headers=headers, json=error)
+        accepted.extend(chunk)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(texts.index(text)), 0.0]}
+                    for index, text in reversed(list(enumerate(chunk)))
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        if retry_after is None and (status == 413 or count_error):
+            assert get_service_embeddings(
+                texts, model=CUSTOM_EMBEDDING_MODEL, dimensions=2
+            ) == [[float(index), 0.0] for index in range(6)]
+            split = 5 if count_error else 4
+            assert attempts == [texts[:3], texts[3:], texts[3:split], texts[split:]]
+            assert accepted == texts
+        else:
+            with pytest.raises(EmbeddingUnavailableError, match="fixture refusal"):
+                get_service_embeddings(
+                    texts, model=CUSTOM_EMBEDDING_MODEL, dimensions=2
+                )
+            assert attempts == [texts[:3], texts[3:]]
+            assert accepted == texts[:3]
+
+
+@pytest.mark.parametrize("caller_budget", [None, 1.0])
+def test_size_refusal_never_dispatches_a_child_after_the_batch_deadline(
+    monkeypatch, caller_budget
+):
+    from reflexio.server.llm import call_deadline
+
+    now = 100.0
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_BULK_TIMEOUT_MS", "2000")
+    monkeypatch.setattr(provider, "monotonic", lambda: now)
+    monkeypatch.setattr(call_deadline, "monotonic", lambda: now)
+    attempts = 0
+
+    def receive(_request: httpx.Request) -> httpx.Response:
+        nonlocal now, attempts
+        attempts += 1
+        now = 103.0
+        return httpx.Response(413)
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        if caller_budget is None:
+            with pytest.raises(
+                EmbeddingUnavailableError, match="split deadline exceeded"
+            ):
+                get_service_embeddings(
+                    ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+                )
+        else:
+            with (
+                call_deadline.model_deadline(now + caller_budget),
+                pytest.raises(call_deadline.CallDeadlineExceededError),
+            ):
+                get_service_embeddings(
+                    ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+                )
+    assert attempts == 1
+
+
+@pytest.mark.parametrize("client_wait", [0.0, 0.25, 1.0])
+def test_split_worker_budget_uses_time_after_admission_and_client_lookup(
+    monkeypatch, client_wait
+):
+    from reflexio.server.llm import compute_admission
+
+    now = 100.0
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_BULK_TIMEOUT_MS", "2000")
+    monkeypatch.setattr(provider, "monotonic", lambda: now)
+    budgets = []
+
+    def admit() -> None:
+        nonlocal now
+        now += 0.25
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        nonlocal now
+        payload = json.loads(request.content)
+        budgets.append((payload["timeout_ms"], request.extensions["timeout"]["read"]))
+        if len(payload["input"]) == 2:
+            now += 0.5
+            return httpx.Response(413)
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]})
+
+    monkeypatch.setattr(compute_admission, "admit_external_compute", admit)
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+
+        def get_client():
+            nonlocal now
+            if budgets:
+                now += client_wait
+            return client
+
+        monkeypatch.setattr(provider, "_http_client", get_client)
+        if client_wait == 1.0:
+            with pytest.raises(
+                EmbeddingUnavailableError, match="split deadline exceeded"
+            ):
+                get_service_embeddings(
+                    ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+                )
+            assert budgets == [(2000, 2.0)]
+        else:
+            assert get_service_embeddings(
+                ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+            ) == [[1.0], [1.0]]
+            remaining = (1.0 - client_wait, 0.75 - 2 * client_wait)
+            assert budgets == [
+                (2000, 2.0),
+                *((int(left * 1000), left) for left in remaining),
+            ]
+
+
+@pytest.mark.parametrize("serialization_time", [0.5, 3.0])
+def test_serializing_a_split_child_consumes_its_deadline(
+    monkeypatch, serialization_time
+):
+    now = 100.0
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_BULK_TIMEOUT_MS", "2000")
+    monkeypatch.setattr(provider, "monotonic", lambda: now)
+    sent = []
+    dumps = json.dumps
+
+    def serialize(*args, **kwargs):
+        nonlocal now
+        result = dumps(*args, **kwargs)
+        now += serialization_time
+        return result
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sent.append(
+            (
+                payload["input"],
+                payload["timeout_ms"],
+                request.extensions["timeout"]["read"],
+            )
+        )
+        if len(payload["input"]) == 2:
+            return httpx.Response(413)
+        return httpx.Response(200, content=b'{"data":[{"index":0,"embedding":[1.0]}]}')
+
+    monkeypatch.setattr(provider.json, "dumps", serialize)
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        if serialization_time > 2.0:
+            with pytest.raises(
+                EmbeddingUnavailableError, match="split deadline exceeded"
+            ):
+                get_service_embeddings(
+                    ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+                )
+            assert sent == [(["first", "second"], 2000, 2.0)]
+        else:
+            assert get_service_embeddings(
+                ["first", "second"], model=CUSTOM_EMBEDDING_MODEL
+            ) == [[1.0], [1.0]]
+            assert sent == [
+                (["first", "second"], 2000, 2.0),
+                (["first"], 1500, 1.5),
+                (["second"], 1000, 1.0),
+            ]
+
+
+def test_count_refusal_limits_later_batches_without_changing_their_priority(
+    monkeypatch,
+):
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "internal_service")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_URL", "http://inference")
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_SERVICE_MAX_TEXTS_PER_REQUEST", "4")
+    texts = [
+        *(str(i) for i in range(4)),
+        *(f"query: {i}" for i in range(4, 8)),
+        *(str(i) for i in range(8, 12)),
+    ]
+    attempts = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        batch = body["input"]
+        attempts.append((len(batch), body["priority"]))
+        if len(batch) > 2 and body["priority"] == "bulk":
+            return httpx.Response(
+                422,
+                json={
+                    "detail": [
+                        {
+                            "type": "too_long",
+                            "loc": ["body", "input"],
+                            "ctx": {
+                                "field_type": "List",
+                                "max_length": 2,
+                                "actual_length": len(batch),
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(text.removeprefix("query: "))]}
+                    for index, text in enumerate(batch)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        monkeypatch.setattr(provider, "_http_client", lambda: client)
+        assert get_service_embeddings(texts, model=CUSTOM_EMBEDDING_MODEL) == [
+            [float(i)] for i in range(12)
+        ]
+    assert attempts == [
+        (4, "bulk"),
+        (2, "bulk"),
+        (2, "bulk"),
+        (4, "interactive"),
+        (2, "bulk"),
+        (2, "bulk"),
+    ]

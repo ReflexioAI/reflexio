@@ -16,6 +16,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -416,7 +417,17 @@ class _SQLitePortHarness:
 
 
 @pytest.fixture
-def port_harness(tmp_path: Path) -> Iterator[_SQLitePortHarness]:
+def port_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_SQLitePortHarness]:
+    from reflexio.server.services.agent_success_evaluation import scheduler
+    from reflexio.server.services.offline_tuner.open_world_records import (
+        EVIDENCE_REATTEMPT_LOOKBACK_SECONDS,
+    )
+
+    monkeypatch.setattr(
+        scheduler, "GROUP_EVALUATION_DELAY_SECONDS", EVIDENCE_REATTEMPT_LOOKBACK_SECONDS
+    )
     with patch.object(SQLiteStorage, "_get_embedding", return_value=[0.0] * 512):
         storage = SQLiteStorage(org_id="contract_test", db_path=str(tmp_path / "r.db"))
         try:
@@ -427,6 +438,141 @@ def port_harness(tmp_path: Path) -> Iterator[_SQLitePortHarness]:
 
 class TestSQLiteOpenWorldPort(OpenWorldPortContract):
     pass
+
+
+@pytest.mark.parametrize(
+    ("evaluation_delay", "request_age", "readmitted"),
+    [(900, 750, True), (120, 300, False)],
+)
+def test_evidence_queue_uses_configured_evaluation_delay(
+    port_harness, monkeypatch, evaluation_delay, request_age, readmitted
+):
+    from reflexio.server.services.agent_success_evaluation import scheduler
+    from reflexio.test_support.open_world_port_contract import (
+        _USER,
+        _attempted_at,
+        _queued,
+        _spent,
+    )
+
+    monkeypatch.setattr(scheduler, "GROUP_EVALUATION_DELAY_SECONDS", evaluation_delay)
+    playbook_id, session = _spent(port_harness, session_only=True)
+    port_harness.seed_request(
+        session_id=session,
+        user_id=_USER,
+        at_epoch=_attempted_at(port_harness, playbook_id) - request_age,
+    )
+    assert (playbook_id in _queued(port_harness)) is readmitted
+
+
+def test_unevaluated_activity_cannot_spend_a_retry_early(port_harness, monkeypatch):
+    from reflexio.server.services.agent_success_evaluation import scheduler
+    from reflexio.test_support.open_world_port_contract import (
+        _INELIGIBLE,
+        _USER,
+        _attempted_at,
+        _queued,
+    )
+
+    delay = 3600
+    monkeypatch.setattr(scheduler, "GROUP_EVALUATION_DELAY_SECONDS", delay)
+    playbook_id = port_harness.seed_playbook()
+    session = "pending"
+    now = port_harness.now()
+    port_harness.seed_exposure(
+        user_playbook_id=playbook_id,
+        request_id=None,
+        session_id=session,
+        user_id=_USER,
+        exposed_at=now - delay * 2,
+        ingested_at=now - delay * 2,
+    )
+    port_harness.storage.record_open_world_sweep_progress(
+        user_playbook_id=playbook_id, outcome=_INELIGIBLE, job_id=None
+    )
+    port_harness.age_progress(playbook_id, seconds=400)
+    created = _attempted_at(port_harness, playbook_id) - 1
+    port_harness.seed_request(
+        session_id=session, user_id=_USER, at_epoch=created - 1000
+    )
+    port_harness.seed_request(session_id=session, user_id=_USER, at_epoch=created)
+
+    port_harness.clock_value = float(created + delay - 1)
+    assert playbook_id not in _queued(port_harness)
+    port_harness.clock_value += 1
+    assert playbook_id in _queued(port_harness)
+
+
+@pytest.mark.parametrize("introduce_bundle", [False, True])
+def test_sqlite_refuses_receipt_backed_invalid_bundle_revision(
+    port_harness, monkeypatch, introduce_bundle
+):
+    from reflexio.server.services.offline_tuner.open_world import rule_evidence_v2
+    from reflexio.server.services.playbook.procedural.codec import encode
+    from reflexio.server.services.playbook.procedural.models import Document, Page
+    from reflexio.server.services.playbook.rule_evidence.wire import (
+        GlobalRuleAudit,
+        catalog,
+    )
+    from reflexio.test_support import open_world_attempt_contract as fixtures
+
+    script = "print('preview')"
+    bundle = encode(
+        Document(
+            name="retry",
+            pages=[
+                Page(path="SKILL.md", content="Check state before retrying."),
+                Page(path="scripts/check.py", content=script),
+            ],
+        )
+    )
+    plain = "Retry without checking state."
+    original = plain if introduce_bundle else bundle
+    target = plain if introduce_bundle else script
+    replacement = bundle if introduce_bundle else "print('changed')"
+    refusal = (
+        "cannot introduce"
+        if introduce_bundle
+        else "Protected procedural resource changed"
+    )
+    target_clause = next(
+        item["id"] for item in catalog(original) if item["text"] == target
+    )
+    seed = fixtures._owned_playbook
+
+    def owned_bundle(harness, owner, *, trigger):
+        playbook = seed(harness, owner, trigger=trigger)
+        with harness.storage.commit_scope():
+            harness.storage.conn.execute(
+                "UPDATE user_playbooks SET content = ? WHERE user_playbook_id = ?",
+                (original, playbook.user_playbook_id),
+            )
+        return playbook
+
+    class ScriptEdit(fixtures.GroundedTransport):
+        def complete(self, **kwargs):
+            reply = super().complete(**kwargs)
+            schema = kwargs["response_format"]
+            if not issubclass(schema, GlobalRuleAudit):
+                return reply
+            payload = reply.value.model_dump(mode="json")
+            payload["edits"][0].update(
+                clause_start=target_clause,
+                clause_end=target_clause,
+                replacement=replacement,
+            )
+            return replace(reply, value=schema.model_validate_json(json.dumps(payload)))
+
+    monkeypatch.setattr(fixtures, "_owned_playbook", owned_bundle)
+    monkeypatch.setattr(
+        rule_evidence_v2, "validate_procedural_bundle_revision", lambda *_: None
+    )
+    attempt = fixtures._attempt(
+        port_harness, v2=True, transport=ScriptEdit(called_at=port_harness.now())
+    )
+    with pytest.raises(StorageError, match=refusal):
+        attempt.run()
+    assert attempt.read("open_world_content_result") is None
 
 
 def test_the_record_reads_the_clock_once_across_midnight(

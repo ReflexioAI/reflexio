@@ -18,10 +18,9 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from reflexio.models.config_schema import APIKeyConfig
-
-
-class ProviderRequestGuardError(RuntimeError):
-    """Raised when a caller rejects built params at the provider boundary."""
+from reflexio.server.llm._provider_errors import (
+    ProviderRequestGuardError as ProviderRequestGuardError,
+)
 
 
 class InputBudgetConfigurationError(ProviderRequestGuardError):
@@ -61,6 +60,15 @@ class ComputationEvidenceChangedError(ExtractionInputIntegrityError):
     The refusal is correct, but retrying the same cached computation cannot
     pass. The worker discards that computation and recomputes it against
     current evidence, consuming the window's existing provider attempt budget.
+    """
+
+
+class RetainedMethodFailureError(Exception):
+    """A method failure saved in the window's checkpoint was replayed.
+
+    The replay calls no model: every later attempt raises the same saved
+    outcome, so the worker parks the window at once instead of spending its
+    remaining attempts. Mixed into the replayed error's own type.
     """
 
 

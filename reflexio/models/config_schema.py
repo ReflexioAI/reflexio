@@ -10,6 +10,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    PrivateAttr,
     TypeAdapter,
     ValidationError,
     field_validator,
@@ -21,6 +22,7 @@ from reflexio.config_env import (
     StoredConfigurationError,
 )
 from reflexio.housekeeping_policy import strip_legacy_housekeeping_fields
+from reflexio.models.config_wire import LegacyEligibilityWrite
 from reflexio.pending_tool_policy import (
     RETIRED_PENDING_TOOL_TIMING_FIELDS,
     strip_retired_pending_dedup_duration,
@@ -775,7 +777,10 @@ class LLMConfig(BaseModel):
     Embedding selection is independent of the custom text gateway.
     """
 
-    should_run_model_name: str | None = None  # Model for "should run extraction" checks
+    should_run_model_name: str | Literal[False] | None = Field(
+        default=None,
+        description="Extraction eligibility model. Null inherits the default, false bypasses the check.",
+    )
     generation_model_name: str | None = None  # Model for generation tasks
     evaluation_model_name: str | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -788,13 +793,21 @@ class LLMConfig(BaseModel):
     # takes the module default in reflexio.lib._base, which is deliberately
     # higher than LiteLLMConfig.timeout: this client backs background
     # generation, aggregation and session evaluation, and real evaluations were
-    # measured at 145-265s against a local-CLI bridge (claude-smart#162).
+    # measured at 145-265s against a local-CLI bridge.
     generation_timeout_seconds: int | None = Field(default=None, gt=0)
     # Explicit tenant output/cost policy, required for opaque custom gateways.
     # None preserves native provider defaults; never infer it from context size.
     generation_max_output_tokens: int | None = Field(
         default=None, gt=0, strict=True, exclude_if=lambda value: value is None
     )
+
+    @field_validator("should_run_model_name", mode="before")
+    @classmethod
+    def _validate_eligibility_model(cls, value: Any) -> Any:
+        # Literal[False] otherwise also matches numeric zero.
+        if value is not None and value is not False and not isinstance(value, str):
+            raise ValueError("Expected a model name, null, or false")
+        return value
 
 
 class RetrievalExperimentConfig(BaseModel):
@@ -881,6 +894,11 @@ class Config(BaseModel):
     api_key_config: APIKeyConfig | None = None
     # LLM model configuration overrides
     llm_config: LLMConfig | None = None
+    # Assigned only by validated storage readers during historical upgrades.
+    _legacy_eligibility_model: str | None = PrivateAttr(default=None)
+    _legacy_eligibility_write: LegacyEligibilityWrite | None = PrivateAttr(default=None)
+    _normalized_full_settings: bool = PrivateAttr(default=False)
+
     # One active user-randomized retrieval holdout experiment. Lifecycle
     # endpoints own this field and the append-only history below so generic
     # settings saves cannot silently erase an experiment.
@@ -903,8 +921,6 @@ class Config(BaseModel):
     pending_tool_call_config: PendingToolCallConfig = Field(
         default_factory=PendingToolCallConfig
     )
-    # Skip the LLM pre-extraction eligibility check (always run extraction)
-    skip_should_run_check: bool = False
     # Enable storage-time document expansion for improved FTS recall
     enable_document_expansion: bool = False
     eval_sample_n_per_stratum: int = Field(
@@ -969,9 +985,8 @@ class Config(BaseModel):
 
         ``storage_config is None`` is allowed: in enterprise deployments storage
         is configured centrally (via ``REFLEXIO_STORAGE``) and the per-org config
-        blob carries ``None`` rather than a concrete backend. The only removed
-        non-database backend (``disk``) is no longer representable as a
-        ``StorageConfig``, so a ``None`` here always denotes a deployment-managed
+        blob carries ``None`` rather than a concrete backend. No non-database
+        backend is representable as a ``StorageConfig``, so a ``None`` here always denotes a deployment-managed
         database backend (sqlite/supabase/postgres).
         """
         if (
@@ -993,8 +1008,17 @@ class Config(BaseModel):
             )
         return self
 
+    @property
+    def extraction_eligibility_disabled(self) -> bool:
+        return (
+            self.llm_config is not None
+            and self.llm_config.should_run_model_name is False
+        )
 
-def validate_stored_config(data: dict[str, Any]) -> Config:
+
+def validate_stored_config(
+    data: dict[str, Any], *, legacy_eligibility_model: str | None = None
+) -> Config:
     """Validate persisted config with schema-evolution read compatibility.
 
     Persisted JSON can contain fields that were valid when it was written but
@@ -1007,7 +1031,11 @@ def validate_stored_config(data: dict[str, Any]) -> Config:
     the model's strict ``extra="forbid"`` behavior.
     """
     try:
-        # Normal reads validate canonical input; only explicit upgrades translate.
+        # An older document must keep its eligibility choice until it is prepared.
+        if "skip_should_run_check" in data:
+            raise StoredConfigurationError(
+                "Saved extraction eligibility requires configuration preparation"
+            )
         normalized = data
         # extra="ignore" cascades into nested models; validate storage strictly
         # first so a malformed remote config cannot become a local backend.
@@ -1020,7 +1048,9 @@ def validate_stored_config(data: dict[str, Any]) -> Config:
                     "Stored configuration failed validation at storage_config. "
                     "Correct the saved values before continuing."
                 ) from None
-        return Config.model_validate(normalized, extra="ignore")
+        config = Config.model_validate(normalized, extra="ignore")
+        config._legacy_eligibility_model = legacy_eligibility_model
+        return config
     except ValidationError as exc:
         # Only the first location component is an authoritative Config field.
         # Nested components can be supplied map keys, even when their spelling

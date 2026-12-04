@@ -7,11 +7,18 @@ import re
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from typing import Any
+from weakref import WeakValueDictionary
 
 from .prompt_schema import Prompt
 
 logger = logging.getLogger(__name__)
+
+# Managers keep their current prompt generation. Identical file contents
+# share immutable assets without extending their lifetime past any manager.
+_prompt_assets: WeakValueDictionary[bytes, Prompt] = WeakValueDictionary()
+_prompt_assets_lock = Lock()
 
 _FRONTMATTER_RE = re.compile(r"\A---\n(.*?\n)---\n(.*)", re.DOTALL)
 
@@ -308,19 +315,27 @@ class PromptManager:
             logger.error("Error reading prompt file %s: %s", path, e)
             return None
 
+        digest = sha256(raw.encode("utf-8")).digest()
+        with _prompt_assets_lock:
+            cached = _prompt_assets.get(digest)
+        if cached is not None:
+            return cached
+
         try:
             meta, content = _parse_frontmatter(raw)
         except ValueError as e:
             logger.error("Error parsing frontmatter in %s: %s", path, e)
             return None
 
-        return Prompt(
+        prompt = Prompt(
             active=meta.get("active", False),
             description=meta.get("description"),
             changelog=meta.get("changelog"),
             variables=meta.get("variables", []),
             content=content,
         )
+        with _prompt_assets_lock:
+            return _prompt_assets.setdefault(digest, prompt)
 
     def _find_active_version(self, prompt_id: str) -> str | None:
         """Scan .prompt.md files to find the latest one with active: true."""

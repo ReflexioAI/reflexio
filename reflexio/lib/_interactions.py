@@ -32,6 +32,7 @@ from reflexio.models.api_schema.service_schemas import (
 )
 from reflexio.server import publish_timing
 from reflexio.server.services.durable_learning.waiting import (
+    TERMINAL_LEARNING_STATUSES,
     AdmissionDeadlineExceededError,
 )
 from reflexio.server.services.generation_service import (
@@ -188,7 +189,11 @@ class InteractionsMixin(ReflexioBase):
                 learning_status=(
                     None
                     if status is None
-                    else ("done" if status["status"] == "done" else "deferred")
+                    else (
+                        status["status"]
+                        if status["status"] in TERMINAL_LEARNING_STATUSES
+                        else "deferred"
+                    )
                 ),
                 learning_reason=None if status is None else status["reason"],
                 replayed=result.replayed,

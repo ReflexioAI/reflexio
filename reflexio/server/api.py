@@ -510,6 +510,7 @@ def create_app(  # noqa: C901
         gc_scheduler = None
         durable_learning_scheduler = None
         aggregation_scheduler = None
+        local_tuner_scheduler = None
         started_caps: list = []
         if capabilities is None:
             from reflexio.server.usage_metrics import (
@@ -535,13 +536,15 @@ def create_app(  # noqa: C901
                 judge_mode()  # Validate the explicit mode without constructing a client.
                 log_publish_hardware_capacity()
                 validate_llm_availability()
+
                 # Window execution and deferred recovery share the durable owner
                 # below. Bootstrap seeds only the default single-ref discovery.
-                bootstrap_org_id = (
-                    local_org_id
-                    if local_org_id is not None
-                    else _resolve_lifespan_org_id(get_org_id)
-                )
+                def resolve_bootstrap_org_id() -> str:
+                    if local_org_id is not None:
+                        return local_org_id
+                    return _resolve_lifespan_org_id(get_org_id)
+
+                bootstrap_org_id = resolve_bootstrap_org_id()
                 # Register bounded missing-vector repair BEFORE starting the GC
                 # scheduler so its per-org hook participates in start conditions.
                 # A zero REFLEXIO_MISSING_VECTOR_BACKFILL_CAP skips registration.
@@ -549,6 +552,9 @@ def create_app(  # noqa: C901
                 gc_scheduler = maybe_start_lineage_gc(
                     lambda org_id: RequestContext(org_id=org_id),
                     bootstrap_org_id=bootstrap_org_id,
+                    # Re-resolved each tick: the org picked now can be deleted
+                    # later in the process lifetime.
+                    bootstrap_org_id_resolver=resolve_bootstrap_org_id,
                 )
                 # Durable learning drains per-user windows. The default provider discovers
                 # orgs-with-work via the bootstrap storage (single-ref). A deployment
@@ -585,6 +591,19 @@ def create_app(  # noqa: C901
                             "bootstrap context is unavailable",
                             exc_info=True,
                         )
+                # The offline tuners' daily turn and history retention, for
+                # the one dataset a local app binds at launch. A custom
+                # request-scoped org resolver leaves the lifespan only a
+                # fallback org, which is not authority to tune or delete
+                # history, so such an app starts no scheduler.
+                if capabilities is None and local_org_id is not None:
+                    from reflexio.server.services.local_offline_tuner.scheduler import (
+                        start_local_offline_tuner_scheduler,
+                    )
+
+                    local_tuner_scheduler = start_local_offline_tuner_scheduler(
+                        local_org_id
+                    )
             if capabilities is not None:
                 ctx = (
                     app_context_factory()
@@ -605,6 +624,10 @@ def create_app(  # noqa: C901
             lag_monitor.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await lag_monitor
+            # Before shared services go: a scheduled tuner attempt still in
+            # flight then refuses its next model call and unwinds.
+            if local_tuner_scheduler is not None:
+                local_tuner_scheduler.stop()
             uninstall_gc_pause_monitor()
             # Drain search metering while enterprise tracing and usage recorders
             # are still installed. Capability shutdown clears both hooks.
@@ -731,6 +754,27 @@ def create_app(  # noqa: C901
 
         # Include pending tool call routes
         app.include_router(pending_tool_call_api.router)
+
+        # Local offline-tuner routes. An enterprise composition owns these
+        # paths behind its own gate, so they mount only without capabilities,
+        # and are imported here so such an app never loads the tuner for them.
+        if capabilities is None:
+            from reflexio.server.routes import offline_tuner, offline_tuner_profiles
+
+            app.include_router(offline_tuner.router)
+            app.include_router(offline_tuner_profiles.router)
+            # Receipt every local search so a publish can record what it
+            # served; that exposure is the tuner's evidence. Every local
+            # caller is "internal", so the issuer receipts every caller, and
+            # it binds the single local project. Scoped to this app, and
+            # ignored where a registered issuer or recorder owns exposure.
+            from reflexio.server.services.offline_tuner.exposure_receipts import (
+                ExposureReceiptIssuer,
+            )
+
+            app.state.local_exposure_receipt_issuer = ExposureReceiptIssuer(
+                issues_for_every_caller=True
+            )
 
     # Include additional routers
     for router in additional_routers or []:

@@ -420,8 +420,10 @@ def test_legacy_conversation_saved_before_first_attempt_drains_unchanged(
         coordinator = owner(storage, window, token)
         data, refs = evidence(window.user_id)
         client = ScriptedClient()
-        coordinator._deadline = time.monotonic() + 1
         with coordinator.provider_scope(), pytest.raises(OverflowSuspendedError):
+            # The turn runs out after the scope admitted it: the conversation is
+            # saved, then the first dispatch is refused for lack of time.
+            coordinator._deadline = time.monotonic() + 1
             Reconciler(client, MODEL).run(data, refs)
         assert coordinator.checkpoint["audited_conversation"]
         assert "audited_consolidation_budget" not in coordinator.checkpoint

@@ -51,6 +51,14 @@ class BaseStorageCore(ABC):  # noqa: B024
     # set this to True (see reflexio.server.services.unified_search_service).
     supports_unified_hybrid_search: ClassVar[bool] = False
 
+    def _can_run_bounded_combined_search(self) -> bool:
+        """Whether the request worker can run this store's combined read.
+
+        Opting in requires bounded admission, query execution and cleanup.
+        The check itself must not wait or change transaction ownership.
+        """
+        return False
+
     def __init__(self, org_id: str, base_dir: str | None = None) -> None:
         self.org_id = org_id
         if base_dir is None:

@@ -16,6 +16,10 @@ _ingesting: dict[str, int] = {}
 _waiting: dict[str, int] = {}
 _total_waiting = 0
 
+#: Coverage results no further waiting can change: covered, or covered by a
+#: window closed without learning (``skip_extraction_window``).
+TERMINAL_LEARNING_STATUSES = frozenset({"done", "skipped"})
+
 
 def coverage_stalled(status: dict[str, Any]) -> bool:
     """Report whether coverage can no longer advance without further input.

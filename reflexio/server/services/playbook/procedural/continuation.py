@@ -15,6 +15,7 @@ from reflexio.server.llm._litellm_types import (
     ModelProvenance,
 )
 from reflexio.server.llm.token_accounting import (
+    USAGE_RECORD_FIELDS,
     RunTokenTotals,
     run_token_capture,
     sum_trace_tokens,
@@ -24,7 +25,7 @@ from reflexio.server.services.storage.storage_base import AgentRunRecord, BaseSt
 from reflexio.server.services.storage.storage_base._procedural_execution import KEY
 
 from .models import ContractError, Maintenance, Observation, Review
-from .transport import IncompleteBatchError, StageClient
+from .transport import StageClient, retained_failure
 from .workflow import digest
 
 
@@ -84,13 +85,15 @@ class ContinuingClient(StageClient):
             observed = RunTokenTotals(**asdict(self.earlier_usage))
             current_trace = asdict(sum_trace_tokens(self.trace))
             earlier_trace = asdict(self.earlier_trace_usage)
+            # A trace carries no reasoning count, so only the billed fields
+            # have a delta; retained reasoning stays as earlier observed.
             observed.add(
                 **{
-                    field: amount - earlier_trace[field]
-                    for field, amount in current_trace.items()
+                    field: current_trace[field] - earlier_trace[field]
+                    for field in USAGE_RECORD_FIELDS
                 }
             )
-        value["observed_usage"] = asdict(observed)
+        value["observed_usage"] = observed.usage_record()
         value["provenance"] = (
             asdict(self.latest_provenance) if self.latest_provenance else None
         )
@@ -98,6 +101,13 @@ class ContinuingClient(StageClient):
             self.run, expected=self.persisted, save=value
         )
         self.persisted = deepcopy(self.checkpoint)
+
+    def _record_exhausted(self, key: str) -> None:
+        """Save the thinking-off marker before its resend can dispatch."""
+        exhausted = self.checkpoint.setdefault("reasoning_exhausted", [])
+        if key not in exhausted:
+            exhausted.append(key)
+            self._save()
 
     def _dispatch_guard(self, *args: Any) -> None:
         super()._dispatch_guard(*args)
@@ -134,12 +144,7 @@ class ContinuingClient(StageClient):
         )
         failure = self.checkpoint["failed"].get(key)
         if failure is not None:
-            error = (
-                IncompleteBatchError
-                if failure["kind"] == "IncompleteBatchError"
-                else ContractError
-            )
-            raise error("Retained procedural method failure: " + failure["reason"])
+            raise retained_failure(failure["kind"], failure["reason"])
         saved = self.checkpoint["completed"].get(key)
         if saved is not None:
             value = cast(T, adapter.validate_python(saved["output"]))
@@ -155,6 +160,8 @@ class ContinuingClient(StageClient):
                 assemble,
                 validate,
                 evidence_choices=evidence_choices,
+                thinking_disabled=key in self.checkpoint.get("reasoning_exhausted", []),
+                on_reasoning_exhausted=lambda: self._record_exhausted(key),
             )
         except (ContractError, ValidationError) as error:
             self.checkpoint["failed"][key] = {

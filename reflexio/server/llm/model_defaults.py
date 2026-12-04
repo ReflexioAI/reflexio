@@ -24,15 +24,14 @@ from reflexio.server.llm._native_model_ref import (
 from reflexio.server.llm._native_model_ref import (
     PROVIDER_KEY as _NATIVE_PROVIDER,
 )
+from reflexio.server.llm._openclaw_config import configured_openclaw_executable
 
 # Installed local embedding capability is advertised without activating it.
 # resolve_model_name owns the embedding-role default independently of provider
 # credentials. Generation still requires a generation-capable provider.
 _LOCAL_EMBEDDING_PROVIDER = "local"
 
-# The OpenClaw CLI provider (providers/openclaw_provider.py), opted into with
-# OPENCLAW_SMART_USE_LOCAL_CLI=1 plus a resolvable `openclaw` binary. Like
-# claude-code it borrows the host CLI's own login instead of an API key.
+# OpenClaw uses the login of the explicitly bound host CLI.
 _OPENCLAW_PROVIDER = "openclaw"
 
 logger = logging.getLogger(__name__)
@@ -132,7 +131,6 @@ def detect_available_providers(
 
     # Disabled CLI adapters cannot contribute a provider; avoid importing
     # their execution libraries just to rediscover the explicit opt-out.
-    from reflexio.server.env_utils import env_truthy
     from reflexio.server.llm.providers.local_embedding_provider import (
         is_local_embedder_available,
     )
@@ -141,13 +139,8 @@ def detect_available_providers(
     # is unavailable. Never fall through to an unrelated API credential.
     if configured_native_model() is not None:
         available.add(_NATIVE_PROVIDER)
-    if env_truthy(os.environ.get("OPENCLAW_SMART_USE_LOCAL_CLI", "")):
-        from reflexio.server.llm.providers.openclaw_provider import (
-            is_openclaw_available,
-        )
-
-        if is_openclaw_available():
-            available.add(_OPENCLAW_PROVIDER)
+    if configured_openclaw_executable() is not None:
+        available.add(_OPENCLAW_PROVIDER)
     if is_local_embedder_available():
         available.add(_LOCAL_EMBEDDING_PROVIDER)
 
@@ -271,11 +264,16 @@ _PROVIDER_DEFAULTS: dict[str, ProviderDefaults] = {
         pre_retrieval="xai/grok-4.3",
         embedding=None,
     ),
+    # kimi-k3.1-pro is the cheapest current Moonshot model; the moonshot-v1
+    # family is deprecated and the K2 series is closed to new accounts
+    # (https://platform.kimi.ai/docs/models.md). It always reasons and fixes
+    # temperature at 1.0; LiteLLM drops temperature for Moonshot reasoning
+    # models (https://platform.kimi.ai/docs/api/models-overview.md).
     "moonshot": ProviderDefaults(
-        generation="moonshot/moonshot-v1-8k",
-        evaluation="moonshot/moonshot-v1-8k",
-        should_run="moonshot/moonshot-v1-8k",
-        pre_retrieval="moonshot/moonshot-v1-8k",
+        generation="moonshot/kimi-k3.1-pro",
+        evaluation="moonshot/kimi-k3.1-pro",
+        should_run="moonshot/kimi-k3.1-pro",
+        pre_retrieval="moonshot/kimi-k3.1-pro",
         embedding=None,
     ),
     "zai": ProviderDefaults(
@@ -494,7 +492,7 @@ def _warn_if_fallback_cannot_run(fallbacks: list[str]) -> None:
 
     The ladder walk enforces one wall-clock budget across all rungs
     (``_LADDER_WALL_CLOCK_BUDGET_SECONDS``), so this is a configuration fact, not
-    a per-call one -- it used to be re-warned on every structured call. Checked
+    a per-call one. Checked
     against the process default generation timeout; a tenant's
     ``generation_timeout_seconds`` override is not visible here.
 

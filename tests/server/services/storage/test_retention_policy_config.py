@@ -8,7 +8,6 @@ OPERATIONAL = (
     "retrieved_learning_evaluation",
     "share_links",
     "playbook_optimization_history",
-    "playbook_retrieval_logs",
 )
 CUSTOMER = (
     "profiles",
@@ -49,6 +48,29 @@ def test_default_caps_and_registry_partition_are_preserved(monkeypatch, raw_cap)
         for name, value in limits.items()
         if name != "playbook_optimization_history"
     } == {250_000}
+
+
+@pytest.mark.parametrize("value", ["0", "1000"])
+def test_old_retrieval_log_cap_removal_keeps_only_the_shared_fallback(value):
+    key = "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS"
+    with pytest.raises(ValueError, match=key):
+        retention.get_row_retention_limits(env={key: value})
+    assert (
+        retention.get_row_retention_limits(env={SHARED: "17"})[
+            "playbook_retrieval_logs"
+        ]
+        == 17
+    )
+
+
+def test_blank_shipped_retrieval_cap_is_inert():
+    key = "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS"
+    assert (
+        retention.get_row_retention_limits(env={key: "", SHARED: "17"})[
+            "playbook_retrieval_logs"
+        ]
+        == 17
+    )
 
 
 @pytest.mark.parametrize("cap", [0, 17])
@@ -94,8 +116,9 @@ def test_invalid_operational_override_is_not_a_deletion_default(
 
 @pytest.mark.parametrize("shared", [0, 7, 500000])
 def test_old_default_and_custom_shared_cap_require_disambiguation(monkeypatch, shared):
-    # The consolidation previously ignored this old default. Do not silently
-    # turn an inherited zero/high cap into a smaller deleting override.
+    # A per-table override equal to the default (250000) beside a custom
+    # shared cap is ambiguous. Do not silently turn an inherited zero/high cap
+    # into a smaller deleting override.
     monkeypatch.setenv("REFLEXIO_ROW_LIMIT_SHARE_LINKS", "250000")
     monkeypatch.setenv(SHARED, str(shared))
     with pytest.raises(ValueError, match="REFLEXIO_ROW_LIMIT_SHARE_LINKS.*ambiguous"):
@@ -232,4 +255,20 @@ def test_retired_reward_label_cap_does_not_configure_cleanup(value):
         retention.get_row_retention_limits(env={key: value})
     assert "offline_tuner_reward_label" not in retention.get_row_retention_limits(
         env={}
+    )
+
+
+def test_exposure_retention_protects_the_reader_evidence_horizon():
+    from reflexio.server.services.offline_tuner.evidence.open_world_policy import (
+        PRODUCTION_OPEN_WORLD_POLICY,
+    )
+
+    target = next(
+        target
+        for target in retention.RETENTION_TARGETS
+        if target.name == "user_playbook_exposure_events"
+    )
+    assert (
+        target.minimum_age_seconds
+        == PRODUCTION_OPEN_WORLD_POLICY.historical_window_seconds
     )

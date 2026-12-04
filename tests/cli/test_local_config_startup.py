@@ -1,16 +1,24 @@
 """Run the real startup preparation before strict discovery and process launch."""
 
+import asyncio
 import json
 import os
 import socket
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from reflexio.cli import run_services
 from reflexio.cli.bootstrap_config import default_config_path
 from reflexio.config_document import decode_config_document
-from reflexio.config_file import LocalConfigFile
+from reflexio.config_file import (
+    PROFILE_EXECUTION_POLICY_VERSION,
+    LocalConfigFile,
+    encode_local_config_document,
+)
+from reflexio.models.config_schema import StorageConfigSQLite
 
 
 @pytest.fixture
@@ -34,6 +42,391 @@ def saved_local_config(tmp_path, monkeypatch):
     return path
 
 
+def test_embedded_stop_during_preparation_prevents_child_launch(
+    saved_local_config, monkeypatch, tmp_path
+):
+    from reflexio.cli import utils
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    marker = tmp_path / "backend.stop"
+    marker.touch()
+    startup = []
+
+    def observe(starting):
+        startup.append(starting)
+        if starting:
+            assert not marker.exists()
+            marker.touch()
+
+    monkeypatch.setattr(
+        utils,
+        "get_stop_request_path",
+        lambda role, _port: tmp_path / f"{role}.stop",
+    )
+    monkeypatch.setattr(
+        utils, "get_pidfile_path", lambda _ports: tmp_path / "services.pid"
+    )
+    monkeypatch.setattr(
+        utils, "ensure_requested_ports_available", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        utils._ServiceSupervisor,
+        "start_service",
+        lambda *_a: pytest.fail("must cancel"),
+    )
+
+    run_services.start_embedded_backend(
+        host="127.0.0.1", port=port, on_starting=observe
+    )
+
+    assert startup == [True, False]
+    assert not marker.exists()
+
+
+def test_embedded_launch_upgrades_the_saved_sqlite_before_discovery(
+    saved_local_config, monkeypatch
+):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    original = saved_local_config.read_text()
+    captured = []
+    startup = []
+    observer = startup.append
+
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "cloud")
+    monkeypatch.delenv("REFLEXIO_EMBEDDING_SERVICE_URL")
+    monkeypatch.setattr(
+        run_services,
+        "run_services",
+        lambda services, ports, *, required_service, on_starting, startup_message: (
+            captured.append(
+                (services, ports, required_service, on_starting, startup_message)
+            )
+        ),
+    )
+
+    run_services.start_embedded_backend(
+        host="127.0.0.1",
+        port=port,
+        on_starting=observer,
+    )
+
+    assert startup == [True, False]
+    ((services, ports, required_service, callback, startup_message),) = captured
+    assert "NEW REFLEXIO SERVER START" in startup_message
+    assert startup_message.endswith("Starting services: embedding, backend")
+    assert required_service == "backend"
+    assert callback is observer
+    embedding, backend = services
+    assert embedding.name == "embedding"
+    assert backend.ready_marker == "Uvicorn running on"
+    assert backend.command[1:] == [
+        "-m",
+        "reflexio.server._embedded",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+    ]
+    assert ports["backend"] == port
+    assert (
+        LocalConfigFile(saved_local_config).read_document()["storage_config"]
+        == (decode_config_document(original)["storage_config"])
+    )
+
+
+def test_embedded_launch_rejects_a_native_saved_dataset_even_with_sqlite_env(
+    saved_local_config, monkeypatch
+):
+    original = encode_local_config_document(
+        {
+            "storage_config": {
+                "type": "postgres",
+                "db_url": "postgresql://127.0.0.1:9/unused",
+            },
+        }
+    )
+    saved_local_config.write_text(original)
+    monkeypatch.setenv("REFLEXIO_STORAGE", "sqlite")
+    monkeypatch.setattr(
+        run_services, "run_services", lambda *_args: pytest.fail("must refuse launch")
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    with pytest.raises(ValueError, match="requires its local SQLite instance"):
+        run_services.start_embedded_backend(host="127.0.0.1", port=port)
+
+    assert saved_local_config.read_text() == original
+
+
+def test_embedded_first_launch_initializes_a_missing_sqlite_config(
+    saved_local_config, monkeypatch
+):
+    saved_local_config.unlink()
+    launches = []
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setattr(
+        run_services, "run_services", lambda *args, **_kwargs: launches.append(args)
+    )
+
+    run_services.start_embedded_backend(host="127.0.0.1", port=port)
+
+    assert len(launches) == 1
+    config = LocalConfigFile(saved_local_config).read_document()
+    assert config["storage_config"]["type"] == "sqlite"
+
+
+@pytest.mark.parametrize("web_concurrency", [None, ""])
+@pytest.mark.parametrize("supervised", [False, True])
+def test_embedded_worker_treats_failed_lifespan_as_unsuccessful(
+    monkeypatch, web_concurrency, supervised
+):
+    from reflexio.server import _embedded
+    from reflexio.server.llm import _litellm_text_generation
+
+    if web_concurrency is None:
+        monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+    else:
+        monkeypatch.setenv("WEB_CONCURRENCY", web_concurrency)
+    arguments = ["embedded", "--host", "127.0.0.1", "--port", "15087"]
+    if supervised:
+        arguments.extend(("--supervisor-heartbeat", "15088", "00"))
+    monkeypatch.setattr("sys.argv", arguments)
+    selected = []
+    monkeypatch.setattr(
+        _litellm_text_generation,
+        "configure_embedded_completion_workers",
+        lambda: selected.append(True),
+    )
+    monkeypatch.setattr(_embedded, "initialize_server_runtime", lambda: None)
+    monkeypatch.setattr(
+        _embedded, "_prepare_local_backend", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        _embedded,
+        "_EmbeddedServer",
+        lambda _config: SimpleNamespace(started=False, run=lambda: None),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        _embedded.main()
+
+    assert exc.value.code == 1
+    assert selected == ([True] if supervised else [])
+
+
+def test_embedded_shutdown_reports_responsive_drain(monkeypatch):
+    from reflexio.server import _embedded
+    from reflexio.startup_signals import (
+        EMBEDDED_BACKEND_DRAINING,
+        EMBEDDED_BACKEND_PROGRESS,
+    )
+
+    reports = []
+
+    async def verify():
+        received = asyncio.Event()
+
+        async def draining(_server, sockets=None):
+            await received.wait()
+
+        def report(message: bytes) -> None:
+            reports.append(message)
+            if message == EMBEDDED_BACKEND_PROGRESS:
+                received.set()
+
+        monkeypatch.setattr(_embedded.uvicorn.Server, "shutdown", draining)
+        server = _embedded._EmbeddedServer(_embedded.uvicorn.Config("unused"))
+        server.report_progress = report
+        await asyncio.wait_for(server.shutdown(), timeout=3)
+
+    asyncio.run(verify())
+    assert reports == [EMBEDDED_BACKEND_DRAINING, EMBEDDED_BACKEND_PROGRESS]
+
+
+def test_embedded_startup_reports_sqlite_work_on_other_threads(monkeypatch, capsys):
+    from reflexio.server import _embedded
+    from reflexio.startup_signals import (
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        observe_sqlite_recovery,
+    )
+
+    def recover():
+        with observe_sqlite_recovery():
+            print("recovery thread")
+
+    async def fake_startup(_server, sockets=None):
+        await asyncio.to_thread(recover)
+        with observe_sqlite_recovery():
+            await asyncio.to_thread(recover)
+        _server.started = True
+
+    monkeypatch.setattr(_embedded.uvicorn.Server, "startup", fake_startup)
+    server = _embedded._EmbeddedServer(_embedded.uvicorn.Config("unused"))
+    asyncio.run(server.startup())
+
+    recover()
+    assert capsys.readouterr().out.splitlines() == [
+        SQLITE_MIGRATION_STARTED,
+        "recovery thread",
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        "recovery thread",
+        SQLITE_MIGRATION_FINISHED,
+        "recovery thread",
+    ]
+
+
+def test_sqlite_startup_work_includes_replaying_pending_vectors(monkeypatch, capsys):
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+    from reflexio.server.services.storage.sqlite_storage.migrations import _steps
+    from reflexio.startup_signals import (
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        report_sqlite_startup,
+    )
+
+    storage = object.__new__(SQLiteStorage)
+    storage._has_sqlite_vec = True
+    monkeypatch.setattr(
+        _steps, "run_pending_migrations", lambda _storage: print("schema")
+    )
+    monkeypatch.setattr(storage, "_repair_pending_vectors", lambda: print("vectors"))
+    monkeypatch.setattr(storage, "_retire_unfinished_gepa_jobs", lambda: None)
+
+    with report_sqlite_startup():
+        assert storage.migrate()
+
+    assert capsys.readouterr().out.splitlines() == [
+        SQLITE_MIGRATION_STARTED,
+        "schema",
+        "vectors",
+        SQLITE_MIGRATION_FINISHED,
+    ]
+
+
+def test_default_sqlite_path_scan_is_startup_recovery(monkeypatch, tmp_path, capsys):
+    from reflexio.server.services.storage.sqlite_storage import _dataset_path
+    from reflexio.startup_signals import (
+        SQLITE_MIGRATION_FINISHED,
+        SQLITE_MIGRATION_STARTED,
+        report_sqlite_startup,
+    )
+
+    legacy = tmp_path / _dataset_path.LEGACY_DB_FILENAME
+    legacy.touch()
+
+    def scan(_filename):
+        print("legacy scan")
+        return {"claude-smart"}
+
+    monkeypatch.setattr(_dataset_path, "stored_identity_labels", scan)
+    monkeypatch.setattr(_dataset_path, "claim_or_read_identity", lambda _, name: name)
+
+    with report_sqlite_startup():
+        assert _dataset_path.resolve_sqlite_db_path(tmp_path, "claude-smart") == str(
+            legacy
+        )
+
+    assert capsys.readouterr().out.splitlines() == [
+        SQLITE_MIGRATION_STARTED,
+        "legacy scan",
+        SQLITE_MIGRATION_FINISHED,
+    ]
+
+
+@pytest.mark.parametrize("database_present", [True, False])
+@pytest.mark.parametrize("launcher", ["embedded", "cli", "cli-explicit", "module"])
+@pytest.mark.parametrize("tagged", [True, False])
+def test_preparation_preserves_an_existing_sqlite_binding(
+    saved_local_config, monkeypatch, database_present, launcher, tagged
+):
+    from reflexio.local_instance import (
+        LocalInstanceError,
+        prepare_local_sqlite_instance,
+    )
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-no-network")
+    db_path = saved_local_config.parent.parent / "plugin.db"
+    assert prepare_local_sqlite_instance("claude-smart", db_path) == "claude-smart"
+    with closing(SQLiteStorage(org_id="claude-smart", db_path=str(db_path)).conn):
+        pass
+    config_path = default_config_path()
+    original = json.loads(config_path.read_text())
+    original["_reflexio_config_file"]["version"] = PROFILE_EXECUTION_POLICY_VERSION
+    original["skip_should_run_check"] = True
+    original["llm_config"] = {"should_run_model_name": "openai/retained"}
+    if not tagged:
+        original["storage_config"].pop("type")
+    historical = json.dumps(original)
+    config_path.write_text(historical)
+    inode = db_path.stat().st_ino
+    if not database_present:
+        db_path.unlink()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    launches = []
+    monkeypatch.setattr(
+        run_services, "run_services", lambda *args, **_kwargs: launches.append(args)
+    )
+
+    def launch():
+        if launcher == "embedded":
+            run_services.start_embedded_backend(host="127.0.0.1", port=port)
+        elif launcher == "module":
+            from reflexio.server import __main__ as server_main
+
+            monkeypatch.setattr(
+                server_main.uvicorn,
+                "run",
+                lambda *args, **_kwargs: launches.append(args),
+            )
+            server_main.main(["--host", "127.0.0.1", "--port", str(port)])
+        else:
+            args = [
+                "--only",
+                "backend",
+                "--backend-host",
+                "127.0.0.1",
+                "--backend-port",
+                str(port),
+                "--no-reload",
+                "--workers",
+                "1",
+            ]
+            run_services.execute(
+                run_services._build_run_services_parser().parse_args(args),
+                storage="sqlite" if launcher == "cli-explicit" else None,
+            )
+
+    if not database_present:
+        with pytest.raises(LocalInstanceError):
+            launch()
+        assert config_path.read_text() == historical
+        assert not (config_path.parent / ".config-migrations").exists()
+        assert not launches
+        return
+
+    launch()
+    assert len(launches) == 1
+    assert db_path.stat().st_ino == inode
+    config = LocalConfigFile(config_path).read_config()
+    assert isinstance(config.storage_config, StorageConfigSQLite)
+    assert config.storage_config.db_path == str(db_path)
+    assert config.extraction_eligibility_disabled
+    assert config._legacy_eligibility_model == "openai/retained"
+
+
 @pytest.mark.parametrize(
     "listener_host,requested_host",
     [
@@ -42,7 +435,7 @@ def saved_local_config(tmp_path, monkeypatch):
         ("127.0.0.1", "localhost"),
     ],
 )
-@pytest.mark.parametrize("launcher", ["cli", "module"])
+@pytest.mark.parametrize("launcher", ["cli", "module", "embedded"])
 def test_occupied_backend_never_prepares_when_pid_tools_cannot_see_it(
     saved_local_config, monkeypatch, listener_host, requested_host, launcher
 ):
@@ -70,6 +463,11 @@ def test_occupied_backend_never_prepares_when_pid_tools_cannot_see_it(
         with pytest.raises(SystemExit):
             if launcher == "cli":
                 run_services.execute(args)
+            elif launcher == "embedded":
+                run_services.start_embedded_backend(
+                    host=requested_host,
+                    port=listener.getsockname()[1],
+                )
             else:
                 from reflexio.server.__main__ import main
 
@@ -125,6 +523,7 @@ def test_ordinary_restart_preserves_database_and_unrelated_raw_fields(
     assert logical["storage_config"] == before["storage_config"]
     expected = dict(before)
     expected.pop("playbook_optimizer_config")
+    assert expected.pop("skip_should_run_check") is False
     floor = dict(expected["retrieval_floor"])
     assert floor.pop("enabled") is False
     assert floor.pop("pool_size") == 30

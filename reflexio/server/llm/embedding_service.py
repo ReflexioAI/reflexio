@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from reflexio.embedding_requests import (
+    PREFERRED_EMBEDDING_BATCH_SIZE_HEADER,
+    parse_preferred_embedding_batch_sizes,
+)
 from reflexio.server import initialize_server_runtime
 
 initialize_server_runtime()
@@ -48,6 +52,7 @@ from reflexio.server.llm.rerank.common import (
     MULTILINGUAL_RERANK_REVISION,
     RERANK_MODEL,
     CrossEncoderUnavailableError,
+    reranker_device,
     reranker_enabled,
 )
 from reflexio.server.llm.rerank.cross_encoder_model import (
@@ -364,6 +369,30 @@ def _install_activation_route(
         )
 
 
+def _preferred_embedding_batches(
+    *,
+    query_only: bool,
+    configured: Mapping[str, int] | None,
+    native_model: str | None,
+    encoders: Mapping[str, EmbeddingEncoder],
+) -> dict[str, int]:
+    if query_only:
+        return {"interactive": 1}
+    if configured is not None:
+        return parse_preferred_embedding_batch_sizes(dict(configured))
+    if native_model is None or native_model not in _SUPPORTED_MODELS:
+        return {}
+    encoder = encoders.get(native_model)
+    if encoder is None:
+        encoder = _model_encoder(native_model)
+    if not isinstance(encoder, _BatchedEncoder):
+        return {}
+    # A whole request that fits one colocated model turn releases its queue
+    # occupancy at the next scheduling boundary, without another client cap.
+    size = encoder.batch_size
+    return {"bulk": size, "interactive": size}
+
+
 def create_embedding_app(
     default_model: str | None = None,
     *,
@@ -377,17 +406,32 @@ def create_embedding_app(
     query_only: bool = False,
     workload: str | None = None,
     model_contract: Callable[[], Mapping[str, str | int]] | None = None,
+    preferred_embedding_batch_sizes: Mapping[str, int] | None = None,
 ) -> FastAPI:
     """Create a daemon with optional encoders and their pinned vector identity.
 
     Isolated query routing requires ``model_contract`` to report the actual
     encoder's model, immutable revision and dimensions. Workload is derived
     from this app's admission policy, never from the supplied metadata.
+    An injected scheduler can expose preferred HTTP input counts through
+    ``preferred_embedding_batch_sizes``. Counts describe admission, independently
+    of the model's physical microbatch size.
     """
     selected_workload = _workload(query_only, workload)
     query_only = selected_workload != "shared"
     rerank_allowed = selected_workload != "query"
     effective_encoders = dict(model_encoders or {})
+    preferred_batch_sizes = _preferred_embedding_batches(
+        query_only=query_only,
+        configured=preferred_embedding_batch_sizes,
+        native_model=default_model if inference_submit is None else None,
+        encoders=effective_encoders,
+    )
+    preferred_headers = {
+        priority: {PREFERRED_EMBEDDING_BATCH_SIZE_HEADER: str(size)}
+        for priority, size in preferred_batch_sizes.items()
+    }
+    preferred_headers["search"] = preferred_headers.get("interactive", {})
     effective_fixed_dimensions = dict(fixed_dimensions or {})
     effective_allowed_models = (
         set(allowed_models) if allowed_models is not None else set(_SUPPORTED_MODELS)
@@ -426,7 +470,7 @@ def create_embedding_app(
             default_model,
             reranker_model,
             embedding_device(),
-            os.environ.get("REFLEXIO_RERANK_DEVICE", "cpu"),
+            reranker_device() or "off",
             rerank_allowed and runner.ready(),
             os.environ.get("HF_HUB_OFFLINE", "0"),
             selected_workload,
@@ -461,6 +505,11 @@ def create_embedding_app(
             "workload": selected_workload,
             "reranker_enabled": rerank_allowed and reranker_enabled(),
             "reranker_ready": rerank_allowed and runner.ready(),
+            **(
+                {"preferred_embedding_batch_sizes": preferred_batch_sizes}
+                if preferred_batch_sizes
+                else {}
+            ),
         }
 
     @embedding_app.get("/health/rerank", response_model=RerankHealthResponse)
@@ -488,7 +537,7 @@ def create_embedding_app(
 
     @embedding_app.post("/v1/embeddings")
     async def create_embeddings(
-        request: EmbeddingRequest, http_request: Request
+        request: EmbeddingRequest, http_request: Request, response: Response
     ) -> EmbeddingResponse:
         """Create embeddings using the daemon's single active local model."""
         if query_only and (
@@ -520,6 +569,9 @@ def create_embedding_app(
         texts = (
             [request.input] if isinstance(request.input, str) else list(request.input)
         )
+        priority = (
+            "search" if query_only or request.purpose == "query" else request.priority
+        )
         if inference_submit is not None:
             _activate_model(request.model, allowed_models=effective_allowed_models)
             encoder = effective_encoders.get(request.model)
@@ -528,9 +580,7 @@ def create_embedding_app(
                 inference_submit(
                     encoder or (lambda chunk: _encode_texts_now(request.model, chunk)),
                     texts,
-                    "search"
-                    if query_only or request.purpose == "query"
-                    else request.priority,
+                    priority,
                     request.timeout_ms,
                     1,
                 ),
@@ -546,6 +596,8 @@ def create_embedding_app(
             embeddings = [
                 _resize_embedding(vec, request.dimensions) for vec in embeddings
             ]
+
+        response.headers.update(preferred_headers.get(priority, {}))
 
         return EmbeddingResponse(
             data=[
@@ -567,7 +619,7 @@ def create_embedding_app(
         if not rerank_allowed or not reranker_enabled():
             raise HTTPException(
                 status_code=503,
-                detail="Reranking is disabled by REFLEXIO_RERANK_ENABLED",
+                detail="Reranking is disabled for this inference service",
             )
         try:
             if inference_submit is not None:

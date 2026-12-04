@@ -456,11 +456,16 @@ def extract_overflow_window(
                 carried.update({span.evidence_ref: span for span in spans})
         if result.output is None:
             raise ProviderRequestGuardError("Extraction chunk lacks completed output")
-        for candidate in result.output.model_dump(mode="json").get(field) or []:
+        authored = result.candidate_provenance or []
+        for index, candidate in enumerate(
+            result.output.model_dump(mode="json").get(field) or []
+        ):
             candidates.append(candidate)
             models.setdefault(
                 coordinator.candidate_key(candidate),
-                result.model_provenance or ModelProvenance(),
+                authored[index]
+                if index < len(authored)
+                else result.model_provenance or ModelProvenance(),
             )
     if schema is None:
         raise ExtractionInputIntegrityError("Extraction has no prepared chunks")

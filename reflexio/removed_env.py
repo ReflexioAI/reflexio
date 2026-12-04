@@ -1,5 +1,6 @@
 """Shared distribution upgrade diagnostics; removed names never resolve values."""
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -9,6 +10,8 @@ from dataclasses import dataclass
 # records, because reflexio-enterprise's configuration_inventory scanner reads
 # this assignment with ast.literal_eval. Callers extend it with their own names.
 REMOVED_ENV_ALIASES = {
+    "RATELIMIT_ENABLED": "RATELIMIT_STORAGE_URL",
+    "REFLEXIO_RERANK_ENABLED": "REFLEXIO_RERANK_DEVICE",
     "RATELIMIT_STORAGE_OPTIONS": "",
     "RATELIMIT_HEADERS_ENABLED": "",
     "RATELIMIT_HEADER_LIMIT": "",
@@ -30,6 +33,7 @@ REMOVED_ENV_ALIASES = {
     "REFLEXIO_FERNET_KEYS": "FERNET_KEYS",
     "REFLEXIO_EMBED_MICRO_BATCH_MAX_TEXTS": "REFLEXIO_EMBED_BATCH_SIZE",
     "REFLEXIO_ROW_LIMIT_OFFLINE_TUNER_REWARD_LABEL": "",
+    "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS": "",
     "REFLEXIO_ROW_LIMIT_AGENT_PLAYBOOK_SOURCE_USER_PLAYBOOKS": "REFLEXIO_ROW_LIMIT_AGENT_PLAYBOOKS",
     "REFLEXIO_ROW_LIMIT_PLAYBOOK_OPTIMIZATION_JOBS": "REFLEXIO_ROW_LIMIT_PLAYBOOK_OPTIMIZATION_HISTORY",
     "REFLEXIO_ROW_LIMIT_PLAYBOOK_OPTIMIZATION_CANDIDATES": "REFLEXIO_ROW_LIMIT_PLAYBOOK_OPTIMIZATION_HISTORY",
@@ -44,7 +48,10 @@ REMOVED_ENV_ALIASES = {
     "CLAUDE_SMART_USE_LOCAL_EMBEDDING": "REFLEXIO_EMBEDDING_PROVIDER",
     "PUBLIC_SCHEMA_AUDIT_ENABLED": "PUBLIC_SCHEMA_AUDIT_INTERVAL_SECONDS",
     "REFLEXIO_SEARCH_RECENCY_ENABLED": "REFLEXIO_SEARCH_RECENCY_POOL_SIZE",
-    "REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS": "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY",
+    "REFLEXIO_SEARCH_JUDGE": "REFLEXIO_SEARCH_JUDGE_API_KEY",
+    "REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS": "REFLEXIO_LLM_PROVIDER_CAPACITY",
+    "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY": "REFLEXIO_LLM_PROVIDER_CAPACITY",
+    "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES": "REFLEXIO_LLM_PROVIDER_CAPACITY",
     "DEBUG_LOG_TO_CONSOLE": "REFLEXIO_LOG_PROFILE",
     "DATA_SUPABASE_DB_URL": "DATA_DB_URL",
     "POSTGRES_DB_URL": "DATA_DB_URL",
@@ -61,6 +68,8 @@ REMOVED_ENV_ALIASES = {
     "BILLING_METERING_SWEEPS_ENABLED": "BILLING_METERING_MAINTENANCE_INTERVAL_SECONDS",
     "BILLING_METERING_SWEEP_INTERVAL_SECONDS": "BILLING_METERING_MAINTENANCE_INTERVAL_SECONDS",
     "BILLING_PERIOD_CLOSE_ENABLED": "BILLING_PERIOD_CLOSE_INTERVAL_SECONDS",
+    "OPENCLAW_BIN": "REFLEXIO_OPENCLAW_EXECUTABLE",
+    "OPENCLAW_SMART_USE_LOCAL_CLI": "REFLEXIO_OPENCLAW_EXECUTABLE",
     "PERIOD_CLOSE_INTERVAL_SECONDS": "BILLING_PERIOD_CLOSE_INTERVAL_SECONDS",
 }
 
@@ -77,12 +86,14 @@ class RemovedEnv:
         migration (str | None): Replaces the derived per-name text after ``name``.
         guidance (str): Appended once after every per-name item. Records sharing
             one text share one paragraph; paragraphs follow registry order.
+        shipped_blank (bool): An empty value was shipped and carries no policy.
     """
 
     name: str
     replacement: str | None = None
     migration: str | None = None
     guidance: str = ""
+    shipped_blank: bool = False
 
     @property
     def item(self) -> str:
@@ -113,9 +124,33 @@ _OPTIMIZATION_GUIDANCE = (
     "zero and blank assignments, are never silently converted"
 )
 
+_PROVIDER_CAPACITY_GUIDANCE = (
+    "; keep REFLEXIO_LLM_PROVIDER_CAPACITY if already configured. Otherwise, put "
+    "the legacy default first (8 if unset), then append the named provider capacities, "
+    "for example 16,openai=4,zai=2. Remove the old assignments after migrating the limits"
+)
+
 # Registry order is the order of appended guidance; keep new guidance-bearing
 # records where their paragraph belongs and plain renames after them.
 REMOVED_ENV: tuple[RemovedEnv, ...] = (
+    _renamed(
+        "REFLEXIO_RERANK_ENABLED",
+        "REFLEXIO_RERANK_DEVICE",
+        (
+            "; select REFLEXIO_RERANK_DEVICE=off for a disabled reranker. "
+            "When enabled, retain the previous device or the CPU default. "
+            "Remove the old assignment without copying its boolean"
+        ),
+    ),
+    _renamed(
+        "RATELIMIT_ENABLED",
+        "RATELIMIT_STORAGE_URL",
+        (
+            "; for the former false or 0, select RATELIMIT_STORAGE_URL=off. "
+            "For true, 1 or blank, keep the current backend URI or its memory default. "
+            "Remove the old assignment without copying its boolean"
+        ),
+    ),
     RemovedEnv(
         "RATELIMIT_STORAGE_OPTIONS",
         guidance="; nonempty environment strings never supplied usable storage options; remove the invalid assignment and preserve supported backend URI options",
@@ -250,10 +285,19 @@ REMOVED_ENV: tuple[RemovedEnv, ...] = (
     _renamed("REFLEXIO_SERVER_WORKERS", "server --workers N", _WORKERS_GUIDANCE),
     _renamed(
         "REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS",
+        "REFLEXIO_LLM_PROVIDER_CAPACITY",
+        "; capacity applies to every resolved provider. Dispatch without a permit is no longer supported",
+    ),
+    _renamed(
         "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY",
-        "; capacities now apply to every resolved provider; preserve "
-        "per-provider sizes with REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES. "
-        "Dispatch without a permit is no longer supported",
+        "REFLEXIO_LLM_PROVIDER_CAPACITY",
+        _PROVIDER_CAPACITY_GUIDANCE,
+    ),
+    RemovedEnv(
+        "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES",
+        "REFLEXIO_LLM_PROVIDER_CAPACITY",
+        guidance=_PROVIDER_CAPACITY_GUIDANCE,
+        shipped_blank=True,
     ),
     _renamed(
         "REFLEXIO_SEARCH_DEADLINE_ENABLED",
@@ -328,6 +372,12 @@ REMOVED_ENV: tuple[RemovedEnv, ...] = (
         ),
     ),
     RemovedEnv("REFLEXIO_ROW_LIMIT_OFFLINE_TUNER_REWARD_LABEL"),
+    RemovedEnv(
+        "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS",
+        migration="(remove assignment): retrieval evidence follows its source interaction; "
+        "older storage inherits the existing shared operational ceiling",
+        shipped_blank=True,
+    ),
     _renamed("REFLEXIO_API_QUERY_EMBEDDING_ENABLED", "REFLEXIO_INFERENCE_WORKLOAD"),
     _renamed("NOMIC_EMBED_DEVICE", "REFLEXIO_EMBEDDING_DEVICE"),
     _renamed("DEBUG_LOG_TO_CONSOLE", "REFLEXIO_LOG_PROFILE"),
@@ -355,7 +405,26 @@ REMOVED_ENV: tuple[RemovedEnv, ...] = (
         "BILLING_METERING_SWEEP_INTERVAL_SECONDS",
         "BILLING_METERING_MAINTENANCE_INTERVAL_SECONDS",
     ),
+    _renamed(
+        "REFLEXIO_SEARCH_JUDGE",
+        "REFLEXIO_SEARCH_JUDGE_API_KEY",
+        "; when explicitly opting into the existing Jev route, bind the approved "
+        "credential instead of copying the old mode value. Leave the dedicated "
+        "binding unset for native search",
+    ),
     _renamed("BILLING_PERIOD_CLOSE_ENABLED", "BILLING_PERIOD_CLOSE_INTERVAL_SECONDS"),
+    _renamed(
+        "OPENCLAW_BIN",
+        "REFLEXIO_OPENCLAW_EXECUTABLE",
+        "; bind the previously selected absolute executable only if OpenClaw "
+        "was enabled. Keep the binding unset for a disabled route",
+    ),
+    _renamed(
+        "OPENCLAW_SMART_USE_LOCAL_CLI",
+        "REFLEXIO_OPENCLAW_EXECUTABLE",
+        "; bind the previously selected absolute executable only if OpenClaw "
+        "was enabled. Keep the binding unset for a disabled route",
+    ),
     _renamed("PERIOD_CLOSE_INTERVAL_SECONDS", "BILLING_PERIOD_CLOSE_INTERVAL_SECONDS"),
 )
 
@@ -368,7 +437,9 @@ def reject_removed_env(
     *,
     canonical: str | None = None,
 ) -> None:
-    """Reject obsolete assignments, including blanks, without logging secrets.
+    """Reject obsolete assignments without logging secrets.
+
+    A registry entry can preserve an inert blank shipped in an older template.
 
     Checking before dotenv loading prevents an obsolete process-level database
     target from being silently replaced by a file's canonical target. Scoped
@@ -380,7 +451,14 @@ def reject_removed_env(
     obsolete = sorted(
         name
         for name in aliases
-        if (canonical is None or aliases[name] == canonical) and name in env
+        if (canonical is None or aliases[name] == canonical)
+        and name in env
+        and not (
+            name in _BY_NAME
+            and _BY_NAME[name].shipped_blank
+            and isinstance(value := env[name], str)
+            and not value.strip()
+        )
     )
     if not obsolete:
         return
@@ -398,3 +476,14 @@ def reject_removed_env(
         "guidance above and remove the old assignments; "
         "see the configuration upgrade guide. Values are never copied."
     )
+
+
+def warn_retired_cache_capacity(env: Mapping[str, object]) -> None:
+    """Accept old launch files while ignoring their obsolete entry-count policy."""
+    for name in ("REFLEXIO_CACHE_MAX_SIZE", "REFLEXIO_QUERY_EMBEDDING_CACHE_MAX_SIZE"):
+        if name in env:
+            logging.getLogger(__name__).warning(
+                "%s is retired. Cache retention uses available memory. "
+                "Remove the old assignment.",
+                name,
+            )

@@ -508,12 +508,14 @@ def _attempt(
     )
     assert frozen.claim is not None
     transport = transport or GroundedTransport(called_at=now)
-    method = qualify_rule_evidence_method(transport)
-    if not v2:
-        # Keep historical v1 receipts/forgeries as executable compatibility tests.
-        method = type(method)(
-            method.diagnostic, method.proposal, method.qualification_receipt
+    if v2:
+        method = qualify_rule_evidence_method(transport)
+    else:
+        from reflexio.server.services.offline_tuner.open_world.rule_evidence_v1_authority import (
+            qualify_rule_evidence_v1,
         )
+
+        method = qualify_rule_evidence_v1(transport)
     store = store_type(storage, method, transport, lambda: now)
     store.reconcile_authority()
     return Attempt(
@@ -1013,9 +1015,12 @@ class OpenWorldAttemptContract:
     )
     @pytest.mark.parametrize("stale", ["fence", "expiry"])
     def test_every_fenced_call_checks_fence_and_lease(
-        self, port_harness: AttemptHarness, operation: str, stale: str
+        self,
+        accepted_attempt: tuple[AttemptHarness, Attempt],
+        operation: str,
+        stale: str,
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         storage = attempt.storage
         binding = _binding(attempt)
         row = _load(attempt, binding)
@@ -1096,9 +1101,9 @@ class OpenWorldAttemptContract:
     # ------------------------------------------------------------------ I4
 
     def test_a_prepare_replay_returns_the_stored_row(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        _harness, attempt = accepted_attempt
         binding = _binding(attempt)
 
         replayed = attempt.storage.prepare_open_world_invocation(
@@ -1112,9 +1117,9 @@ class OpenWorldAttemptContract:
         assert replayed.state == "completed", "a replay never resets a completion"
 
     def test_other_bytes_for_a_question_are_refused(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         binding = _binding(attempt)
         before = port_harness.attempt_rows(attempt.job_id)
 
@@ -1185,9 +1190,9 @@ class OpenWorldAttemptContract:
         )
 
     def test_a_completion_is_written_once_and_is_immutable(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        _harness, attempt = accepted_attempt
         binding = _binding(attempt)
         row = _load(attempt, binding)
         storage = attempt.storage
@@ -1220,9 +1225,9 @@ class OpenWorldAttemptContract:
     # ------------------------------------------------------------------ I6
 
     def test_the_attempt_context_is_a_singleton_and_drift_raises(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         storage = attempt.storage
         bundle = attempt.frozen.bundle
         context, authority = attempt.store.bind_context(bundle, attempt.claim)
@@ -1262,12 +1267,11 @@ class OpenWorldAttemptContract:
         moved = GroundedTransport(
             called_at=attempt.now, model_revision="contract-model-2"
         )
-        moved_method = qualify_rule_evidence_method(moved)
-        moved_method = type(moved_method)(
-            moved_method.diagnostic,
-            moved_method.proposal,
-            moved_method.qualification_receipt,
+        from reflexio.server.services.offline_tuner.open_world.rule_evidence_v1_authority import (
+            qualify_rule_evidence_v1,
         )
+
+        moved_method = qualify_rule_evidence_v1(moved)
         newer = RuleEvidenceAnalysisStore(
             storage, moved_method, moved, lambda: attempt.now
         ).reconcile_authority()
@@ -1281,8 +1285,10 @@ class OpenWorldAttemptContract:
 
     # ------------------------------------------------------------------ I7
 
-    def test_one_artifact_per_job_and_kind(self, port_harness: AttemptHarness) -> None:
-        attempt = _accepted(port_harness)
+    def test_one_artifact_per_job_and_kind(
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
+    ) -> None:
+        port_harness, attempt = accepted_attempt
         memo = attempt.read(_MEMO)
         assert memo is not None
         content = json.loads(memo.content_json)
@@ -1296,9 +1302,9 @@ class OpenWorldAttemptContract:
         assert port_harness.attempt_rows(attempt.job_id).artifacts == 4
 
     def test_a_read_rechecks_the_stored_digest(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         port_harness.corrupt_artifact_digest(attempt.job_id, _CANDIDATE, "0" * 64)
 
         with pytest.raises(OptimizationArtifactIntegrityError):
@@ -1324,9 +1330,9 @@ class OpenWorldAttemptContract:
             attempt.write(_DECISION, attempt.payload(_DECISION))
 
     def test_a_failed_jobs_decision_is_not_readable(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        _harness, attempt = accepted_attempt
         assert attempt.storage.advance_playbook_optimization_stage(
             attempt.job_id,
             attempt.claim.fence,
@@ -1347,13 +1353,13 @@ class OpenWorldAttemptContract:
     )
     def test_an_artifact_disagreeing_with_its_sources_is_refused(
         self,
-        port_harness: AttemptHarness,
+        accepted_attempt: tuple[AttemptHarness, Attempt],
         kind: str,
         change: Callable[[dict[str, Any]], None],
         error: type[StorageError],
         message: str,
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         stored = attempt.read(kind)
         assert stored is not None
 
@@ -1536,9 +1542,9 @@ class OpenWorldAttemptContract:
     # ------------------------------------------------------------- clearing
 
     def test_clearing_a_user_deletes_their_analyst_calls(
-        self, port_harness: AttemptHarness
+        self, accepted_attempt: tuple[AttemptHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         assert port_harness.attempt_rows(attempt.job_id).invocations == _SESSIONS + 1
 
         attempt.storage.clear_user_data(attempt.owner)

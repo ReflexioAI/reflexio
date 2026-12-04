@@ -29,7 +29,7 @@ import os
 import pickle
 import threading
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime
 from multiprocessing.process import BaseProcess
@@ -52,6 +52,7 @@ from reflexio.server.llm._native_cli import (
     NativeCLIOwner,
     native_cli_worker,
 )
+from reflexio.server.llm._native_cli_process import kill_worker_group, try_scratch_lease
 from reflexio.server.llm._native_model_ref import (
     authorize_native_model,
     native_request_authority,
@@ -120,7 +121,15 @@ def retire_completion_worker(
     if process.pid is None:
         close_handles()
         return
+
+    def stop_worker_group() -> None:
+        # A worker is a session leader; anything provider code started in it
+        # must not outlive the call. Only a real worker owns a group id.
+        if isinstance(process, BaseProcess) and process.pid is not None:
+            kill_worker_group(process.pid)
+
     if not process.is_alive():
+        stop_worker_group()
         process.join()
         close_handles()
         return
@@ -141,6 +150,7 @@ def retire_completion_worker(
             release()
 
     try:
+        stop_worker_group()
         process.kill()
         threading.Thread(
             target=reap, name="reflexio-completion-reaper", daemon=True
@@ -409,7 +419,7 @@ def _register_local_cli_providers() -> None:
         register_native_provider as register_native_cli,
     )
     from reflexio.server.llm.providers.openclaw_provider import (
-        register_if_enabled as register_openclaw,
+        register_if_configured as register_openclaw,
     )
 
     register_native_cli()
@@ -423,8 +433,18 @@ def _litellm_completion_worker(
     native_context: NativeCLIContext | None = None,
 ) -> None:
     _reset_llm_client_state_after_fork()
-    with native_request_authority() as authority:
+    with native_request_authority() as authority, ExitStack() as leases:
         try:
+            if native_context is not None and native_context.supervised:
+                attempt = Path(native_context.directory)
+                lease = try_scratch_lease(attempt, "completion")
+                if lease is None:
+                    raise RuntimeError("Native completion scratch lease is unavailable")
+                leases.enter_context(lease)
+                if not attempt.is_dir():
+                    raise RuntimeError(
+                        "Native completion scratch directory is unavailable"
+                    )
             if deadline <= time.monotonic():
                 raise LLMHardTimeoutError(
                     "LLM request deadline expired during child startup"

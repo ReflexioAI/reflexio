@@ -91,6 +91,10 @@ MIGRATION_STEPS: tuple[tuple[int, str], ...] = (
     (42, "_apply_publication_receipts_migration"),
     # Sidecar rows whose index write was queued but may not have happened.
     (43, "_create_vec_pending_table"),
+    # History retention deletes job graphs by job id; the publication
+    # tables' keys lead with optimizer_kind, so their cascades need these.
+    (44, "_index_publication_job_ids"),
+    (45, "_apply_profile_tuning_migration"),
 )
 
 LATEST_VERSION = MIGRATION_STEPS[-1][0]

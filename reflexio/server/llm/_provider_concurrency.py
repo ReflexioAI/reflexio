@@ -12,7 +12,6 @@ import reflexio.provider_bootstrap  # noqa: F401
 # isort: split
 
 import logging
-import os
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -22,10 +21,11 @@ from typing import TYPE_CHECKING
 
 import litellm
 
-from reflexio.removed_env import reject_removed_env
-from reflexio.server.env_utils import env_str
+from reflexio.server._provider_capacity import (
+    provider_capacity_policy as _provider_capacity_policy,
+)
+from reflexio.server._provider_capacity import validate_unbound_provider_capacity
 from reflexio.server.llm.call_deadline import remaining_call_time
-from reflexio.server.llm.llm_utils import positive_int_env
 from reflexio.server.operational_metrics import record_health
 
 if TYPE_CHECKING:
@@ -33,12 +33,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-reject_removed_env(os.environ, canonical="REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY")
-
-_DEFAULT_MAX_CONCURRENCY = 8
-REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY = positive_int_env(
-    "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY, logger
-)
 # Admission wait is also clamped by the caller's remaining deadline.
 _ACQUIRE_TIMEOUT_SECONDS = 30.0
 
@@ -62,28 +56,9 @@ class ProviderCapSaturatedError(Exception):
         self.circuit_route: str | None = None
 
 
-def _parse_per_provider_cap() -> dict[str, int]:
-    # Format: "zai=2,openai=16"
-    raw = env_str("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", "")
-    out: dict[str, int] = {}
-    for pair in raw.split(","):
-        if "=" not in pair:
-            continue
-        provider, _, value = pair.partition("=")
-        try:
-            n = int(value.strip())
-        except ValueError:
-            continue
-        if provider.strip() and n > 0:
-            out[provider.strip()] = n
-    return out
-
-
-_per_provider_cap: dict[str, int] = _parse_per_provider_cap()
-
-
 def _max_concurrency_for_provider(provider: str) -> int:
-    return _per_provider_cap.get(provider, REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY)
+    default_capacity, provider_capacities = _provider_capacity_policy()
+    return provider_capacities.get(provider, default_capacity)
 
 
 _semaphores: dict[str, threading.BoundedSemaphore] = {}
@@ -100,6 +75,7 @@ class _ProviderLease:
         self._started = time.monotonic()
         self._caller_finished: float | None = None
         self._outcome = "success"
+        self._on_retired: list[Callable[[], None]] = []
 
     def retain(self) -> Callable[[], None]:
         with self._lock:
@@ -110,14 +86,29 @@ class _ProviderLease:
 
     def release(self) -> None:
         retirement = None
+        retired: list[Callable[[], None]] = []
         with self._lock:
             self._references -= 1
             if self._references == 0:
                 self._release()
+                retired, self._on_retired = self._on_retired, []
                 if self._caller_finished is not None:
                     retirement = time.monotonic() - self._caller_finished
         if retirement is not None:
             _record_duration(retirement, phase="retirement", outcome=self._outcome)
+        for callback in retired:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - one listener must not strand others
+                logger.exception("Provider permit retirement listener failed")
+
+    def on_retired(self, callback: Callable[[], None]) -> None:
+        """Run ``callback`` once this permit is fully released (now, if it is)."""
+        with self._lock:
+            if self._references > 0:
+                self._on_retired.append(callback)
+                return
+        callback()
 
     def finish(self, outcome: str) -> None:
         """Finish the caller while retained workers still own their permits."""
@@ -151,16 +142,37 @@ def retain_current_provider_slot() -> Callable[[], None]:
     return lease.retain() if lease is not None else lambda: None
 
 
+def on_current_provider_slot_retired(callback: Callable[[], None]) -> bool:
+    """Run ``callback`` when the current call's permit is physically retired.
+
+    The permit outlives the caller while an isolated worker or native process
+    still runs (``retain_current_provider_slot``); ``callback`` runs once the
+    last such owner releases it, so a resource tied to it is held exactly as
+    long as the physical call.
+
+    Args:
+        callback (Callable[[], None]): Run once, on the releasing thread.
+
+    Returns:
+        bool: False when no permit is current (an uncapped provider); the
+        caller then owns ``callback`` itself.
+    """
+    lease = _current_provider_lease.get()
+    if lease is None:
+        return False
+    lease.on_retired(callback)
+    return True
+
+
 def _registered_custom_provider(model: str) -> str | None:
     """Resolve a REGISTERED custom provider from ``model``'s prefix.
 
     ``litellm.get_llm_provider`` raises for a custom provider even after the
     provider has registered itself into ``litellm.custom_provider_map`` --
-    verified against a registered handler, not assumed. So the cap silently
-    skipped every custom provider, and both of ours are CLI bridges that shell
-    out to a local binary: ``local-cli`` and ``openclaw``. The providers least
-    able to tolerate concurrency were the only ones the gate could not see
-    (claude-smart#162).
+    verified against a registered handler, not assumed. Relying on it alone, the
+    cap would silently skip every custom provider, and both of ours are CLI
+    bridges that shell out to a local binary: ``local-cli`` and ``openclaw`` --
+    the providers least able to tolerate concurrency.
 
     Only a provider present in ``custom_provider_map`` is accepted, so an
     arbitrary ``foo/bar`` model name still resolves to None and stays uncapped.
@@ -191,10 +203,11 @@ def _provider_key(model: str) -> str | None:
 
 
 def _get_semaphore(provider: str) -> threading.BoundedSemaphore:
+    capacity = _max_concurrency_for_provider(provider)
     with _registry_lock:
         sem = _semaphores.get(provider)
         if sem is None:
-            sem = threading.BoundedSemaphore(_max_concurrency_for_provider(provider))
+            sem = threading.BoundedSemaphore(capacity)
             _semaphores[provider] = sem
         return sem
 
@@ -235,6 +248,7 @@ def _provider_slot(provider: str | None, *, max_wait: float | None) -> Iterator[
     search_runtime.checkpoint()
     remaining_call_time()
     if provider is None:
+        validate_unbound_provider_capacity()
         token = _current_provider_lease.set(None)
         try:
             remaining_call_time()

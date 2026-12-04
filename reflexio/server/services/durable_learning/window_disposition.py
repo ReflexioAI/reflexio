@@ -18,6 +18,9 @@ Precedence, highest first:
   saved overflow work needs another turn.
 - :class:`Recompute` -- a ``ComputationEvidenceChangedError`` anywhere in the
   chain: the cached computation is stale and only recomputing it can pass.
+- :class:`ParkNow` -- a ``RetainedMethodFailureError`` anywhere in the chain:
+  a saved method failure was replayed without a model call, so every retry
+  would replay it again. The window parks at once as retry-exhausted.
 - :class:`HoldInput` -- the first input-budget link in the chain decides the
   label. ``InputBudgetConfigurationError`` is
   ``input_budget_configuration_error``, retried with backoff up to the window
@@ -27,8 +30,10 @@ Precedence, highest first:
   malformed) is held exactly the same way under the internal label
   ``input_integrity_error``. A capacity overrun (``InputBudgetExceededError``,
   ``ExtractionInputBudgetExceededError``,
-  ``OverflowAttemptBudgetExceededError``) is ``input_budget_exceeded`` and is
-  held without replay.
+  ``OverflowAttemptBudgetExceededError``) is ``input_budget_exceeded``: the
+  worker skips that window without replay (``skip_extraction_window``), so the
+  user's later inputs are learned. It is the only label that skips; every
+  other hold keeps the cursor.
 
   The label is internal (logs, metrics). :attr:`HoldInput.reason` is what
   storage persists in ``extraction_cursors.last_error`` and what the public
@@ -50,6 +55,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from reflexio.server.llm._litellm_types import RetainedMethodFailureError
 from reflexio.server.llm.failure import (
     OutageWait,
     classify_llm_failure,
@@ -121,6 +127,11 @@ class Recompute:
 
 
 @dataclass(frozen=True)
+class ParkNow:
+    """A replayed saved failure: park now instead of spending more attempts."""
+
+
+@dataclass(frozen=True)
 class HoldInput:
     """The input budget refused the window, for the internal ``label``.
 
@@ -155,6 +166,7 @@ WindowDisposition = (
     | DeferSetup
     | Suspend
     | Recompute
+    | ParkNow
     | HoldInput
     | ProviderWait
     | Retry
@@ -185,6 +197,8 @@ def classify_window_failure(exc: BaseException) -> WindowDisposition:
     chain = list(exception_chain(exc))
     if any(isinstance(link, ComputationEvidenceChangedError) for link in chain):
         return Recompute()
+    if any(isinstance(link, RetainedMethodFailureError) for link in chain):
+        return ParkNow()
     for link in chain:
         if isinstance(link, InputBudgetConfigurationError):
             return HoldInput(

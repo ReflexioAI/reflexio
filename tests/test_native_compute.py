@@ -228,10 +228,13 @@ def test_supervisor_prepares_only_inference_child_at_launch(
     )
     process = Mock()
     process.pid = 1234
-    process.stdout = None
+    # Popen(stdout=PIPE) always yields a pipe; the supervisor hands it to the
+    # (mocked) output thread without reading it here.
+    process.stdout = Mock()
     popen = Mock(return_value=process)
     monkeypatch.setattr("reflexio.cli.utils.subprocess.Popen", popen)
-    monkeypatch.setattr("reflexio.cli.utils.threading.Thread", Mock())
+    thread = Mock()
+    monkeypatch.setattr("reflexio.cli.utils.threading.Thread", thread)
     monkeypatch.setattr(supervisor, "write_current_pidfile", Mock())
     before = dict(os.environ)
     command = [sys.executable, "-m", "uvicorn", "example:app"]
@@ -240,6 +243,7 @@ def test_supervisor_prepares_only_inference_child_at_launch(
     assert config.command == command
     assert popen.call_args.args[0] == command
     assert supervisor.processes[service] is process
+    assert thread.call_args.kwargs["args"][0] is process.stdout
     child = popen.call_args.kwargs["env"]
     assert child["OMP_NUM_THREADS"] == ("3" if service == "embedding" else "2")
     assert dict(os.environ) == before

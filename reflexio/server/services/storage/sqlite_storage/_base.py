@@ -31,8 +31,10 @@ from reflexio.server.services.storage.error import (
 )
 from reflexio.server.services.storage.retention_mixin import RetentionMixin
 from reflexio.server.services.storage.storage_base import BaseStorage
+from reflexio.startup_signals import observe_sqlite_recovery
 
 from ._connection import VecAwareConnection
+from ._open_admission import sqlite_open_admission
 from .migrations import VEC_STEP
 
 # isort: off
@@ -147,6 +149,10 @@ class SQLiteStorageBase(
     # Raw-answer erasure belongs to SQLitePendingToolCallStoreMixin.
     _erase_pending_tool_calls_for_user_unlocked: Callable[[str], int]
 
+    # Profile tuner erasure belongs to SQLiteProfileTuningMixin.
+    _erase_profile_tuning_for_user_locked: Callable[[str], int]
+    _refuse_clear_during_profile_tuning_send_locked: Callable[[str], None]
+
     # FTS/vec index helpers provided by SQLiteFtsVecMixin via the composed
     # SQLiteStorage MRO; declared here for _migrate_vec_tables's benefit.
     _vec_upsert: Any
@@ -208,74 +214,76 @@ class SQLiteStorageBase(
 
         logger.info("SQLite Storage for org %s using db_path: %s", org_id, db_path)
 
-        # Ensure parent directory exists
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        initialization_lock = _get_sqlite_initialization_lock(db_path)
+        with sqlite_open_admission(db_path):
+            # Ensure parent directory exists
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            initialization_lock = _get_sqlite_initialization_lock(db_path)
 
-        # SQLite's journal-mode negotiation can fail immediately when another
-        # connection is cold-starting the same file. Serialize that setup by
-        # database path while allowing unrelated SQLite files to initialize in
-        # parallel.
-        with initialization_lock:
-            reserve_new_sqlite_dataset(db_path, org_id)
-            self.conn = sqlite3.connect(
-                db_path, check_same_thread=False, factory=VecAwareConnection
+            # SQLite's journal-mode negotiation can fail immediately when another
+            # connection is cold-starting the same file. Serialize that setup by
+            # database path while allowing unrelated SQLite files to initialize in
+            # parallel.
+            with observe_sqlite_recovery(), initialization_lock:
+                reserve_new_sqlite_dataset(db_path, org_id)
+                self.conn = sqlite3.connect(
+                    db_path, check_same_thread=False, factory=VecAwareConnection
+                )
+                self.conn.row_factory = sqlite3.Row
+                if db_path == ":memory:":
+                    retain_private_memory_creation(self.conn, org_id)
+                register_unicode_lexical_index_function(self.conn)
+                register_window_delivery_validator(self.conn)
+                register_publication_receipt_functions(self.conn, org_id=org_id)
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA foreign_keys=ON")
+
+            # LLM client for embeddings
+            self.embedding_model_name = resolve_service_configured_model(
+                resolve_model_name(
+                    ModelRole.EMBEDDING,
+                    config_override=(
+                        llm_config.embedding_model_name if llm_config else None
+                    ),
+                    api_key_config=self.api_key_config,
+                )
             )
-            self.conn.row_factory = sqlite3.Row
-            if db_path == ":memory:":
-                retain_private_memory_creation(self.conn, org_id)
-            register_unicode_lexical_index_function(self.conn)
-            register_window_delivery_validator(self.conn)
-            register_publication_receipt_functions(self.conn, org_id=org_id)
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA foreign_keys=ON")
-
-        # LLM client for embeddings
-        self.embedding_model_name = resolve_service_configured_model(
-            resolve_model_name(
-                ModelRole.EMBEDDING,
-                config_override=(
-                    llm_config.embedding_model_name if llm_config else None
-                ),
+            self.embedding_dimensions = EMBEDDING_DIMENSIONS
+            # Text-generation model for storage-time document expansion. The
+            # shared self.llm_client is pinned to the EMBEDDING model, which is
+            # not a chat model — expansion calls must override the model or they
+            # fail (e.g. local/minilm-l6-v2 cannot serve completions).
+            self._expansion_model_name = resolve_model_name(
+                ModelRole.GENERATION,
+                llm_config=llm_config,
                 api_key_config=self.api_key_config,
             )
-        )
-        self.embedding_dimensions = EMBEDDING_DIMENSIONS
-        # Text-generation model for storage-time document expansion. The
-        # shared self.llm_client is pinned to the EMBEDDING model, which is
-        # not a chat model — expansion calls must override the model or they
-        # fail (e.g. local/minilm-l6-v2 cannot serve completions).
-        self._expansion_model_name = resolve_model_name(
-            ModelRole.GENERATION,
-            llm_config=llm_config,
-            api_key_config=self.api_key_config,
-        )
 
-        litellm_config = LiteLLMConfig(
-            model=self.embedding_model_name,
-            temperature=0.0,
-            api_key_config=self.api_key_config,
-        )
-        if llm_config and llm_config.generation_max_output_tokens is not None:
-            litellm_config.max_tokens = llm_config.generation_max_output_tokens
-        self.llm_client = LiteLLMClient(litellm_config)
+            litellm_config = LiteLLMConfig(
+                model=self.embedding_model_name,
+                temperature=0.0,
+                api_key_config=self.api_key_config,
+            )
+            if llm_config and llm_config.generation_max_output_tokens is not None:
+                litellm_config.max_tokens = llm_config.generation_max_output_tokens
+            self.llm_client = LiteLLMClient(litellm_config)
 
-        # Optionally load sqlite-vec for native KNN vector search
-        self._has_sqlite_vec = self._try_load_sqlite_vec()
-        if not self._has_sqlite_vec:
-            self.conn.mark_sidecar_stale_on_embedding_writes(VEC_STEP - 1)
+            # Optionally load sqlite-vec for native KNN vector search
+            self._has_sqlite_vec = self._try_load_sqlite_vec()
+            if not self._has_sqlite_vec:
+                self.conn.mark_sidecar_stale_on_embedding_writes(VEC_STEP - 1)
 
-        # Migrations use an instance-local lock, so separate storage instances
-        # for the same file also need the shared path lock.
-        with initialization_lock:
-            self.migrate()
-            complete_sqlite_dataset_creation(self.conn, db_path, org_id)
+            # Migrations use an instance-local lock, so separate storage instances
+            # for the same file also need the shared path lock.
+            with observe_sqlite_recovery(), initialization_lock:
+                self.migrate()
+                complete_sqlite_dataset_creation(self.conn, db_path, org_id)
 
     def migrate(self) -> bool:
         """Apply schema steps before retiring abandoned optimizer work."""
-        migrated = super().migrate()
-        self._retire_unfinished_gepa_jobs()
-        return migrated
+        with observe_sqlite_recovery():
+            migrated = super().migrate()
+            self._retire_unfinished_gepa_jobs()
+            return migrated
 
     def _retire_unfinished_gepa_jobs(self) -> None:
         """Terminate GEPA jobs the retired optimizer can never finish.
@@ -285,14 +293,12 @@ class SQLiteStorageBase(
         publication claim, and retention refuses both. Only jobs whose lease has
         expired are touched, so live work is never interrupted. Runs at migrate
         and before every capacity cleanup, because a lease can expire after the
-        database was opened. Selection and both updates share one writer
-        transaction, and each update re-checks the lease predicate, so a claim
-        taken by another connection is never cleared. Idempotent. Reuses an
+        database was opened. A read-only probe skips clean datasets. If work
+        is present, selection and both updates share one writer transaction
+        and re-check the lease so a claim taken after the probe is safe. Reuses an
         existing terminal outcome, so no CHECK is rebuilt.
         """
-        # Never commits outside commit_scope(): the scope takes the connection
-        # lock, so another thread's open transaction finishes first.
-        with self.commit_scope():
+        with self._lock:
             tables = {
                 row["name"]
                 for row in self.conn.execute(
@@ -301,7 +307,6 @@ class SQLiteStorageBase(
             }
             if "playbook_optimization_jobs" not in tables:
                 return
-            now = int(time.time())
             claims = "user_playbook_publication_claims" in tables
             unconsumed = (
                 " OR EXISTS (SELECT 1 FROM user_playbook_publication_claims c "
@@ -312,15 +317,26 @@ class SQLiteStorageBase(
                 else ""
             )
             expired = "(lease_expires_at IS NULL OR lease_expires_at <= ?)"
+
+            candidates = (
+                "SELECT job_id FROM playbook_optimization_jobs "  # noqa: S608
+                f"WHERE optimizer_kind = 'gepa' AND {expired} "
+                "AND (status IN ('pending', 'running') "
+                f"OR stage = 'publishing'{unconsumed})"
+            )
+            if (
+                self.conn.execute(
+                    f"{candidates} LIMIT 1",  # noqa: S608
+                    (int(time.time()),),
+                ).fetchone()
+                is None
+            ):
+                return
+
+        with self.commit_scope():
+            now = int(time.time())
             job_ids = [
-                int(row["job_id"])
-                for row in self.conn.execute(
-                    "SELECT job_id FROM playbook_optimization_jobs "  # noqa: S608
-                    f"WHERE optimizer_kind = 'gepa' AND {expired} "
-                    "AND (status IN ('pending', 'running') "
-                    f"OR stage = 'publishing'{unconsumed})",
-                    (now,),
-                )
+                int(row["job_id"]) for row in self.conn.execute(candidates, (now,))
             ]
             for job_id in job_ids:
                 guard = f"job_id = ? AND optimizer_kind = 'gepa' AND {expired}"
@@ -429,7 +445,9 @@ class SQLiteStorageBase(
         Every optimizer job whose stored content names the user -- as target
         owner, as a frozen governance subject, or as the user of an evidence
         session another user's playbook was tuned on -- is deleted with all of
-        its rows: on SQLite this clear is the erasure.
+        its rows: on SQLite this clear is the erasure. It starts only once no
+        admitted profile tuner send holds the user (``SQLiteStorage``
+        waits for the hold outside the writer).
         Intentionally does NOT touch ``agent_playbooks`` — they are
         the cross-project rollup of skills and have no ``user_id`` column.
 
@@ -479,6 +497,9 @@ class SQLiteStorageBase(
             if self.in_commit_scope:
                 raise StorageError("User clear requires its own transaction")
             with self.commit_scope():
+                # Before any effect: an admitted profile tuner send is ordered
+                # before this erasure (``SQLiteStorage.clear_user_data`` waits).
+                self._refuse_clear_during_profile_tuning_send_locked(user_id)
                 with self._stream_sql() as db:
                     self._handoff_erased_output_finances(db, user_id)
                     self._handoff_erased_window_finances(db, user_id)
@@ -571,6 +592,9 @@ class SQLiteStorageBase(
                 exposure_events_deleted = self._delete_exposure_events_for_user_locked(
                     user_id
                 )
+                # A purged profile keeps its row, so no delete trigger removes
+                # the user's tuner proposals or publication receipts.
+                self._erase_profile_tuning_for_user_locked(user_id)
                 # Every optimizer job holding this user's content goes, with its
                 # artifacts, analyst calls, attempt context and checkpoints. A
                 # SQLite database has no separate erasure path, so this clear is

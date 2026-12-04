@@ -19,7 +19,7 @@ from reflexio.server.llm.providers.embedding_service_provider import (
     validate_search_reranker_service,
 )
 from reflexio.server.llm.rerank.common import (
-    RERANK_ENABLED_ENV_VAR,
+    RERANK_DEVICE_ENV_VAR,
     RERANK_MODEL,
     CrossEncoderUnavailableError,
     reranker_enabled,
@@ -63,7 +63,7 @@ def _score_pairs_with_model(
 ) -> tuple[str, list[float]]:
     if not reranker_enabled():
         raise CrossEncoderUnavailableError(
-            f"Reranker is disabled by {RERANK_ENABLED_ENV_VAR}"
+            f"Reranker is disabled by {RERANK_DEVICE_ENV_VAR}=off"
         )
     checkpoint()
     shared_url = inference_service_url()

@@ -8,7 +8,8 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, assert_never
@@ -26,6 +27,7 @@ from reflexio.server.operational_metrics import record_health
 from reflexio.server.services.durable_learning.window_disposition import (
     DeferSetup,
     HoldInput,
+    ParkNow,
     ProviderWait,
     Recompute,
     Retry,
@@ -42,6 +44,7 @@ from reflexio.server.services.storage.storage_base import AgentRunRecord, BaseSt
 from reflexio.server.services.storage.storage_base._extraction_stream import (
     MAX_EXTRACTION_WINDOW_ATTEMPTS,
     PROVIDER_WAIT_PREFIX,
+    SKIPPABLE_HOLDS,
     LeaseLostError,
     Window,
     WindowEffectsDeletedError,
@@ -179,6 +182,27 @@ def _single_locator(exc: BaseException) -> str:
 def exception_detail(exc: BaseException) -> str:
     """The same bounded, value-free diagnostic at every worker boundary."""
     return f"error={type(exc).__name__} at={exception_locator(exc)}"
+
+
+@contextmanager
+def _admitted_window_write(storage: BaseStorage, window: Window) -> Iterator[None]:
+    """Rebind ``window``'s failed execution admission and open a business write.
+
+    The executor's own binding has ended by the time a failure is handled; the
+    write is fenced against the revision that execution ran under, so a seal or
+    reopen since then refuses it.
+    """
+    from reflexio.server.services.durable_learning.learning_admission import (
+        LearningWork,
+        failed_learning_work_scope,
+        learning_business_write,
+    )
+
+    work = LearningWork(
+        storage.org_id, window.project_id, window.user_id, "window", window.window_id
+    )
+    with failed_learning_work_scope(storage, work), learning_business_write(storage):
+        yield
 
 
 def _user_ref(user_id: str) -> str:
@@ -322,6 +346,11 @@ class DurableLearningWorker:
             )
         finally:
             _release()
+        if record.outcome == "skipped":
+            # Closed without learning: final, and not retriable as held work.
+            return SelectedLearningResult(
+                "completed", digest, "selected_window_skipped"
+            )
         return SelectedLearningResult(
             "completed" if record.completed else "held",
             digest,
@@ -420,6 +449,10 @@ class DurableLearningWorker:
                 return DurableLearningWorker._wait_for_provider(
                     storage, window, token, exc, wait
                 )
+            case ParkNow():
+                return DurableLearningWorker._retry_window(
+                    storage, window, token, exc, park=True
+                )
             case Retry():
                 return DurableLearningWorker._retry_window(storage, window, token, exc)
             case unreachable:
@@ -433,7 +466,19 @@ class DurableLearningWorker:
         exc: Exception,
         hold: HoldInput,
     ) -> str:
-        """Persist ``hold.reason``; log and count the accurate ``hold.label``."""
+        """Persist ``hold.reason``; log and count the accurate ``hold.label``.
+
+        A capacity hold (``input_budget_exceeded``) is not persisted: resending
+        the window cannot fit, so it is skipped and the user's later inputs run
+        (:meth:`_skip_window`). Every other hold, and a legacy window storage
+        will not skip, keeps the cursor.
+        """
+        if hold.label in SKIPPABLE_HOLDS:
+            outcome = DurableLearningWorker._skip_window(
+                storage, window, token, exc, hold
+            )
+            if outcome is not None:
+                return outcome
         parked = storage.fail_extraction_input_budget(
             window, token, hold.reason, park=hold.park
         )
@@ -463,10 +508,63 @@ class DurableLearningWorker:
         return "input_budget_failure"
 
     @staticmethod
+    def _skip_window(
+        storage: BaseStorage,
+        window: Window,
+        token: str,
+        exc: Exception,
+        hold: HoldInput,
+    ) -> str | None:
+        """Close a window the input budget can never fit; nothing is learned.
+
+        The close is a learning business write: it rechecks the admitted
+        learning revision in the same transaction, so a sealed dataset or a
+        changed grant leaves the window intact and the turn yields, as for any
+        held transition. Only the class and source coordinates are logged and
+        stored; messages may contain customer content. None when storage keeps
+        the window (an unowned legacy window), which is then held as before.
+        """
+        from reflexio.server.services.durable_learning.learning_admission import (
+            learning_transition_is_held,
+        )
+
+        error = f"{type(exc).__name__}@{exception_locator(exc)}"
+        try:
+            with _admitted_window_write(storage, window):
+                skipped = storage.skip_extraction_window(
+                    window, token, hold.reason, error
+                )
+        except Exception as fenced:
+            if not learning_transition_is_held(fenced):
+                raise
+            storage.yield_extraction_turn(window.user_id, token)
+            record_health("learning.transition_held", 1, kind="counter")
+            return "transition_held"
+        if not skipped:
+            return None
+        logger.warning(
+            "event=extraction_window_skipped kind=%s reason=%s error=%s inputs=%d",
+            window.kind,
+            hold.reason,
+            error,
+            sum(1 for m in window.manifest if m["seq"] > window.predecessor),
+        )
+        record_health("worker.windows_skipped", reason=hold.reason)
+        return "skipped"
+
+    @staticmethod
     def _retry_window(
-        storage: BaseStorage, window: Window, token: str, exc: Exception
+        storage: BaseStorage,
+        window: Window,
+        token: str,
+        exc: Exception,
+        *,
+        park: bool = False,
     ) -> str:
-        """The window's own failure: a charged retry, parked at the ceiling."""
+        """The window's own failure: a charged retry, parked at the ceiling.
+
+        ``park`` parks it now: no retry can change the failure.
+        """
         where = exception_locator(exc)
         logger.warning(
             "Extraction window failed kind=%s error=%s at=%s",
@@ -478,7 +576,10 @@ class DurableLearningWorker:
         # content. An already committed window retries its durable effects.
         try:
             parked = storage.retry_extraction(
-                window, token, f"{type(exc).__name__}@{where}"
+                window,
+                token,
+                f"{type(exc).__name__}@{where}",
+                **({"park": True} if park else {}),
             )
         except LeaseLostError:
             storage.retry_extraction_effects(window)
@@ -487,15 +588,25 @@ class DurableLearningWorker:
         if parked:
             # Held until an operator re-arms it, so this logs once per park
             # rather than once per backoff retry.
-            logger.error(
-                "Extraction window parked after %d attempts kind=%s error=%s "
-                "cause=%s at=%s",
-                MAX_EXTRACTION_WINDOW_ATTEMPTS,
-                window.kind,
-                type(exc).__name__,
-                type(root_cause(exc)).__name__,
-                where,
-            )
+            if park:
+                logger.error(
+                    "Extraction window parked on a replayed saved failure "
+                    "kind=%s error=%s cause=%s at=%s",
+                    window.kind,
+                    type(exc).__name__,
+                    type(root_cause(exc)).__name__,
+                    where,
+                )
+            else:
+                logger.error(
+                    "Extraction window parked after %d attempts kind=%s error=%s "
+                    "cause=%s at=%s",
+                    MAX_EXTRACTION_WINDOW_ATTEMPTS,
+                    window.kind,
+                    type(exc).__name__,
+                    type(root_cause(exc)).__name__,
+                    where,
+                )
             return "parked"
         record_health("worker.retries", phase="window")
         return "failure"

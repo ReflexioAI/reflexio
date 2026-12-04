@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import litellm
 import pytest
+import yaml
 
 from reflexio.server.llm._litellm_types import ProviderRequestGuardError
 from reflexio.server.llm.input_budget import ExtractionInputIntegrityError
@@ -89,7 +90,7 @@ def test_changed_effective_policy_holds_partial_window_before_cached_work_or_dis
     monkeypatch.setattr(client, "get_completion_request_contract", private_descriptor)
 
     def outage(params, timeout):
-        if "source_observations" in json.loads(params["messages"][1]["content"]):
+        if "source_observations" in yaml.safe_load(params["messages"][1]["content"]):
             calls.append(params)
             raise ProviderRequestGuardError("synthetic interruption after reader")
         return wire(params, timeout)
@@ -203,7 +204,7 @@ def test_exhausted_outer_json_is_terminal_across_actual_window_retry(
     assert len(calls) == 2
 
 
-def test_native_journal_retains_exhausted_batch_json_without_redraw():
+def test_native_journal_retains_exhausted_batch_json_after_bounded_redraws():
     from reflexio.server.llm._litellm_types import (
         CompletionResult,
         ModelProvenance,
@@ -247,13 +248,16 @@ def test_native_journal_retains_exhausted_batch_json_without_redraw():
         lambda rows: rows,
         lambda _value: None,
     )
-    with pytest.raises(ContractError, match="Malformed procedural batch JSON"):
-        journal.ask(*options)
-    assert client.generate_chat_response_with_provenance.call_count == 2
-    failed = coordinator.checkpoint[native.KEY]["failed_steps"]
-    assert next(iter(failed.values()))["error_type"] == "ContractError"
-    assert "broken-json" not in json.dumps(failed)
+    # Each draw is one call plus its single structural repair.
+    for draw in range(1, native.MAX_STEP_DRAWS + 1):
+        with pytest.raises(ContractError, match="Malformed procedural batch JSON"):
+            journal.ask(*options)
+        assert client.generate_chat_response_with_provenance.call_count == 2 * draw
+        failed = coordinator.checkpoint[native.KEY]["failed_steps"]
+        assert next(iter(failed.values()))["error_type"] == "ContractError"
+        assert "broken-json" not in json.dumps(failed)
     with pytest.raises(ContractError, match="Retained procedural method failure"):
         journal.ask(*options)
-    assert client.generate_chat_response_with_provenance.call_count == 2
-    assert delegate.physical_calls == 2
+    calls = 2 * native.MAX_STEP_DRAWS
+    assert client.generate_chat_response_with_provenance.call_count == calls
+    assert delegate.physical_calls == calls

@@ -106,6 +106,10 @@ def test_full_replacement_cannot_silently_relabel_supplied_historical_envelope(
         with pytest.raises(StoredConfigurationError, match="generation17"):
             owner.publish_document(document)
         assert path.read_bytes() == original
+    elif version < FILE_FORMAT_VERSION:
+        with pytest.raises(StoredConfigurationError, match="generation18"):
+            owner.publish_document(document)
+        assert path.read_bytes() == original
     else:
         assert owner.publish_document(document)
         assert (

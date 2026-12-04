@@ -100,7 +100,7 @@ def test_separate_reranker_url_override_is_ignored(monkeypatch) -> None:
 
 
 def test_disabled_reranker_makes_no_discovery_or_http_request(monkeypatch) -> None:
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     monkeypatch.setattr(
         reranker,
         "resolve_service_configured_reranker_model",

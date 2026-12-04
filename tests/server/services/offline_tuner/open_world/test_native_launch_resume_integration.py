@@ -31,11 +31,11 @@ from reflexio.server.services.offline_tuner.open_world.evidence_documents import
 from reflexio.server.services.offline_tuner.open_world.models import (
     AttemptTerminalFailure,
 )
-from reflexio.server.services.offline_tuner.open_world.rule_evidence_authority import (
-    qualify_rule_evidence_method,
-)
 from reflexio.server.services.offline_tuner.open_world.rule_evidence_runtime import (
     RuleEvidenceAnalysisStore,
+)
+from reflexio.server.services.offline_tuner.open_world.rule_evidence_v1_authority import (
+    qualify_rule_evidence_v1,
 )
 from reflexio.server.services.offline_tuner.open_world_records import (
     OpenWorldInvocationConflictError,
@@ -80,10 +80,7 @@ def _transport(monkeypatch, model: str, *, called_at: int) -> GroundedTransport:
 
 def _store(attempt, transport: GroundedTransport) -> RuleEvidenceAnalysisStore:
     """Recompose the method and store, as a restarted process does."""
-    method = qualify_rule_evidence_method(transport)
-    method = type(method)(
-        method.diagnostic, method.proposal, method.qualification_receipt
-    )
+    method = qualify_rule_evidence_v1(transport)
     store = RuleEvidenceAnalysisStore(
         attempt.storage, method, transport, lambda: attempt.now
     )

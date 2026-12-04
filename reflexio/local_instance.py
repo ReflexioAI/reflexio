@@ -7,6 +7,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from reflexio.cli.env_loader import get_env_path, local_instance_env_path
 from reflexio.removed_env import reject_removed_env
@@ -74,13 +75,27 @@ def _require_explicit_project_selection(address: Path) -> None:
         )
 
 
-def configured_local_org_id(*, address: Path | None = None) -> str:
-    """Resolve the local launcher's namespace for config and storage."""
+def _bound_local_org_id(address: Path | None) -> str | None:
     reject_removed_env(os.environ, canonical="config bind-local")
     address = address if address is not None else local_instance_env_path()
     bound = _read_binding(_instance_file(address))
     if bound is None:
         _require_explicit_project_selection(address)
+    return bound
+
+
+def bound_local_org_id_for_preparation() -> str | None:
+    """Select an existing config before the preparation owner upgrades its contents."""
+    bound = _bound_local_org_id(None)
+    if bound is not None:
+        _config_file(bound)
+    return bound
+
+
+def configured_local_org_id(*, address: Path | None = None) -> str:
+    """Resolve the local launcher's namespace for config and storage."""
+    bound = _bound_local_org_id(address)
+    if bound is None:
         return DEFAULT_ORG_ID
     _verify_bound_config(bound)
     return bound
@@ -98,12 +113,28 @@ def _verify_bound_config(org_id: str) -> None:
         LocalConfigFile(_config_file(org_id)).read_document()
     )
     if isinstance(config.storage_config, StorageConfigSQLite):
-        _verify_sqlite(org_id, config.storage_config.db_path)
+        verify_bound_sqlite_storage(org_id, config.storage_config.db_path)
 
 
-def _verify_sqlite(
+def verify_bound_config_storage(org_id: str, document: dict[str, Any]) -> None:
+    """Check a prepared document's SQLite binding before it can be published."""
+    from reflexio.models.config_schema import (
+        StorageConfigSQLite,
+        validate_storage_config,
+    )
+
+    raw = document.get("storage_config")
+    if raw is None:
+        return
+    storage = validate_storage_config(raw)
+    if isinstance(storage, StorageConfigSQLite):
+        verify_bound_sqlite_storage(org_id, storage.db_path)
+
+
+def verify_bound_sqlite_storage(
     org_id: str, db_path: str | None, *, establish_claim: bool = False
 ) -> None:
+    """Verify that the saved SQLite path is owned by the bound organization."""
     from reflexio.server.services.storage.sqlite_storage._dataset_path import (
         DatasetIdentityError,
         UnclaimedDatasetError,
@@ -248,7 +279,7 @@ def _prepare_first_sqlite_config(org_id: str, config_path: Path, db_path: Path) 
 
 def _pin_sqlite(org_id: str, db_path: str | None) -> None:
     if db_path is not None:
-        _verify_sqlite(org_id, db_path, establish_claim=True)
+        verify_bound_sqlite_storage(org_id, db_path, establish_claim=True)
         return
 
     from reflexio.models.config_schema import (
@@ -274,7 +305,7 @@ def _pin_sqlite(org_id: str, db_path: str | None) -> None:
                 "The legacy SQLite file contains multiple organizations."
             )
     absolute = str(selected.absolute())
-    _verify_sqlite(org_id, absolute)
+    verify_bound_sqlite_storage(org_id, absolute)
 
     def pin(document: dict, _generation: int) -> None:
         saved = validate_stored_config(document).storage_config

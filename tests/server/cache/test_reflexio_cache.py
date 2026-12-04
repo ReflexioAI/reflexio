@@ -11,11 +11,11 @@ Covers:
 7. Version-based auto-invalidation: stale entries are evicted on next get
 """
 
-import importlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -299,10 +299,10 @@ class TestGetCacheStats:
     """Tests for get_cache_stats."""
 
     def test_returns_expected_keys(self):
-        """Stats dict contains current_size, max_size, and ttl_seconds."""
+        """Stats dict contains current_size, retained_bytes, and ttl_seconds."""
         stats = get_cache_stats()
         assert "current_size" in stats
-        assert "max_size" in stats
+        assert "retained_bytes" in stats
         assert "ttl_seconds" in stats
 
     def test_empty_cache_current_size_is_zero(self):
@@ -320,11 +320,8 @@ class TestGetCacheStats:
         get_reflexio("org-2")
         assert get_cache_stats()["current_size"] == 2
 
-    def test_max_size_matches_constant(self):
-        """max_size matches the module-level REFLEXIO_CACHE_MAX_SIZE constant."""
-        from reflexio.server.cache.reflexio_cache import REFLEXIO_CACHE_MAX_SIZE
-
-        assert get_cache_stats()["max_size"] == REFLEXIO_CACHE_MAX_SIZE
+    def test_empty_cache_retains_no_weight(self):
+        assert get_cache_stats()["retained_bytes"] == 0
 
     def test_ttl_matches_constant(self):
         """ttl_seconds reports the independent instance turnover bound."""
@@ -473,39 +470,287 @@ class TestVersionBasedInvalidation:
 
 
 # =============================================================================
-# Env-tunable cache max size
+# Memory-pressure admission and resizing
 # =============================================================================
 
 
-def test_cache_max_size_env_override(monkeypatch: pytest.MonkeyPatch):
-    """REFLEXIO_CACHE_MAX_SIZE is read from the environment at import time."""
-    import reflexio.server.cache.reflexio_cache as cache_mod
+def test_admission_and_project_growth_respect_available_bytes(monkeypatch):
+    from reflexio.models.config_schema import Config
+    from reflexio.server.cache import reflexio_cache as cache
 
-    monkeypatch.setenv("REFLEXIO_CACHE_MAX_SIZE", "400")
-    try:
-        cache_mod = importlib.reload(cache_mod)
-        assert cache_mod.REFLEXIO_CACHE_MAX_SIZE == 400
-        assert cache_mod.get_cache_stats()["max_size"] == 400
-    finally:
-        # Restore the module-global cache to its default sizing so the
-        # resized cache doesn't leak into other tests.
-        monkeypatch.delenv("REFLEXIO_CACHE_MAX_SIZE", raising=False)
-        importlib.reload(cache_mod)
+    available = [100_000]
+    monkeypatch.setattr(
+        cache, "available_memory_for_optional_work", lambda: available[0]
+    )
+    created = []
+
+    def build(**_kwargs):
+        instance = _stub_reflexio(("db", 1))
+        config = Config(storage_config=None)
+        cfg = instance.request_context.configurator
+        cfg.retained_configurations.return_value = (config,)
+        created.append(instance)
+        return instance
+
+    monkeypatch.setattr(cache, "Reflexio", build)
+    first = get_reflexio("org")
+    entry = cache._reflexio_cache[("org", None)]
+    expires = entry.expires_at
+    cfg = cast(MagicMock, first.request_context.configurator)
+    (org_config,) = cfg.retained_configurations.return_value
+    listener = cfg.set_retention_listener.call_args.args[0]
+    small = org_config.model_copy(update={"agent_context_prompt": "a" * 2048})
+    cfg.retained_configurations.return_value = (org_config, small)
+    before = get_cache_stats()["retained_bytes"]
+    listener()
+    assert before < get_cache_stats()["retained_bytes"] <= available[0]
+    assert cache._reflexio_cache[("org", None)].expires_at == expires
+
+    # The borrower can keep using its configuration after cache eviction.
+    big = org_config.model_copy(update={"agent_context_prompt": "a" * available[0]})
+    cfg.retained_configurations.return_value = (org_config, big)
+    listener()
+    assert get_cache_stats()["current_size"] == 0
+    replacement = get_reflexio("org")
+    assert replacement is not first
+    assert cfg.retained_configurations.return_value[1] is big
+    listener()
+    assert get_reflexio("org") is replacement
+
+    available[0] = 0
+    assert get_reflexio("new") is created[-1]
+    assert get_cache_stats()["current_size"] == 0
+    assert get_cache_stats()["retained_bytes"] == 0
 
 
-def test_cache_max_size_defaults_to_512(monkeypatch: pytest.MonkeyPatch):
-    """Without the env var set, the max size falls back to 512.
+def test_stalled_overlay_sizing_does_not_hold_cache_lock_or_replace_new_weight(
+    monkeypatch,
+):
+    from reflexio.models.config_schema import Config
+    from reflexio.server.cache import reflexio_cache as cache
 
-    512 = 100 (outbox scheduler page) + 100 (incremental aggregation
-    page) + request-path headroom. Below the schedulers' combined
-    working set, fleet sweeps would continuously evict warm
-    request-path entries.
-    """
-    import reflexio.server.cache.reflexio_cache as cache_mod
+    base = Config(storage_config=None)
+    old = base.model_copy(update={"agent_context_prompt": "a" * 3000})
+    newer = base.model_copy(update={"agent_context_prompt": "b" * 6000})
+    instance = _stub_reflexio(("db", 1))
+    cfg = instance.request_context.configurator
+    cfg.retained_configurations.return_value = (base,)
+    monkeypatch.setattr(cache, "Reflexio", lambda **_: instance)
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
+    assert get_reflexio("org") is instance
+    before = get_cache_stats()["retained_bytes"]
+    listener = cfg.set_retention_listener.call_args.args[0]
+    original_weight = cache._entry_weight
+    entered = threading.Event()
+    released = threading.Event()
 
-    monkeypatch.delenv("REFLEXIO_CACHE_MAX_SIZE", raising=False)
-    cache_mod = importlib.reload(cache_mod)
-    assert cache_mod.REFLEXIO_CACHE_MAX_SIZE == 512
+    def weight(key, entry, snapshots):
+        if snapshots[-1] is old:
+            entered.set()
+            assert released.wait(timeout=5)
+        return original_weight(key, entry, snapshots)
+
+    monkeypatch.setattr(cache, "_entry_weight", weight)
+    cfg.retained_configurations.return_value = (base, old)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        stale = workers.submit(listener)
+        try:
+            assert entered.wait(timeout=5)
+            cfg.retained_configurations.return_value = (base, newer)
+            workers.submit(listener).result(timeout=2)
+            latest = get_cache_stats()["retained_bytes"]
+            assert latest > before
+        finally:
+            released.set()
+        stale.result(timeout=2)
+
+    assert get_cache_stats()["retained_bytes"] == latest
+    assert get_reflexio("org") is instance
+
+
+def test_retention_refresh_uses_one_expiry_snapshot(monkeypatch):
+    from weakref import ref
+
+    from cachetools import TLRUCache
+
+    from reflexio.server.cache import reflexio_cache as cache
+
+    times = iter((0, 9, 11))
+    store: TLRUCache[cache.CacheKey, cache._CacheEntry] = TLRUCache(
+        maxsize=100_000,
+        ttu=lambda _key, item, _now: item.expires_at,
+        timer=lambda: next(times, 11),
+        getsizeof=lambda item: item.retained_bytes,
+    )
+    monkeypatch.setattr(cache, "_reflexio_cache", store)
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: 100_000)
+    key = ("expiry", None)
+    instance = _stub_reflexio(("db", 1))
+    instance.request_context.configurator.retained_configurations.return_value = ()
+    entry = cache._CacheEntry(instance, ("db", 1), expires_at=10)
+    store[key] = entry  # t=0
+
+    cache._refresh_entry_retention(key, ref(entry))  # Freeze t=9 through removal.
+    assert key not in store  # t=11, original expiry remains in effect.
+
+
+def test_sqlite_preflight_releases_expired_holders(monkeypatch):
+    from weakref import ref
+
+    from cachetools import TLRUCache
+
+    from reflexio.server.cache import reflexio_cache as cache
+    from reflexio.server.services.storage.sqlite_storage import _open_admission
+
+    now = [0]
+    store: TLRUCache[cache.CacheKey, cache._CacheEntry] = TLRUCache(
+        maxsize=100_000,
+        ttu=lambda _key, item, _now: item.expires_at,
+        timer=lambda: now[0],
+    )
+    monkeypatch.setattr(cache, "_reflexio_cache", store)
+    entry = cache._CacheEntry(
+        _stub_reflexio(("db", 1)),
+        ("db", 1),
+        expires_at=10,
+        file_backed_sqlite=True,
+    )
+    holder = ref(entry)
+    store[("expired", None)] = entry
+    del entry
+    now[0] = 11
+    assert store.get(("expired", None)) is None
+    assert holder() is not None
+    monkeypatch.setattr(
+        _open_admission, "available_file_descriptors", lambda: 2 if holder() else 5
+    )
+
+    with _open_admission.sqlite_open_admission("cold.db"):
+        assert holder() is None
+
+
+def test_distinct_sqlite_cold_opens_share_one_descriptor_preflight(
+    monkeypatch, tmp_path
+):
+    from reflexio.server.services.storage.sqlite_storage import _base, _open_admission
+
+    first_started = threading.Event()
+    second_waiting = threading.Event()
+    allow_first_open = threading.Event()
+    reserve = _base.reserve_new_sqlite_dataset
+
+    def free_descriptors():
+        if first_started.is_set():
+            second_waiting.set()
+        return 7
+
+    def start_database(path, org_id):
+        if org_id == "first":
+            first_started.set()
+            assert allow_first_open.wait(5)
+        else:
+            assert allow_first_open.is_set()
+        reserve(path, org_id)
+
+    monkeypatch.setattr(_open_admission, "available_file_descriptors", free_descriptors)
+    monkeypatch.setattr(_base, "reserve_new_sqlite_dataset", start_database)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(SQLiteStorage, "first", str(tmp_path / "first.db"))
+        try:
+            assert first_started.wait(5)
+            second = pool.submit(SQLiteStorage, "second", str(tmp_path / "second.db"))
+            assert second_waiting.wait(5)
+            assert not second.done()
+        finally:
+            allow_first_open.set()
+        first.result(timeout=5).conn.close()
+        second.result(timeout=5).conn.close()
+
+
+def test_sqlite_capacity_rechecks_and_only_rejects_file_opens(monkeypatch, tmp_path):
+    from reflexio.server.services.storage.error import ReadinessUnavailableError
+    from reflexio.server.services.storage.sqlite_storage import _open_admission
+
+    measure = MagicMock(return_value=0)
+    release = MagicMock()
+    monkeypatch.setattr(_open_admission, "available_file_descriptors", measure)
+    monkeypatch.setattr(_open_admission, "_release_idle_holders", release)
+    target = tmp_path / "cold.db"
+    with pytest.raises(ReadinessUnavailableError, match="file descriptors"):
+        SQLiteStorage("cold", str(target))
+    assert not target.exists()
+    assert measure.call_count == 2
+    release.assert_called_once()
+
+    SQLiteStorage("memory", ":memory:").conn.close()
+    assert measure.call_count == 2
+    release.assert_called_once()
+
+
+def test_denied_descriptor_counts_do_not_retain_idle_sqlite(tmp_path, monkeypatch):
+    import psutil
+
+    resource = pytest.importorskip("resource")
+
+    def denied(_process):
+        raise psutil.AccessDenied()
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _resource: (100, 100))
+    monkeypatch.setattr(psutil.Process, "num_fds", denied, raising=False)
+    from reflexio.server.cache import reflexio_cache as cache
+
+    def unexpected_collect():
+        pytest.fail("Missing telemetry should not force garbage collection")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(cache.gc, "collect", unexpected_collect)
+        context = get_reflexio("restricted-telemetry", str(tmp_path)).request_context
+        assert isinstance(context.storage, SQLiteStorage)
+        assert context.storage.conn.execute("SELECT 1").fetchone()[0] == 1
+        assert get_cache_stats()["current_size"] == 0
+
+
+def test_file_backed_sqlite_retention_preserves_descriptor_headroom(monkeypatch):
+    from reflexio.server.cache import reflexio_cache as cache
+
+    capacity = [15]
+    memory = [100_000]
+    monkeypatch.setattr(cache, "available_file_descriptors", lambda: capacity[0])
+    monkeypatch.setattr(cache, "available_memory_for_optional_work", lambda: memory[0])
+
+    def create(*, org_id, **_kwargs):
+        instance = _stub_reflexio(("db", 1))
+        instance.request_context.configurator.retained_configurations.return_value = ()
+        if org_id != "cloud":
+            # A storage stand-in declares a file-backed SQLite context.
+            storage = MagicMock(spec=SQLiteStorage)
+            storage.db_path = "test.db"
+            storage.conn = MagicMock()
+            instance.request_context.storage = storage
+        return instance
+
+    monkeypatch.setattr(cache, "Reflexio", create)
+    cloud = get_reflexio("cloud")
+    borrowed = get_reflexio("first")
+    assert get_reflexio("first") is borrowed
+    get_reflexio("second")
+    assert get_cache_stats()["current_size"] == 3
+
+    capacity[0] = 3
+    get_reflexio("third")
+    assert get_cache_stats()["current_size"] == 2
+    assert get_reflexio("cloud") is cloud
+    cast(MagicMock, borrowed.request_context.storage).conn.close.assert_not_called()
+
+    capacity[0] = 0
+    get_reflexio("fourth")
+    assert get_cache_stats()["current_size"] == 1
+    assert get_reflexio("cloud") is cloud
+
+    memory[0] = 0
+    get_reflexio("fifth")
+    assert get_cache_stats()["retained_bytes"] == 0
+    assert get_cache_stats()["current_size"] == 0
 
 
 # =============================================================================
@@ -615,26 +860,21 @@ class TestGetCachedRequestContext:
     ) -> None:
         """Different orgs under one root resolve to different files.
 
-        This test used to assert the opposite -- ``max_active == 1``, cold
-        misses sharing ONE SQLite file and therefore serializing their
-        migrations. Dataset isolation made that premise false on purpose:
-        ``_create_sqlite_storage`` now resolves the path from the org identity,
-        so four orgs under one ``storage_base_dir`` get four files
-        (``reflexio_org-0.db`` ...), four locks, and no contention.
+        Dataset isolation: ``_create_sqlite_storage`` resolves the path from
+        the org identity, so four orgs under one ``storage_base_dir`` get four
+        files (``reflexio_org-0.db`` ...), four locks, and no contention.
 
-        Rewritten rather than deleted, because the property worth pinning
-        survived the change and got MORE important: one org's rows must never
-        live in another org's file. The 28 tenant tables here carry no
+        The property worth pinning: one org's rows must never live in another
+        org's file. Most tenant tables here carry no
         ``org_id`` column, so the file boundary IS the tenancy boundary.
 
-        The concurrency assertion is kept as the negative half -- if these ever
+        The concurrency assertion is the negative half -- if these ever
         collapse back onto one file they will serialize again, and
         ``max_active`` is what notices. It is asserted as ``>= 2`` rather than
         ``== len(org_ids)``: any overlap disproves serialization, and demanding
         that all four overlap would make the test a timing bet.
 
-        Same-org serialization -- the property the original test was really
-        protecting -- is still covered, by the sibling
+        Same-org serialization is covered by the sibling
         ``assert_called_once_with(org_id="org-1", ...)`` case above.
         """
         import reflexio.server.cache.reflexio_cache as cache_mod

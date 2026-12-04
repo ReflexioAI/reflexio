@@ -15,7 +15,7 @@ def isolated_daemon_model(monkeypatch):
 
 @pytest.mark.parametrize("query_only", [False, True])
 def test_factory_exposes_pinned_identity_and_actual_workload(monkeypatch, query_only):
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     identity = {
         "model": "custom/pinned",
         "revision": "immutable-revision",
@@ -41,7 +41,7 @@ def test_factory_exposes_pinned_identity_and_actual_workload(monkeypatch, query_
 
 
 def test_factory_does_not_invent_an_unconfigured_revision(monkeypatch):
-    monkeypatch.setenv("REFLEXIO_RERANK_ENABLED", "false")
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
     with TestClient(create_embedding_app()) as client:
         response = client.get("/health/model")
     assert response.status_code == 503
@@ -175,3 +175,119 @@ def test_extension_encoder_runs_through_embedding_service(monkeypatch) -> None:
     assert response.status_code == 200
     assert calls == [["中文", "English"]]
     assert [row["index"] for row in response.json()["data"]] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "workload,published",
+    [
+        ("shared", {"interactive": 16, "bulk": 34}),
+        ("query", {"interactive": 1}),
+        ("search", {"interactive": 1}),
+    ],
+)
+def test_health_advertises_workload_owned_batch_sizes(monkeypatch, workload, published):
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
+    app = create_embedding_app(
+        workload=workload,
+        preferred_embedding_batch_sizes={"interactive": 16, "bulk": 34},
+    )
+    with TestClient(app) as client:
+        response = client.get("/health")
+    response.raise_for_status()
+    assert response.json()["preferred_embedding_batch_sizes"] == published
+
+
+def test_default_health_omits_unavailable_batch_guidance(monkeypatch):
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
+    with TestClient(create_embedding_app()) as client:
+        response = client.get("/health")
+    response.raise_for_status()
+    assert "preferred_embedding_batch_sizes" not in response.json()
+
+
+@pytest.mark.parametrize(
+    "workload,purpose,priority,expected",
+    [
+        ("shared", "document", "bulk", "34"),
+        ("shared", "document", "interactive", "16"),
+        ("shared", "query", "bulk", "16"),
+        ("query", "query", "bulk", "1"),
+    ],
+)
+def test_successful_embedding_advertises_receiver_size_for_actual_priority(
+    monkeypatch, workload, purpose, priority, expected
+):
+    from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
+
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
+    model = "custom/fixture"
+    app = create_embedding_app(
+        allowed_models={model},
+        model_encoders={model: lambda texts: [[1.0] for _ in texts]},
+        workload=workload,
+        preferred_embedding_batch_sizes={"bulk": 34, "interactive": 16},
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/embeddings",
+            json={
+                "model": model,
+                "input": ["text"],
+                "purpose": purpose,
+                "priority": priority,
+            },
+        )
+        response.raise_for_status()
+        assert response.headers[PREFERRED_EMBEDDING_BATCH_SIZE_HEADER] == expected
+        invalid = client.post(
+            "/v1/embeddings",
+            json={"model": "bad", "input": ["text"], "purpose": purpose},
+        )
+        assert invalid.status_code == 400
+        assert PREFERRED_EMBEDDING_BATCH_SIZE_HEADER not in invalid.headers
+
+
+def test_colocated_daemon_advertises_its_existing_model_turn(monkeypatch):
+    from reflexio.embedding_requests import PREFERRED_EMBEDDING_BATCH_SIZE_HEADER
+
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
+    monkeypatch.setenv("REFLEXIO_EMBED_BATCH_SIZE", "4")
+    monkeypatch.setattr(
+        embedding_service.LocalEmbedder,
+        "embed",
+        lambda _self, texts: [[1.0] for _ in texts],
+    )
+    model = embedding_service.MINILM_MODEL
+    with TestClient(create_embedding_app(default_model=model)) as client:
+        health = client.get("/health")
+        response = client.post(
+            "/v1/embeddings", json={"model": model, "input": ["one", "two"]}
+        )
+
+    health.raise_for_status()
+    response.raise_for_status()
+    assert health.json()["preferred_embedding_batch_sizes"] == {
+        "bulk": 4,
+        "interactive": 4,
+    }
+    assert response.headers[PREFERRED_EMBEDDING_BATCH_SIZE_HEADER] == "4"
+
+
+def test_colocated_opaque_encoder_leaves_batch_guidance_unset(monkeypatch):
+    monkeypatch.setenv("REFLEXIO_RERANK_DEVICE", "off")
+    model = embedding_service.MINILM_MODEL
+
+    class OpaqueEncoder:
+        def __len__(self):
+            return 0
+
+        def __call__(self, texts):
+            return [[1.0] for _ in texts]
+
+    app = create_embedding_app(
+        default_model=model, model_encoders={model: OpaqueEncoder()}
+    )
+    with TestClient(app) as client:
+        response = client.get("/health")
+    response.raise_for_status()
+    assert "preferred_embedding_batch_sizes" not in response.json()

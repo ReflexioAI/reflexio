@@ -82,6 +82,18 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _prepare_local_backend(
+    host: str, port: int, *, require_sqlite: bool = False
+) -> None:
+    from reflexio.cli.config_upgrade import prepare_local_config
+    from reflexio.cli.env_loader import local_worker_env
+    from reflexio.cli.utils import ensure_requested_ports_available
+
+    ensure_requested_ports_available({"backend": port}, host=host)
+    prepare_local_config(require_sqlite=require_sqlite)
+    os.environ.update(local_worker_env())
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse args and hand off to ``uvicorn.run``.
 
@@ -109,13 +121,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(2)
 
     if args.app == "reflexio.server.api:app":
-        from reflexio.cli.config_upgrade import prepare_local_config
-        from reflexio.cli.env_loader import local_worker_env
-        from reflexio.cli.utils import ensure_requested_ports_available
-
-        ensure_requested_ports_available({"backend": args.port}, host=args.host)
-        prepare_local_config()
-        os.environ.update(local_worker_env())
+        _prepare_local_backend(args.host, args.port)
 
     if args.workers > 1:
         logger.warning(

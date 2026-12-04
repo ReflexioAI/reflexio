@@ -9,9 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar, get_args
 from urllib.parse import urljoin
+from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, PrivateAttr, ValidationError
 
 from reflexio.defaults import DEFAULT_AGENT_VERSION
 from reflexio.http_tls import tls_verify_from_env
@@ -80,7 +81,7 @@ REVIEW_USER_PLAYBOOKS_TIMEOUT_SECONDS = (
     _SERVER_SYNC_BUDGET_SECONDS + _CLIENT_TRANSPORT_MARGIN_SECONDS
 )
 # grade_on_demand runs the LLM judge inline on a cache miss; a large session takes
-# minutes, so the 300s client default gave up first (claude-smart#162).
+# minutes, longer than the 300s client default.
 GRADE_ON_DEMAND_TIMEOUT_SECONDS = (
     _SERVER_SYNC_BUDGET_SECONDS + _CLIENT_TRANSPORT_MARGIN_SECONDS
 )
@@ -156,6 +157,12 @@ from reflexio.models.api_schema.stall_state_schema import (
     StallStateResponse,
 )
 from reflexio.models.config_schema import Config, LLMConfig
+from reflexio.models.config_wire import (
+    CONFIG_FORMAT_HEADER,
+    ELIGIBILITY_SELECTOR_FORMAT,
+    LegacyEligibilitySnapshot,
+    canonical_eligibility_response,
+)
 
 from .cache import InMemoryCache
 
@@ -165,6 +172,7 @@ class OfflineTunerConfigResponse(BaseModel):
 
 
 class ConfigResponse(Config):
+    _legacy_settings_origin: str | None = PrivateAttr(default=None)
     offline_tuner_config: OfflineTunerConfigResponse | None = None
     model_config = ConfigDict(extra="allow")
 
@@ -766,8 +774,11 @@ class ReflexioClient:
                 paths) or known by the caller.
 
         Returns:
-            One of: ``"pending"`` | ``"processing"`` | ``"done"`` | ``"not_tracked"``.
-            Older servers may also return ``"failed"``.
+            One of: ``"pending"`` | ``"processing"`` | ``"done"`` |
+            ``"skipped"`` | ``"failed"`` | ``"not_tracked"``. ``"skipped"`` is
+            final: a window too large for the input budget was closed without
+            learning from it so later inputs proceed. Older servers never
+            return ``"skipped"``.
 
         Raises:
             httpx.HTTPStatusError: 404 when the request_id is not known to the
@@ -1652,7 +1663,6 @@ class ReflexioClient:
         )
         result = GetProfilesViewResponse(**response)
 
-        # Store in cache
         self._cache.set(
             "get_profiles",
             result,
@@ -1775,6 +1785,8 @@ class ReflexioClient:
             validated = self._convert_to_model(config, Config)
             llm = validated.llm_config
         payload = validated.model_dump(mode="json")
+        if llm is not None and "should_run_model_name" not in llm.model_fields_set:
+            payload["llm_config"].pop("should_run_model_name", None)
         if (
             llm is not None
             and llm.evaluation_model_name is None
@@ -1783,7 +1795,58 @@ class ReflexioClient:
             # The schema omits inactive settings in reads and stored documents.
             # This is a write instruction, so preserve the intended reset.
             payload["llm_config"]["evaluation_model_name"] = None
-        return self._make_request("POST", "/api/set_config", json=payload)
+        # Probe before saving because a server can change at the same URL.
+        # Current servers need the selector payload so they retain omitted
+        # eligibility and the dormant route under their own write lock.
+        current, snapshot = self._read_settings()
+        if (
+            snapshot is None
+            and isinstance(config, ConfigResponse)
+            and config._legacy_settings_origin == self.base_url
+        ):
+            # The legacy bypass payload carries a dormant model. A selector
+            # response hides it, so even identical selectors cannot establish
+            # that a subsequent legacy response contains the same model.
+            legacy, snapshot = self._read_settings(selector=False)
+            current_models = current.get("llm_config") or {}
+            legacy_models = legacy.get("llm_config") or {}
+            if snapshot is not None and (
+                (
+                    snapshot.disabled
+                    and snapshot.encode_save(payload)["skip_should_run_check"]
+                )
+                or current_models.get("should_run_model_name")
+                != legacy_models.get("should_run_model_name")
+            ):
+                raise ReflexioAPIError(
+                    "Cannot verify the extraction eligibility settings across server "
+                    "formats. Reload settings after the upgrade and retry the save."
+                )
+        return self._write_settings("/api/set_config", payload, snapshot)
+
+    def _read_settings(
+        self, *, selector: bool = True
+    ) -> tuple[dict[str, Any], LegacyEligibilitySnapshot | None]:
+        response = self._make_request(
+            "GET",
+            "/api/get_config",
+            headers={CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT}
+            if selector
+            else None,
+        )
+        return canonical_eligibility_response(response)
+
+    def _write_settings(
+        self,
+        endpoint: str,
+        payload: dict,
+        legacy_snapshot: LegacyEligibilitySnapshot | None,
+    ) -> dict:
+        headers = {CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT}
+        if legacy_snapshot is not None:
+            payload = legacy_snapshot.encode_save(payload)
+            headers = {}
+        return self._make_request("POST", endpoint, headers=headers, json=payload)
 
     def update_config(self, partial: dict) -> dict:
         """Apply a partial (PATCH-style) update to the org config.
@@ -1792,8 +1855,10 @@ class ReflexioClient:
         through ``Config(**...)`` client-side, so partial updates like
         ``{"enable_document_expansion": true}`` succeed without needing
         the caller to also re-send required fields like ``storage_config``.
-        The server fetches the existing config and shallow-merges
-        atomically — there is no client-side read-modify-write race.
+        The current server fetches the existing config and shallow-merges
+        atomically. An older server needs the dormant model sent back with a
+        bypass update. Preserving it is best-effort on that server because
+        the format read and the write may see different revisions.
 
         Nested objects (e.g. ``storage_config``, ``llm_config``) are
         replaced wholesale; deep merging is intentionally not supported.
@@ -1812,7 +1877,15 @@ class ReflexioClient:
             raise TypeError(
                 f"update_config requires a dict, got {type(partial).__name__}"
             )
-        return self._make_request("POST", "/api/update_config", json=partial)
+        if "skip_should_run_check" in partial:
+            return self._make_request("POST", "/api/update_config", json=partial)
+        models = partial.get("llm_config")
+        snapshot = (
+            self._read_settings()[1]
+            if isinstance(models, dict) and "should_run_model_name" in models
+            else None
+        )
+        return self._write_settings("/api/update_config", partial, snapshot)
 
     def list_retrieval_experiments(self) -> RetrievalExperimentListResponse:
         """List the active and historical user-level retrieval experiments."""
@@ -1862,11 +1935,11 @@ class ReflexioClient:
         Returns:
             ConfigResponse: The current configuration, including response overlays.
         """
-        response = self._make_request(
-            "GET",
-            "/api/get_config",
-        )
-        return ConfigResponse(**response)
+        payload, legacy = self._read_settings()
+        config = ConfigResponse.model_validate(payload)
+        if legacy is not None:
+            config._legacy_settings_origin = self.base_url
+        return config
 
     def invalidate_cache(self, org_id: str | None = None) -> dict:
         """Explicitly evict the server-side per-org Reflexio cache entry.
@@ -1874,8 +1947,8 @@ class ReflexioClient:
         Useful when the running config has been mutated through a
         channel the server can't observe (sibling-replica writes,
         direct DB updates, hand-edited config files on backends that
-        don't support cheap version probing). Phase 1 mtime-based
-        auto-invalidation and Phase 3 DB-version probing cover most
+        don't support cheap version probing). Config-file mtime
+        auto-invalidation and DB-version probing cover most
         cases automatically; this is the manual escape hatch.
 
         Cross-org invalidation is intentionally not supported: the
@@ -2315,7 +2388,6 @@ class ReflexioClient:
         )
         result = GetAgentPlaybooksViewResponse(**response)
 
-        # Store in cache
         self._cache.set(
             "get_agent_playbooks",
             result,
@@ -3030,14 +3102,56 @@ class ReflexioClient:
 
     async def _run_playbook_aggregation_async(
         self, request: RunPlaybookAggregationRequest
-    ) -> RunPlaybookAggregationResponse:
-        """Internal async method to run playbook aggregation."""
+    ) -> None:
+        """Commit background work through the durable API when available."""
+        try:
+            payload = SubmitPlaybookAggregationRequest(
+                request_id=uuid4().hex, agent_version=request.agent_version
+            )
+        except ValidationError:
+            # Older callers can use agent versions outside the durable schema.
+            pass
+        else:
+            try:
+                receipt = await self._make_async_request(
+                    "POST",
+                    "/api/playbook_aggregation_operations",
+                    json=payload.model_dump(mode="json"),
+                )
+            except httpx.HTTPStatusError as exc:
+                try:
+                    error = exc.response.json()
+                except ValueError:
+                    error = None
+                detail = error.get("detail") if isinstance(error, dict) else None
+                if (
+                    exc.response.status_code == 409
+                    and isinstance(detail, dict)
+                    and detail.get("message") == "aggregation operation already active"
+                    and detail.get("operation_id")
+                ):
+                    # Existing work already owns this version's background run.
+                    return
+                if (exc.response.status_code, detail) not in (
+                    (404, "Not Found"),
+                    # Older servers reject unlisted routes before routing a
+                    # limited key. The legacy route still checks that same key.
+                    (403, "This API key role cannot access interactions or profiles"),
+                    (503, "Durable aggregation is unavailable on this storage"),
+                ):
+                    raise
+            else:
+                PlaybookAggregationOperation.model_validate(receipt)
+                return
+
+        # Explicit route/storage rejection proves the durable POST did not
+        # commit. Transport errors and other ambiguous responses propagate.
         response = await self._make_async_request(
             "POST",
             "/api/run_playbook_aggregation",
             json=request.model_dump(mode="json"),
         )
-        return RunPlaybookAggregationResponse(**response)
+        RunPlaybookAggregationResponse.model_validate(response)
 
     def run_playbook_aggregation(
         self,
@@ -3048,6 +3162,11 @@ class ReflexioClient:
         playbook_name: str | None = None,
     ) -> RunPlaybookAggregationResponse | None:
         """Run playbook aggregation to cluster similar user playbooks.
+
+        Background calls submit through durable admission on supported servers
+        and share any active aggregation for the requested agent version.
+        Older servers and storage without durable admission use the synchronous
+        route in the background. Use submit_playbook_aggregation to track status.
 
         This method is optimized for resource efficiency:
         - In async contexts (e.g., FastAPI): Uses existing event loop (most efficient)

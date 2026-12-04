@@ -612,9 +612,9 @@ class OpenWorldPublicationContract:
         assert incumbent_published_at(storage, user_playbook_id=incumbent_id) is None
 
     def test_the_successor_is_what_search_serves(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        _harness, attempt = accepted_attempt
 
         result = publish(attempt)
 
@@ -630,9 +630,9 @@ class OpenWorldPublicationContract:
         ]
 
     def test_a_commit_that_fails_at_its_last_write_writes_nothing(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         fingerprint = user_playbook_full_version_fingerprint(attempt.incumbent)
 
         with port_harness.fail_result_writes(), pytest.raises(Exception):  # noqa: B017
@@ -657,9 +657,9 @@ class OpenWorldPublicationContract:
         assert port_harness.publication_rows(attempt.job_id).lifecycles == 1
 
     def test_drift_before_the_claim_writes_nothing(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         port_harness.drift_playbook(
             attempt.incumbent.user_playbook_id, column="content"
         )
@@ -679,9 +679,9 @@ class OpenWorldPublicationContract:
         ]
 
     def test_a_claim_on_a_drifted_incumbent_writes_nothing(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         request = request_until(attempt, "stage")
         cleaned = attempt.storage.cleanup_user_playbook_provisional_stale_attempt(
             job_id=attempt.job_id,
@@ -716,9 +716,9 @@ class OpenWorldPublicationContract:
         ]
 
     def test_drift_between_stage_and_commit_writes_nothing(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         request = request_until(attempt, "commit")
         assert port_harness.publication_rows(attempt.job_id).staging == 1
         # A field only the full version binds: the decision's authorization,
@@ -767,9 +767,9 @@ class OpenWorldPublicationContract:
         )
 
     def test_a_same_claim_retry_returns_the_committed_result(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         storage = attempt.storage
         assert (
             storage.load_open_world_provisional_publication_retry(
@@ -806,9 +806,12 @@ class OpenWorldPublicationContract:
         ids=["owner", "fence", "owner-and-fence"],
     )
     def test_a_retry_under_another_claim_is_refused(
-        self, port_harness: PublicationHarness, owner: str | None, fence_step: int
+        self,
+        accepted_attempt: tuple[PublicationHarness, Attempt],
+        owner: str | None,
+        fence_step: int,
     ) -> None:
-        attempt = _accepted(port_harness)
+        _harness, attempt = accepted_attempt
         publish(attempt)
         other = OptimizationJobClaim(
             job_id=attempt.job_id,
@@ -830,9 +833,9 @@ class OpenWorldPublicationContract:
             publisher(attempt).publish(job_id=attempt.job_id, claim=other)
 
     def test_a_replay_with_other_bytes_is_refused(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         request = request_until(attempt, "commit")
         attempt.storage.commit_user_playbook_provisional_publication(request)
         rows = port_harness.publication_rows(attempt.job_id)
@@ -855,10 +858,10 @@ class OpenWorldPublicationContract:
     )
     def test_the_commit_refuses_a_proof_the_attempt_does_not_imply(
         self,
-        port_harness: PublicationHarness,
+        accepted_attempt: tuple[PublicationHarness, Attempt],
         change: Callable[[dict[str, Any]], None],
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         request = request_until(attempt, "stage")
         forged = _forged_proof(request, change)
 
@@ -878,14 +881,14 @@ class OpenWorldPublicationContract:
         ), "the attempt's own proof still publishes"
 
     def test_the_commit_rechecks_the_proof_after_staging(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
         """A staged proof the durable attempt no longer implies cannot commit.
 
         The attempt context changes after the stage accepted the proof; every
         other binding still holds, so the commit's own proof check refuses.
         """
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         request = request_until(attempt, "commit")
         port_harness.rewrite_attempt_context(attempt.job_id)
 
@@ -899,9 +902,9 @@ class OpenWorldPublicationContract:
         assert port_harness.publication_rows(attempt.job_id).staging == 1
 
     def test_a_subject_erased_after_staging_refuses_the_commit(
-        self, port_harness: PublicationHarness
+        self, accepted_attempt: tuple[PublicationHarness, Attempt]
     ) -> None:
-        attempt = _accepted(port_harness)
+        port_harness, attempt = accepted_attempt
         request = request_until(attempt, "commit")
         port_harness.block_subject(attempt.owner)
 

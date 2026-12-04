@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any
 
 from reflexio.durable_learning_policy import (
@@ -25,6 +26,7 @@ from reflexio.server.background_work import (
 from reflexio.server.extensions import get_service
 from reflexio.server.operation_limiter import try_aggregation_capacity
 from reflexio.server.scheduling import LeaderGate, ThreadedScheduler
+from reflexio.server.services.configurator.configurator import DefaultConfigurator
 from reflexio.server.services.playbook.aggregation_prompt_processing import (
     AGGREGATION_PROMPT_PROCESSOR,
 )
@@ -274,13 +276,14 @@ class PlaybookAggregationScheduler(ThreadedScheduler):
             start_gate=start_gate,
         )
         self._context_provider = context_provider
+        self._uses_local_context_registry = False
         self._scope_inventory_provider = scope_inventory_provider
         self._on_work_claimed = on_work_claimed
         self._on_scope_deferred = on_scope_deferred
         self._poll_interval_seconds = poll_interval_seconds
         self._worker_id = worker_id or uuid.uuid4().hex
-        # Keyed by (org_id, project_id) TUPLES, not by a joined string. Codex
-        # on reflexio#510: with `f"{org}:{project}"`, an org id containing a
+        # Keyed by (org_id, project_id) TUPLES, not by a joined string. With
+        # `f"{org}:{project}"`, an org id containing a
         # colon collides with a different (org, project) pair -- both
         # ("a:b", "c") and ("a", "b:c") render as "a:b:c" -- and the first
         # scope processed keeps refreshing the shared timestamp, permanently
@@ -363,6 +366,10 @@ class PlaybookAggregationScheduler(ThreadedScheduler):
             on_work_claimed=self._on_work_claimed,
             on_claim_completed=lambda: report_background_success(
                 f"playbook-aggregation-org:{org_id}:{project_id}"
+            ),
+            context_is_current=lambda: (
+                not self._uses_local_context_registry
+                or context is next(iter(self._context_provider()), None)
             ),
         ):
             return
@@ -620,10 +627,8 @@ class PlaybookAggregationScheduler(ThreadedScheduler):
                     break
                 org_id = context.org_id
                 # The FAILURE backoff carries the same (org, project) scope as
-                # the repair throttle. Codex on reflexio#510, and it corrects a
-                # call I got wrong: I had recorded `_retry_after` as "a backoff,
-                # not a correctness gate" and left it org-keyed. It is a
-                # correctness gate. Keyed by org, one project that fails
+                # the repair throttle: `_retry_after` is a correctness gate,
+                # not just a backoff. Keyed by org, one project that fails
                 # repeatedly skips EVERY later project of that org -- the exact
                 # starvation the repair re-key exists to remove, arriving by a
                 # different route.
@@ -713,13 +718,13 @@ class PlaybookAggregationScheduler(ThreadedScheduler):
     def _on_stopped(self) -> None:
         if not self.is_running():
             with _LOCAL_SCHEDULERS_LOCK:
-                stale_org_ids = [
-                    org_id
-                    for org_id, scheduler in _LOCAL_SCHEDULERS.items()
+                stopped_targets = [
+                    target
+                    for target, scheduler in _LOCAL_SCHEDULERS.items()
                     if scheduler is self
                 ]
-                for org_id in stale_org_ids:
-                    _LOCAL_SCHEDULERS.pop(org_id, None)
+                for target in stopped_targets:
+                    _LOCAL_SCHEDULERS.pop(target, None)
         logger.info("event=playbook_aggregation_scheduler_stopped")
 
 
@@ -731,22 +736,55 @@ def _aggregation_budget() -> int:
     return max_clustering_playbooks()
 
 
-_LOCAL_SCHEDULERS: dict[str, PlaybookAggregationScheduler] = {}
+_LOCAL_SCHEDULERS: dict[tuple[str, Path | int], PlaybookAggregationScheduler] = {}
 _LOCAL_SCHEDULERS_LOCK = threading.Lock()
 
 
 def ensure_local_playbook_aggregation_scheduler(
-    request_context: RequestContext,
+    request_context: RequestContext, *, require_current_config: bool = False
 ) -> PlaybookAggregationScheduler | None:
-    """Lazily provide the time-driven scheduler in OSS local mode."""
-    if os.getenv("DEPLOYMENT_MODE", "").strip() in {"platform", "self_host"}:
+    """Provide the SQLite worker, optionally requiring the current configuration."""
+    from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+
+    storage = request_context.storage
+    if not isinstance(storage, SQLiteStorage):
         return None
+    # Separate in-memory connections have separate receipts. On disk the
+    # physical path survives configuration reload and connection replacement.
+    target = (
+        request_context.org_id,
+        id(storage)
+        if storage.db_path == ":memory:"
+        else Path(storage.db_path).resolve(),
+    )
+
+    def provider() -> tuple[RequestContext]:
+        return (request_context,)
+
     with _LOCAL_SCHEDULERS_LOCK:
-        scheduler = _LOCAL_SCHEDULERS.get(request_context.org_id)
+        current_config = _context_matches_current_config(request_context)
+        if require_current_config and not current_config:
+            return None
+        scheduler = _LOCAL_SCHEDULERS.get(target)
         if scheduler is None or not scheduler.is_running():
-            scheduler = PlaybookAggregationScheduler(
-                context_provider=lambda: [request_context]
-            )
-            _LOCAL_SCHEDULERS[request_context.org_id] = scheduler
+            scheduler = PlaybookAggregationScheduler(context_provider=provider)
+            scheduler._uses_local_context_registry = True  # noqa: SLF001 - only local registrations refresh.
+            _LOCAL_SCHEDULERS[target] = scheduler
             scheduler.start()
+        elif current_config:
+            # A late post-persist notification can carry stale configuration.
+            # An in-flight attempt still retains its original context.
+            scheduler._context_provider = provider  # noqa: SLF001 - local registry owns provider refresh.
         return scheduler
+
+
+def _context_matches_current_config(context: RequestContext) -> bool:
+    configurator = context.configurator
+    if not isinstance(configurator, DefaultConfigurator):
+        return True
+    try:
+        revision = configurator.config_storage.get_version()
+    except OSError:
+        # An unverified refresh must not displace the active context.
+        return False
+    return revision is not None and revision == configurator.loaded_config_version

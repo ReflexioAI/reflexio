@@ -14,8 +14,28 @@ having no new rows. The native publisher owns locks, atomic writes, lineage,
 billing and post-commit aggregation. It validates the exact retained reviewed
 plan and original source/historical witnesses before writing. No model
 reconciliation or post-review DocumentExpander runs after this selected method.
-Typed terminal model-contract failures are retained and re-raised, including
-explicit incomplete batches; restarting a worker cannot redraw them as a repair.
+Typed terminal model-contract failures are retained with a draw count. An
+invalid declaration is asked again on later worker turns until the stage has
+returned `MAX_STEP_DRAWS` (3) invalid declarations, while the operation's
+six-call allowance is not spent. Only a saved invalid declaration counts; an
+ask interrupted, suspended or refused by the provider does not, and the
+allowance bounds what asking again can cost. Past either limit the record replays without a model call. Redraws
+share that allowance with later stages; one that spends their calls ends in
+the existing capacity hold, as a first draw needing repairs can. An explicit
+incomplete batch is the model's answer and replays at once. A completed stage
+is restored before any failure record is read. A record saved before draws
+were counted stands for one draw, except the legacy `UNCLASSIFIED_DELIVERY`
+reason (possibly an output cut-off), which is dropped and asked again rather
+than replayed. A replayed
+retained failure parks the window at once (retry-exhausted hold, ordinary
+re-arm) instead of spending its remaining attempts on replays.
+A reply cut off by its output limit is not a method outcome and is never
+retained. Where the stage's route documents a thinking-off request
+(MiniMax-M3, `REASONING_EXHAUSTED_RETRY_MODELS`), the step is first recorded
+as reasoning-exhausted and resent once with `thinking: disabled`; later turns
+start from that form. A cut-off with no such form left raises
+`ProceduralOutputTruncatedError`, an output truncation that holds the window
+for an operator. Frozen profiles and request contracts are unchanged.
 Provider outages, turn suspension and actual embedding exceptions keep their
 native retry behavior. The current journal retains physical usage/provenance and
 completed parsed stage outputs, not a claimed archive of every raw provider body.
@@ -43,6 +63,38 @@ a write plan even when no new entries exist.
 | `native.py`, `inline.py` | Versioned retained work and native publication adapters |
 | `continuation.py` | Inline stage reuse through the storage-owned execution checkpoint |
 | `transfer-provenance.json` | Selected source hashes and declared port adaptations |
+
+## Complete request presentation and recovery
+
+The native MiniMax reader keeps its original JSON request. The MiniMax Flash
+compiler uses the existing typed one-tool batch carrier, with one shared witness
+enum; original declaration models and exact offered-witness membership still
+validate every returned item. Other native compiler profiles retain their existing
+carrier. Compiler and reviewer inputs use safe YAML block strings to avoid JSON
+escaping overhead. Returned function arguments remain JSON. Code verifies the
+entire serialized input roundtrip, including Unicode and newline bytes.
+
+Reviewer wire views may represent a resulting `source_span` as an ordered
+`verbatim_concatenation`: local `incumbent_source_span` references identify only
+supplied replacement incumbents, and `literal` parts preserve exact separators
+and newly appended evidence. Code expands the complete view and compares it with
+the original logical review before dispatch. Unproven prefixes remain raw.
+Instructions, triggers, resources, evidence IDs and publication metadata are not
+removed or rewritten. The retained journal and native write plan keep their
+original full strings and hashes; the presentation happens after cached-step
+lookup, so a completed reader can be reused on fenced recovery.
+
+Admission counts the actual full request on every repair and fallback. Its schema
+estimate is at least the complete serialized tool/choice envelope: moving witness
+enums into `$defs` does not make them free. Existing token margins, output caps,
+context limits and physical attempt ceilings remain unchanged. Source preparation
+fitting alone does not guarantee a later compiler or reviewer fits. A genuinely
+oversized request still holds before quota reservation and dispatch. Use the
+existing input-recovery preview/apply owner to rearm a repaired hold; preserve
+completed work and all consumed attempts. Never clear a checkpoint or retire a
+new window merely to work around capacity.
+Code-owned presentation mismatches use the existing input-integrity retry owner;
+they are not cached as terminal model-contract failures.
 
 ## Source and retrieval adaptation
 
@@ -179,12 +231,25 @@ another repair cycle on retry.
 
 ### Parked terminal failures
 
-Malformed/incomplete terminal output and an exhausted six-dispatch allowance
-remain failed operations. The existing window scheduler retries with backoff,
-then parks that cursor after 12 charged window attempts. Cached terminal failure
-receipts never authorize another model draw. Later conversations on the same
+Malformed/incomplete terminal output remains a failed operation. The existing
+window scheduler retries with backoff, then parks that cursor after 12 charged
+window attempts; a replayed retained failure parks it at once. An exhausted
+six-dispatch allowance (`ProceduralAllowanceExhaustedError`) or a stage cut off
+by its output limit (`ProceduralOutputTruncatedError`) is a capacity hold
+instead: the worker skips that window automatically, keeping the spent calls
+journaled. Cached terminal failure receipts never authorize another model draw.
+Later conversations on the same
 user/project/playbook cursor wait behind that parked window; sibling cursors
 retain their ordinary scheduling.
+
+For a native-journal window (`checkpoint.procedural_playbook_v1`, adapter not
+`inline`), rearming after a retained invalid declaration gives it another draw
+while the stage has draws left (`MAX_STEP_DRAWS`) and the allowance is not
+spent; records saved before draws were counted stand for one draw. Rearm such a
+window rather than retiring it. A native window parked on an explicit
+incomplete batch, a stage at its draw bound, or a spent allowance replays again
+on rearm, and an inline (opaque-provider, `ContinuingClient`) window replays
+every retained failure at once: retire those as below.
 
 Use `plan_input_budget_recovery(storage, window_id, action="retire")` in the
 existing input-recovery owner, review its organization/project/window and held
@@ -192,6 +257,7 @@ state, then call `apply_input_budget_recovery(storage, receipt)` with that exact
 receipt under the existing operator authority. A stale receipt must be refused.
 Retirement advances the cursor without learning or billing the failed window;
 it does not manufacture successful output or refund its consumed calls. A later
-window is a distinct operation with its own admission. Rearming alone preserves
-the terminal receipt and spent quota and therefore does not resolve a terminal
-method failure. There is no automatic skip or partial-manual continuation.
+window is a distinct operation with its own admission. Rearming preserves the
+failure record and spent quota, so it resolves only the redrawable case above.
+Terminal method failures have no automatic skip or partial-manual continuation;
+only capacity holds are skipped automatically.

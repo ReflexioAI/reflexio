@@ -1,14 +1,18 @@
 """An isolated SDK worker must not own the lifetime of a native provider CLI."""
 
+import contextlib
 import json
 import multiprocessing
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from pydantic import BaseModel
@@ -19,6 +23,506 @@ from reflexio.server.llm import _provider_concurrency as admission
 from reflexio.server.llm._litellm_text_generation import _run_isolated_completion
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 from reflexio.server.llm.providers import native_cli_provider
+
+
+def test_watchdog_scratch_cleanup_requires_retired_native_output(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    attempt = root / (scratch.NATIVE_SCRATCH_PREFIX + "attempt")
+    root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
+    attempt.mkdir()
+    scratch.prepare_scratch_leases(attempt)
+    output = attempt / "output"
+    output.write_text("synthetic", encoding="utf-8")
+
+    broker = scratch.try_scratch_lease(attempt, "broker")
+    assert broker is not None
+    with broker:
+        assert not scratch.retire_embedded_scratch(root)
+        assert output.is_file()
+
+    guard = scratch._scratch_lease_path(attempt, "broker")
+    guard.write_bytes(scratch._BROKER_UNCONFIRMED)
+    assert scratch.retire_embedded_scratch(root)
+    assert output.is_file()
+
+    guard.write_bytes(scratch._BROKER_RETIRED)
+    assert scratch.retire_embedded_scratch(root)
+    assert not root.exists()
+    assert scratch.try_scratch_lease(attempt, "broker") is None
+
+
+def test_recovery_reaps_guards_left_after_listener_removed_attempt(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}interrupted"
+    attempt.mkdir()
+    scratch.prepare_scratch_leases(attempt)
+    attempt.rmdir()
+    unrelated = root / "other.broker.lease"
+    unrelated.touch()
+
+    assert not scratch.retire_embedded_scratch(root)
+    assert set(root.iterdir()) == {unrelated, root / scratch._SCRATCH_OWNER}
+
+    unrelated.unlink()
+    assert scratch.retire_embedded_scratch(root)
+    assert not root.exists()
+
+
+def test_supervised_scratch_survives_python_exit(tmp_path):
+    proc = subprocess.run(  # noqa: S603 — launches the owned Python test.
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; from pathlib import Path;"
+            "from reflexio.server.llm._native_cli import NativeCLIOwner, use_embedded_scratch;"
+            "use_embedded_scratch(Path(sys.argv[1]));"
+            "owner = NativeCLIOwner(time.monotonic() + 1);"
+            "(Path(owner.context.directory) / 'still-owned').touch()",
+            str(tmp_path / "generation"),
+        ],
+        timeout=20,
+        capture_output=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+    assert len(list(tmp_path.glob("generation/*/still-owned"))) == 1
+
+
+def test_scratch_continues_reaping_after_one_attempt_fails(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    first = tmp_path / f"{scratch.NATIVE_SCRATCH_PREFIX}first"
+    second = tmp_path / f"{scratch.NATIVE_SCRATCH_PREFIX}second"
+    for attempt in (first, second):
+        attempt.mkdir()
+        scratch.prepare_scratch_leases(attempt)
+
+    rmtree = scratch.shutil.rmtree
+    tried = []
+
+    def remove(directory):
+        tried.append(directory)
+        if len(tried) == 1:
+            raise PermissionError("simulated filesystem refusal")
+        rmtree(directory)
+
+    monkeypatch.setattr(scratch.shutil, "rmtree", remove)
+    assert scratch._retire_scratch_entries(tmp_path) == scratch._REAP_RETRY
+    assert set(tried) == {first, second}
+    assert tried[0].exists()
+    assert not tried[1].exists()
+
+
+def test_failed_receipt_stays_fenced_without_blocking_next_call(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    published = []
+    scratch.prepare_scratch_leases(tmp_path)
+    lease = scratch.try_scratch_lease(tmp_path, "broker")
+    assert lease is not None
+
+    def publish(receipt, result):
+        assert scratch._read_broker_state(lease) == scratch._BROKER_UNCONFIRMED
+        if receipt.name == "retired-1.pickle":
+            raise OSError("synthetic receipt publication failure")
+        published.append(receipt.name)
+
+    monkeypatch.setattr(scratch, "_publish", publish)
+    # A missing request fails before launching a CLI and can retire safely.
+    with lease:
+        with pytest.raises(OSError, match="synthetic receipt"):
+            scratch._execute_cli_request(
+                tmp_path, 1, time.monotonic() + 1, broker_lease=lease
+            )
+        assert scratch._read_broker_state(lease) == scratch._BROKER_UNCONFIRMED
+        scratch._execute_cli_request(
+            tmp_path, 2, time.monotonic() + 1, broker_lease=lease
+        )
+        assert published == ["retired-2.pickle"]
+        assert scratch._read_broker_state(lease) == scratch._BROKER_UNCONFIRMED
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation needs Windows privilege")
+def test_reaper_refuses_redirected_generation(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    unrelated = tmp_path / "foreign"
+    unrelated.mkdir(mode=0o700)
+    attempt = unrelated / f"{scratch.NATIVE_SCRATCH_PREFIX}protected"
+    attempt.mkdir()
+    (attempt / "data").touch()
+    scratch.prepare_scratch_leases(attempt)
+    root = tmp_path / "generation"
+    root.symlink_to(unrelated, target_is_directory=True)
+
+    assert not scratch.retire_embedded_scratch(root)
+    assert (attempt / "data").is_file()
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows locks a process's working directory"
+)
+def test_reaper_keeps_its_generation_when_path_is_replaced(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    replacement = tmp_path / "replacement"
+    moved = tmp_path / "moved"
+    name = f"{scratch.NATIVE_SCRATCH_PREFIX}attempt"
+    for generation_root in (root, replacement):
+        generation_root.mkdir(mode=0o700)
+        attempt = generation_root / name
+        attempt.mkdir()
+        (attempt / "data").touch()
+        scratch.prepare_scratch_leases(attempt)
+    scratch.record_scratch_generation(root)
+    helper = tmp_path / "replace_after_verification.py"
+    helper.write_text(
+        dedent(f"""
+        import runpy
+        import sys
+        from pathlib import Path
+
+        run = runpy.run_path({scratch.__file__!r})["_retire_current_generation"]
+        reap = run.__globals__["_retire_scratch_entries"]
+
+        def replace_then_reap(anchored):
+            Path({str(root)!r}).rename({str(moved)!r})
+            Path({str(replacement)!r}).rename({str(root)!r})
+            return reap(anchored)
+
+        run.__globals__["_retire_scratch_entries"] = replace_then_reap
+        sys.exit(run(Path(sys.argv[2])))
+    """)
+    )
+    monkeypatch.setattr(scratch, "__file__", str(helper))
+
+    assert scratch.retire_embedded_scratch(root)
+    assert not (moved / name).exists()
+    assert (root / name / "data").is_file()
+
+
+def test_isolated_scratch_reaper_times_out_without_capturing_launcher_streams(
+    tmp_path, monkeypatch
+):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    script = tmp_path / "stalled-reaper.py"
+    script.write_text("import time; time.sleep(20)\n")
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(scratch, "__file__", str(script))
+    popen = scratch.subprocess.Popen
+
+    def observe_popen(command, **kwargs):
+        assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        assert "cwd" not in kwargs
+        return popen(command, **kwargs)
+
+    monkeypatch.setattr(scratch.subprocess, "Popen", observe_popen)
+    started = time.monotonic()
+    assert not scratch.retire_embedded_scratch(root)
+    assert time.monotonic() - started < 8
+    assert root.exists()
+
+
+def test_reaper_refuses_private_replacement_before_lookup(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    attempt = scratch.prepare_embedded_scratch(
+        root, scratch.record_scratch_generation(root)
+    )
+    root.rename(tmp_path / "moved")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir(mode=0o700)
+    foreign_attempt = scratch.prepare_embedded_scratch(
+        unrelated, scratch.record_scratch_generation(unrelated)
+    )
+    unrelated.rename(root)
+
+    assert scratch.retire_embedded_scratch(root)
+    assert (root / foreign_attempt.name).is_dir()
+    assert (tmp_path / "moved" / attempt.name).is_dir()
+    with pytest.raises(PermissionError, match="generation changed"):
+        scratch.prepare_embedded_scratch(
+            root, scratch.ensure_scratch_generation(root, None)
+        )
+
+
+def test_reaper_does_not_wait_unbounded_for_killed_helper(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    process = Mock(spec=subprocess.Popen)
+    process.wait.side_effect = subprocess.TimeoutExpired("reaper", 1)
+    monkeypatch.setattr(scratch.subprocess, "Popen", lambda *_args, **_kwargs: process)
+
+    assert scratch.retire_embedded_scratch(tmp_path / "wedged")
+    process.kill.assert_called_once()
+    assert [call.kwargs["timeout"] for call in process.wait.call_args_list] == [1, 0.05]
+
+
+def test_live_listener_recreates_only_a_private_scratch_root(tmp_path, monkeypatch):
+    from reflexio.server.llm import _native_cli
+
+    root = tmp_path / "reclaimed-generation"
+    monkeypatch.setattr(
+        _native_cli, "_embedded_scratch", _native_cli._EmbeddedScratch(root)
+    )
+    owner = _native_cli.NativeCLIOwner(time.monotonic() + 1)
+    try:
+        assert root.is_dir()
+        assert Path(owner.context.directory).parent == root
+    finally:
+        owner.close()
+        owner.worker_exited()
+
+    if os.name != "nt":
+        root.chmod(0o755)
+        with pytest.raises(PermissionError, match="not private"):
+            _native_cli.NativeCLIOwner(time.monotonic() + 1)
+        root.chmod(0o700)
+
+
+def test_listener_recovers_marker_only_for_its_owned_directory(tmp_path):
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    identity = scratch.record_scratch_generation(root)
+    embedded = _native_cli._EmbeddedScratch(root, (identity.st_dev, identity.st_ino))
+    (root / scratch._SCRATCH_OWNER).unlink()
+    attempt = embedded.prepare(time.monotonic() + 5)
+    assert (root / scratch._SCRATCH_OWNER).is_file()
+    assert attempt.is_dir()
+
+    moved = tmp_path / "moved"
+    root.rename(moved)
+    root.mkdir(mode=0o700)
+    with pytest.raises(FileNotFoundError):
+        embedded.prepare(time.monotonic() + 5)
+    assert list(root.iterdir()) == []
+    assert (moved / attempt.name).is_dir()
+
+
+def test_marker_publication_failure_leaves_recreated_directory_recoverable(
+    tmp_path, monkeypatch
+):
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    embedded = _native_cli._EmbeddedScratch(root)
+    replace = Path.replace
+
+    def failed_replace(path, target):
+        if target == root / scratch._SCRATCH_OWNER:
+            raise OSError("synthetic atomic publication failure")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", failed_replace)
+        with pytest.raises(OSError, match="synthetic atomic publication failure"):
+            embedded.prepare(time.monotonic() + 5)
+
+    assert root.is_dir()
+    assert list(root.iterdir()) == []
+    assert embedded.prepare(time.monotonic() + 5).is_dir()
+    assert (root / scratch._SCRATCH_OWNER).read_text() == root.name
+
+
+def test_concurrent_completions_share_scratch_recreation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    embedded = _native_cli._EmbeddedScratch(root)
+    creating = threading.Event()
+    finish = threading.Event()
+    started_second = threading.Event()
+    record = scratch.record_scratch_generation
+
+    def record_after_barrier(directory):
+        creating.set()
+        assert finish.wait(5)
+        return record(directory)
+
+    def start_second():
+        started_second.set()
+        return embedded.prepare(time.monotonic() + 8)
+
+    monkeypatch.setattr(scratch, "record_scratch_generation", record_after_barrier)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(embedded.prepare, time.monotonic() + 8)
+        try:
+            assert creating.wait(5)
+            with pytest.raises(
+                _native_cli.LLMHardTimeoutError, match="deadline expired"
+            ):
+                embedded.prepare(time.monotonic() + 0.1)
+            second = workers.submit(start_second)
+            assert started_second.wait(5)
+            assert not second.done()
+        finally:
+            finish.set()
+        attempts = {first.result(timeout=5), second.result(timeout=5)}
+    assert len(attempts) == 2
+    assert all(attempt.parent == root and attempt.is_dir() for attempt in attempts)
+
+
+@pytest.mark.parametrize("failure", ["broker_read", "lease_stat"])
+def test_reaper_preserves_scratch_when_ownership_check_fails(
+    tmp_path, monkeypatch, failure
+):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
+    attempt.mkdir()
+    output = attempt / "synthetic-output"
+    output.touch()
+    scratch.prepare_scratch_leases(attempt)
+
+    def fail_broker_read(lease):
+        raise PermissionError("synthetic broker state failure")
+
+    if failure == "broker_read":
+        monkeypatch.setattr(scratch, "_read_broker_state", fail_broker_read)
+    else:
+        guard = scratch._scratch_lease_path(attempt, "completion")
+        real_lstat = Path.lstat
+
+        def fail_guard_stat(path):
+            if path == guard:
+                raise PermissionError("synthetic lease metadata failure")
+            return real_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", fail_guard_stat)
+    assert scratch._retire_scratch_entries(root) == scratch._REAP_RETRY
+    assert output.is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX allows unlinking a held lease")
+def test_reaper_preserves_scratch_after_temp_cleaner_unlinks_held_lease(tmp_path):
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "retired"
+    root.mkdir(mode=0o700)
+    scratch.record_scratch_generation(root)
+    attempt = root / f"{scratch.NATIVE_SCRATCH_PREFIX}call"
+    attempt.mkdir()
+    output = attempt / "synthetic-output"
+    output.touch()
+    scratch.prepare_scratch_leases(attempt)
+    held = scratch.try_scratch_lease(attempt, "broker")
+    assert held is not None
+    with held:
+        scratch._scratch_lease_path(attempt, "broker").unlink()
+        assert scratch.retire_embedded_scratch(root)
+        assert output.is_file()
+
+
+@pytest.mark.parametrize("failure", ["guard", "invalid_state"])
+def test_known_prelaunch_rejection_releases_native_admission(
+    tmp_path, monkeypatch, failure
+):
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "generation"
+    monkeypatch.setattr(
+        _native_cli, "_embedded_scratch", _native_cli._EmbeddedScratch(root)
+    )
+    owner = _native_cli.NativeCLIOwner(time.monotonic() + 5)
+    attempt = Path(owner.context.directory)
+    if failure == "guard":
+        scratch._scratch_lease_path(attempt, "broker").unlink()
+    else:
+        scratch._scratch_lease_path(attempt, "broker").write_bytes(b"?")
+
+    task = _native_cli._NativeTask(release=lambda: None)
+    try:
+        with pytest.raises(RuntimeError, match="rejected the request before launch"):
+            owner._run(1, task)
+        assert task.exit_confirmed
+        assert not (attempt / "retired-1.pickle").exists()
+    finally:
+        owner.close()
+        owner.worker_exited()
+
+
+@pytest.mark.parametrize("cleanup_phase", ["root", "attempt"])
+def test_scratch_allocation_retries_if_temp_cleaner_wins(
+    tmp_path, monkeypatch, cleanup_phase
+):
+    from reflexio.server.llm import _native_cli
+    from reflexio.server.llm import _native_cli_process as scratch
+
+    root = tmp_path / "reclaimed-generation"
+    monkeypatch.setattr(
+        _native_cli, "_embedded_scratch", _native_cli._EmbeddedScratch(root)
+    )
+    mkdir = Path.mkdir
+    cleaner_ran = False
+
+    def mkdir_with_cleanup(path, *args, **kwargs):
+        nonlocal cleaner_ran
+        if path.parent == root:
+            # Both guards must exist before the attempt can become visible.
+            for role in ("completion", "broker"):
+                assert scratch._scratch_lease_path(path, role).is_file()
+            assert not path.exists()
+        mkdir(path, *args, **kwargs)
+        if not cleaner_ran and (
+            path == root if cleanup_phase == "root" else path.parent == root
+        ):
+            cleaner_ran = True
+            scratch.shutil.rmtree(path)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir_with_cleanup)
+    owner = _native_cli.NativeCLIOwner(time.monotonic() + 5)
+    try:
+        attempt = Path(owner.context.directory)
+        assert cleaner_ran
+        assert attempt.parent == root and attempt.is_dir()
+    finally:
+        owner.close()
+        owner.worker_exited()
+
+
+def test_missing_completion_scratch_is_reported_on_result_queue(tmp_path, monkeypatch):
+    from reflexio.server.llm._native_cli import NativeCLIContext
+
+    monkeypatch.setattr(
+        worker_module, "_reset_llm_client_state_after_fork", lambda: None
+    )
+    complete = Mock()
+    monkeypatch.setattr(worker_module, "model_completion", complete)
+    results = Mock()
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        worker_module._litellm_completion_worker(
+            {"model": "synthetic"},
+            results,
+            time.monotonic() + 5,
+            NativeCLIContext(str(tmp_path / "missing"), receiver, supervised=True),
+        )
+    status, error = results.put.call_args.args[0]
+    assert status == "error"
+    assert "scratch lease is unavailable" in error.message
+    complete.assert_not_called()
 
 
 def _synthetic_completion(params):
@@ -914,9 +1418,72 @@ def test_invalid_native_launch_retires_without_holding_capacity(
         admission.provider_slot("openai/gpt-4o"),
         pytest.raises(Exception, match="embedded null byte"),
     ):
-        client._completion_with_hard_timeout(params, 5)
+        # A harness backstop only; a cold spawn worker alone can use ~5 s.
+        client._completion_with_hard_timeout(params, 30)
     assert released.wait(3), "Rejected input retained provider admission"
-    assert brokers and all(process.returncode == 0 for process in brokers)
+    # The worker rejects it before dispatch: no launch owner is ever started.
+    assert brokers == []
+
+
+@pytest.mark.parametrize("invalid_field", ["argv", "env", "cwd"])
+def test_launch_owner_rejects_invalid_strings_before_popen(
+    monkeypatch, tmp_path, invalid_field
+):
+    """The owner keeps its own check for a request that bypassed the worker."""
+    from reflexio.server.llm import _native_cli_process as process_module
+
+    def never_launch(*_args, **_kwargs):
+        raise AssertionError("invalid launch reached Popen")
+
+    monkeypatch.setattr(process_module.subprocess, "Popen", never_launch)
+    kwargs: dict[str, Any] = {"timeout": 5, "env": {}, "cwd": str(tmp_path)}
+    argv = [sys.executable, "-c", "pass"]
+    if invalid_field == "argv":
+        argv[-1] += "\x00"
+    elif invalid_field == "env":
+        kwargs["env"] = {"INVALID_NATIVE_TEST": "nul\x00value"}
+    else:
+        kwargs["cwd"] = "nul\x00directory"
+    execution = process_module._NativeExecution()
+    request = {"argv": argv, "kwargs": kwargs, "deadline": time.monotonic() + 5}
+    with pytest.raises(ValueError, match="embedded null byte"):
+        process_module._run(request, tmp_path, execution)
+    assert execution.exit_confirmed and execution.process is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows encodes lone surrogates")
+def test_launch_owner_rejects_unencodable_strings_before_popen(monkeypatch, tmp_path):
+    """Popen's encoding failure must not happen after ownership turns uncertain."""
+    from reflexio.server.llm import _native_cli_process as process_module
+
+    def never_launch(*_args, **_kwargs):
+        raise AssertionError("unencodable launch reached Popen")
+
+    monkeypatch.setattr(process_module.subprocess, "Popen", never_launch)
+    execution = process_module._NativeExecution()
+    request = {
+        "argv": [sys.executable, "-c", "pass", "lone\ud800surrogate"],
+        "kwargs": {"timeout": 5, "env": {}, "cwd": str(tmp_path)},
+        "deadline": time.monotonic() + 5,
+    }
+    with pytest.raises(UnicodeEncodeError):
+        process_module._run(request, tmp_path, execution)
+    assert execution.exit_confirmed and execution.process is None
+
+
+def test_launch_string_check_does_not_depend_on_filesystem_encoding(monkeypatch):
+    """A worker in an ASCII locale must still pass text its owner can encode."""
+    from reflexio.server.llm import _native_cli_process as process_module
+
+    def ascii_only(value):
+        return os.fspath(value).encode("ascii")
+
+    monkeypatch.setattr(process_module.os, "fsencode", ascii_only)
+    process_module.reject_invalid_launch_strings(
+        ["cli", "café"], "répertoire", {"PROMPT": "naïve"}
+    )
+    with pytest.raises(ValueError, match="embedded null byte"):
+        process_module.reject_invalid_launch_strings([b"cli\x00"])
 
 
 class NativeProbeAnswer(BaseModel):
@@ -1175,7 +1742,7 @@ def _physical_probe(root: Path, contract: str):
             assert output._hidden_params.get("reflexio_served_model") is None
             assert output._hidden_params.get("reflexio_served_provider") is None
         # The caller's shorter allowance must stop actual Codex, rather than
-        # the former provider cap. Both clocks are bounded in this regression.
+        # the provider cap. Both clocks are bounded in this regression.
         os.environ["CLAUDE_SMART_CLI_TIMEOUT"] = "3"
         os.environ["NATIVE_TEST_SLEEP"] = "30"
         started = time.monotonic()
@@ -1201,3 +1768,247 @@ def _physical_probe(root: Path, contract: str):
 
 if __name__ == "__main__":
     _physical_probe(Path(sys.argv[1]), sys.argv[2])
+
+
+# Invariant: no completion worker or its children outlive the launching process.
+# A launcher that dies mid-call (crash, OOM kill, SIGKILL) cannot run its
+# hard-timeout cleanup, so its completion worker, the native launch owner, the
+# CLI and everything that CLI started must stop on their own, and nothing may
+# keep sending the call's data to a provider. Collected by Windows diagnostics.
+_PARENT_DEATH_STOP_BOUND_SECONDS = 10.0
+
+
+class _FakeProvider:
+    """Record every request; ask API-key clients to retry immediately."""
+
+    def __init__(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.arrivals: list[tuple[float, str, int | None]] = []
+        self.lock = threading.Lock()
+        provider = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - http.server hook name
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                parts = self.path.strip("/").split("/")
+                role = parts[0]
+                pid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                with provider.lock:
+                    provider.arrivals.append((time.monotonic(), role, pid))
+                if role == "sdk":
+                    body = b'{"error": {"message": "busy", "type": "server_error"}}'
+                    self.send_response(503)
+                    self.send_header("retry-after-ms", "20")
+                    self.send_header("x-should-retry", "true")
+                else:
+                    body = b"ok"
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def senders(self) -> tuple[set[str], set[int]]:
+        with self.lock:
+            return (
+                {role for _, role, _ in self.arrivals},
+                {pid for _, _, pid in self.arrivals if pid is not None},
+            )
+
+    def arrivals_after(self, moment: float) -> list[tuple[float, str, int | None]]:
+        with self.lock:
+            return [arrival for arrival in self.arrivals if arrival[0] > moment]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _start_launcher(mode: str, url: str, log: Path) -> subprocess.Popen[bytes]:
+    repo_root = Path(__file__).resolve().parents[3]
+    with log.open("wb") as output:
+        return subprocess.Popen(  # noqa: S603 - this test's own launching process
+            [
+                sys.executable,
+                "-c",
+                "from tests.server.llm._parent_death_helpers import main; main()",
+                mode,
+                url,
+            ],
+            cwd=repo_root,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(repo_root),
+                "PYTHON_DOTENV_DISABLED": "1",
+                "LITELLM_LOCAL_MODEL_COST_MAP": "true",
+                "NO_PROXY": "127.0.0.1",
+                "no_proxy": "127.0.0.1",
+            },
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+
+
+def _stopped(process: Any) -> bool:
+    import psutil
+
+    try:
+        return process.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("mode", "role"),
+    [("detached", "grandchild"), ("worker-child-retired", "workerchild")],
+    ids=["cli-helper-redirected-output", "provider-child-of-timed-out-worker"],
+)
+def test_call_processes_stop_when_the_call_retires(tmp_path, mode, role):
+    """A finished or timed-out call leaves nothing running that it started.
+
+    A CLI helper that redirected its output does not hold the CLI's pipes,
+    and a child that provider code started outlives its killed worker.
+    """
+    import psutil
+
+    provider = _FakeProvider()
+    log = tmp_path / "launcher.log"
+    parent = _start_launcher(mode, provider.url, log)
+    helpers: list[psutil.Process] = []
+    try:
+        # The call completes while its launcher stays alive, so only the
+        # call's retirement (not launcher loss) can stop its processes.
+        end = time.monotonic() + 60
+        while b"CALL RETIRED" not in log.read_bytes() and time.monotonic() < end:
+            assert parent.poll() is None, log.read_text(errors="replace")[-3000:]
+            time.sleep(0.05)
+        assert b"CALL RETIRED" in log.read_bytes(), "The call never finished"
+        done_at = time.monotonic()
+        for pid in provider.senders()[1]:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                helpers.append(psutil.Process(pid))
+        assert provider.senders()[0] == {role}, "The call's child never sent"
+        while not all(_stopped(helper) for helper in helpers) and (
+            time.monotonic() < done_at + _PARENT_DEATH_STOP_BOUND_SECONDS
+        ):
+            time.sleep(0.05)
+        assert all(_stopped(helper) for helper in helpers), "Helper outlived its call"
+        stopped_at = time.monotonic()
+        time.sleep(1.0)
+        assert provider.arrivals_after(stopped_at) == []
+        assert parent.poll() is None, "The launcher exited before the checks"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=10)
+        for helper in helpers:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                helper.kill()
+        provider.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("mode", "roles"),
+    [
+        ("sdk", {"sdk"}),
+        ("cli", {"cli", "grandchild"}),
+        ("wrapper", {"grandchild"}),
+        ("worker-child", {"workerchild"}),
+    ],
+    ids=[
+        "api-key-provider",
+        "host-cli-with-descendant",
+        "host-cli-exited-first",
+        "provider-started-child",
+    ],
+)
+def test_completion_tree_stops_when_launching_process_is_killed(tmp_path, mode, roles):
+    import psutil
+
+    stopped = _stopped
+    provider = _FakeProvider()
+    log = tmp_path / "launcher.log"
+    tracked: dict[int, psutil.Process] = {}
+
+    def track(pid: int) -> None:
+        if pid not in tracked:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                tracked[pid] = psutil.Process(pid)
+
+    parent = _start_launcher(mode, provider.url, log)
+    try:
+        end = time.monotonic() + 60
+        while True:
+            seen, pids = provider.senders()
+            for pid in pids:
+                track(pid)
+            with contextlib.suppress(psutil.NoSuchProcess):
+                for child in psutil.Process(parent.pid).children(recursive=True):
+                    track(child.pid)
+            if roles <= seen or time.monotonic() >= end:
+                break
+            assert parent.poll() is None, log.read_text(errors="replace")[-3000:]
+            time.sleep(0.05)
+        assert roles <= seen, "The call never reached the provider"
+        assert tracked, "The completion did not run in a worker subprocess"
+
+        parent.kill()  # SIGKILL on POSIX, TerminateProcess on Windows.
+        parent.wait(timeout=10)
+        killed_at = time.monotonic()
+        while (
+            not all(stopped(process) for process in tracked.values())
+            and time.monotonic() < killed_at + _PARENT_DEATH_STOP_BOUND_SECONDS
+        ):
+            time.sleep(0.05)
+        survivors = [pid for pid, process in tracked.items() if not stopped(process)]
+        assert not survivors, f"Outlived the launching process: {survivors}"
+        stopped_at = time.monotonic()
+        time.sleep(1.0)
+        assert provider.arrivals_after(stopped_at) == []
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=10)
+        for process in tracked.values():
+            with contextlib.suppress(psutil.NoSuchProcess):
+                process.kill()
+        provider.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX reparenting check")
+def test_watch_stops_when_launcher_died_before_it_started():
+    """A forked sibling can hold the pipe open; the launcher PID still decides."""
+    from reflexio.server.llm._native_cli_process import stop_with_parent
+
+    def never_signalled(timeout: float | None) -> bool:
+        # Like a pipe whose writer a sibling still holds: wait, see nothing.
+        time.sleep(timeout or 0.05)
+        return False
+
+    # Decided on the caller's thread before returning, so no work can start.
+    stopped_on: list[threading.Thread] = []
+
+    def stop() -> None:
+        stopped_on.append(threading.current_thread())
+
+    stop_with_parent(never_signalled, stop, launcher=os.getppid() + 1)
+    assert stopped_on == [threading.current_thread()], "A reparented child ran on"
+
+    stopped_on.clear()
+    stop_with_parent(lambda _timeout: True, stop)
+    assert stopped_on == [threading.current_thread()], "A closed pipe did not stop"
+
+    alive = threading.Event()
+    stop_with_parent(never_signalled, alive.set, launcher=os.getppid())
+    assert not alive.wait(0.5), "A child of a live launcher was stopped"

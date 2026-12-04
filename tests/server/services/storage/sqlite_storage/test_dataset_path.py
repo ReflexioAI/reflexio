@@ -1,7 +1,4 @@
-"""Unit coverage for dataset-file resolution.
-
-Design: ``docs/superpowers/specs/2026-09-02-oss-dataset-isolation-fix-design.md``
-"""
+"""Unit coverage for dataset-file resolution."""
 
 from __future__ import annotations
 
@@ -50,6 +47,24 @@ def test_claim_is_first_writer_wins(tmp_path: Path) -> None:
     db = tmp_path / "d.db"
     assert claim_or_read_identity(db, "first") == "first"
     assert claim_or_read_identity(db, "second") == "first"
+
+
+def test_derived_path_checks_capacity_before_creating_or_claiming(
+    tmp_path, monkeypatch
+):
+    from reflexio.server.services.storage.error import ReadinessUnavailableError
+    from reflexio.server.services.storage.sqlite_storage import _open_admission
+
+    root = tmp_path / "data"
+    monkeypatch.setattr(_open_admission, "available_file_descriptors", lambda: 0)
+    with pytest.raises(ReadinessUnavailableError, match="file descriptors"):
+        resolve_sqlite_db_path(root, "example")
+    assert not root.exists()
+
+    monkeypatch.setattr(_open_admission, "available_file_descriptors", lambda: None)
+    actual = Path(resolve_sqlite_db_path(root, "example"))
+    assert actual.is_file()
+    assert actual == derive_db_path(root, "example")
 
 
 def test_derived_file_claimed_by_another_identity_fails_closed(tmp_path: Path) -> None:

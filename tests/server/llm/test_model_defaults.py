@@ -521,8 +521,8 @@ class TestMinimaxExtractionAgentRole:
 
 
 class TestMinimaxOnlyEnvRegression:
-    """Reproduces the e2e regression where a fresh setup-init with only
-    MINIMAX_API_KEY in env saw the extractor pick gpt-5.4-mini at runtime.
+    """Guards against a fresh setup-init with only MINIMAX_API_KEY in env
+    having the extractor pick gpt-5.4-mini at runtime.
 
     The contract this class locks in: when the only LLM env var in scope
     is MINIMAX_API_KEY, every generation-family role (the slots that
@@ -562,7 +562,7 @@ class TestMinimaxOnlyEnvRegression:
         """Every non-embedding role must resolve to a MiniMax model.
 
         Catches regressions where the ``extraction_agent`` role gets
-        re-introduced without MiniMax coverage — the exact bug PR #51 fixed.
+        re-introduced without MiniMax coverage.
         """
         monkeypatch.setenv("MINIMAX_API_KEY", "mm-test")
         for role in (
@@ -618,7 +618,7 @@ class TestMinimaxOnlyEnvRegression:
 
 
 # ---------------------------------------------------------------------------
-# zai provider defaults (glm-5.2 is the live-verified flagship, #792)
+# zai provider defaults (glm-5.2 is the live-verified flagship)
 # ---------------------------------------------------------------------------
 
 
@@ -630,3 +630,47 @@ def test_zai_defaults_to_glm_5_2():
     assert z.evaluation == "zai/glm-5.2"
     assert z.should_run == "zai/glm-5.2"
     assert z.pre_retrieval == "zai/glm-5.2"
+
+
+# ---------------------------------------------------------------------------
+# moonshot provider defaults (moonshot-v1 is deprecated upstream)
+# ---------------------------------------------------------------------------
+
+
+def test_moonshot_defaults_to_current_kimi_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every Moonshot role uses kimi-k3.1-pro, a current catalog entry whose
+    fixed temperature the provider adapter never receives."""
+    import json
+    from pathlib import Path
+
+    import litellm
+    from litellm.utils import get_optional_params
+
+    from reflexio.server.llm.model_defaults import _PROVIDER_DEFAULTS
+
+    m = _PROVIDER_DEFAULTS["moonshot"]
+    roles = {m.generation, m.evaluation, m.should_run, m.pre_retrieval}
+    assert roles == {"moonshot/kimi-k3.1-pro"}
+
+    bundled = json.loads(
+        (
+            Path(litellm.__file__).parent
+            / "model_prices_and_context_window_backup.json"
+        ).read_text()
+    )
+    # Judge the wheel's catalog; a downloaded map must not mask a gap.
+    monkeypatch.setattr(litellm, "model_cost", bundled)
+    entry = bundled["moonshot/kimi-k3.1-pro"]
+    assert "deprecation_date" not in entry
+    assert entry["supports_response_schema"] is True
+
+    # K3 series fixes temperature at 1.0 and rejects any other value.
+    params = get_optional_params(
+        model="kimi-k3.1-pro",
+        custom_llm_provider="moonshot",
+        temperature=0.7,
+        drop_params=True,
+    )
+    assert "temperature" not in params

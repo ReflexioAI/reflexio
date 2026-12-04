@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import litellm
 import pytest
 
+from reflexio.models.config_schema import LLMConfig, validate_stored_config
 from reflexio.server.llm.input_budget import (
     InputBudgetConfigurationError,
     InputBudgetExceededError,
@@ -185,6 +186,106 @@ def test_actual_package_parent_publishes_once(
     if not gate:
         assert effects[0][1]["billing"]["ids"] == []
         assert effects[0][1]["billing"]["input_tokens"] == 0
+
+
+@pytest.mark.parametrize("admitted_skip", [False, True])
+def test_profile_package_preserves_admitted_eligibility_after_config_changes(
+    pipeline, monkeypatch, admitted_skip
+):
+    engine, _, _ = pipeline
+    configurator = engine.request_context.configurator
+    configurator.set_config(
+        configurator.get_config().model_copy(
+            update={
+                "llm_config": LLMConfig(
+                    should_run_model_name=False if admitted_skip else None
+                )
+            }
+        )
+    )
+    _, storage, window, token, client, calls = setup(pipeline, monkeypatch)
+    assert not window.force
+    assert window.policy["skip_should_run_check"] is admitted_skip
+
+    configurator.set_config(
+        configurator.get_config().model_copy(
+            update={
+                "llm_config": LLMConfig(
+                    should_run_model_name=None if admitted_skip else False
+                )
+            }
+        )
+    )
+    executor = ProfilePackageWindowExecutor(engine.request_context, client)
+    executor.execute(window, token)
+
+    parent = storage.get_agent_run(f"window:{window.window_id}")
+    consumer = parent.generation_request_snapshot["profile_package_preparation"][
+        "consumer"
+    ]
+    assert bool(consumer["ladders"]["gate"]) is not admitted_skip
+    assert len(calls) == (2 if admitted_skip else 3)
+    assert storage.extraction_status("u", "package-parent")["status"] == "done"
+
+
+def test_queued_package_uses_historical_model_after_policy_upgrade(
+    pipeline, monkeypatch
+):
+    model = "gpt-4.1-mini"
+    resolve = ProfileGenerationService._resolve_should_run_model
+    engine, storage, window, token, client, calls = setup(pipeline, monkeypatch)
+    monkeypatch.setattr(ProfileGenerationService, "_resolve_should_run_model", resolve)
+    monkeypatch.setenv(
+        "REFLEXIO_LLM_CONTEXT_LIMITS_JSON",
+        '{"gpt-4o-mini":128000,"gpt-4.1-mini":128000}',
+    )
+    assert window.policy["skip_should_run_check"] is False
+    configurator = engine.request_context.configurator
+    previous = configurator.get_org_config()
+    migrated = validate_stored_config(
+        {
+            **previous.model_dump(mode="json"),
+            "llm_config": {"should_run_model_name": False},
+        },
+        legacy_eligibility_model=model,
+    )
+    monkeypatch.setattr(configurator, "config", migrated)
+    ProfilePackageWindowExecutor(engine.request_context, client).execute(window, token)
+
+    assert calls[0]["model"].split("/")[-1] == model
+    assert storage.extraction_status("u", "package-parent")["status"] == "done"
+
+
+@pytest.mark.parametrize("mutate_in_place", [False, True])
+def test_queued_package_retains_custom_model_when_a_current_setting_is_disabled(
+    pipeline, monkeypatch, mutate_in_place
+):
+    engine, _, _ = pipeline
+    configurator = engine.request_context.configurator
+    model = "gpt-4.1-mini"
+    previous = configurator.get_org_config().model_copy(
+        update={"llm_config": LLMConfig(should_run_model_name=model)}
+    )
+    configurator.set_config(previous)
+    resolve = ProfileGenerationService._resolve_should_run_model
+    _, storage, window, token, client, calls = setup(pipeline, monkeypatch)
+    monkeypatch.setattr(ProfileGenerationService, "_resolve_should_run_model", resolve)
+    monkeypatch.setenv(
+        "REFLEXIO_LLM_CONTEXT_LIMITS_JSON",
+        '{"gpt-4o-mini":128000,"gpt-4.1-mini":128000}',
+    )
+    disabled = LLMConfig(should_run_model_name=False)
+    if mutate_in_place:
+        previous.llm_config = disabled
+        configurator.set_config(previous)
+    else:
+        configurator.set_config(previous.model_copy(update={"llm_config": disabled}))
+    assert window.policy["skip_should_run_check"] is False
+    assert configurator.get_org_config().extraction_eligibility_disabled
+    assert configurator.config_storage.load_config()._legacy_eligibility_model == model
+    ProfilePackageWindowExecutor(engine.request_context, client).execute(window, token)
+    assert calls[0]["model"].split("/")[-1] == model
+    assert storage.extraction_status("u", "package-parent")["status"] == "done"
 
 
 def test_forced_package_skips_gate_model_resolution_even_on_retry(

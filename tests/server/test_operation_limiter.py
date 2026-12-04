@@ -3,13 +3,16 @@ from __future__ import annotations
 import logging
 import threading
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
+import psutil
 import pytest
 from fastapi import status
 
 import reflexio.server.operation_limiter as operation_limiter_module
 from reflexio.server.operation_limiter import (
+    available_memory_for_optional_work,
     limiter_http_exception,
     operation_limit,
     publish_hardware_capacity_snapshot,
@@ -188,6 +191,9 @@ def test_publish_hardware_capacity_snapshot_reports_hardware_guidance(monkeypatc
     monkeypatch.setattr(
         operation_limiter_module, "_cgroup_memory_current_bytes", lambda: None
     )
+    monkeypatch.setattr(
+        operation_limiter_module, "_cgroup_memory_headroom_bytes", lambda: None
+    )
     monkeypatch.setattr(operation_limiter_module, "_cgroup_pids_limit", lambda: None)
     monkeypatch.setattr(operation_limiter_module, "_cgroup_pids_current", lambda: None)
     monkeypatch.setattr(
@@ -263,6 +269,60 @@ def test_publish_hardware_capacity_snapshot_prefers_cgroup_v2(monkeypatch, tmp_p
     assert snapshot["cgroup_memory_current_bytes"] == 600
     assert snapshot["available_memory_bytes"] == 400
     assert snapshot["hardware_guidance_publish_limit"] == 4
+
+
+def test_optional_memory_uses_tightest_visible_scope_and_host(monkeypatch, tmp_path):
+    membership = tmp_path / "membership"
+    membership.write_text("0::/container/worker\n")
+    container = tmp_path / "container"
+    worker = container / "worker"
+    worker.mkdir(parents=True)
+    monkeypatch.setattr(operation_limiter_module, "_CGROUP_ROOT", tmp_path)
+    monkeypatch.setattr(operation_limiter_module, "_PROC_SELF_CGROUP", membership)
+    host_available = [128]
+    monkeypatch.setattr(
+        psutil, "virtual_memory", lambda: SimpleNamespace(available=host_available[0])
+    )
+
+    (tmp_path / "memory.max").write_text("max")
+    (tmp_path / "memory.current").write_text("500")
+    (container / "memory.max").write_text("256")
+    (container / "memory.current").write_text("255")
+    (worker / "memory.max").write_text("128")
+    (worker / "memory.current").write_text("110")
+    assert available_memory_for_optional_work() == 1
+    assert publish_hardware_capacity_snapshot()["available_memory_bytes"] == 1
+
+    (container / "memory.stat").write_text("active_file 80\ninactive_file 64\n")
+    (worker / "memory.stat").write_text("inactive_file 10\n")
+    assert available_memory_for_optional_work() == 28
+    (container / "memory.stat").write_text("inactive_file invalid\n")
+    assert available_memory_for_optional_work() == 1
+
+    (container / "memory.current").write_text("250")
+    host_available[0] = 4
+    assert available_memory_for_optional_work() == 4
+    (worker / "memory.current").unlink()
+    assert available_memory_for_optional_work() == 0
+
+
+def test_descriptor_pressure_distinguishes_refusal_from_missing_telemetry(monkeypatch):
+    import errno
+
+    resource = pytest.importorskip("resource")
+    monkeypatch.setattr(resource, "getrlimit", lambda _resource: (100, 100))
+
+    def denied(_process):
+        raise psutil.AccessDenied()
+
+    monkeypatch.setattr(psutil.Process, "num_fds", denied, raising=False)
+    assert operation_limiter_module.available_file_descriptors() == "unavailable"
+
+    def exhausted(_process):
+        raise OSError(errno.EMFILE, "descriptor audit could not open its directory")
+
+    monkeypatch.setattr(psutil.Process, "num_fds", exhausted)
+    assert operation_limiter_module.available_file_descriptors() == 0
 
 
 def test_publish_hardware_capacity_snapshot_reads_cgroup_v1(monkeypatch, tmp_path):
@@ -415,22 +475,20 @@ def test_retired_publish_timeout_cannot_change_legacy_wait(monkeypatch, retired_
     assert "publish_timeout_seconds" not in publish_hardware_capacity_snapshot()
 
 
-def test_only_aggregation_retains_an_independent_admission_clock(monkeypatch):
-    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS", "1.0")
-    assert operation_limiter_module._timeout_for("search") is None
-    assert operation_limiter_module._timeout_for("aggregation") == 1.0
-
-
-@pytest.mark.parametrize("wait", [0, 0.025, 3.5])
-def test_aggregation_configured_wait_reaches_semaphore(monkeypatch, wait):
-    monkeypatch.setenv("REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS", str(wait))
-    state = operation_limiter_module._state_for("configured-wait", "aggregation")
-    semaphore = MagicMock()
-    semaphore.acquire.return_value = False
-    monkeypatch.setattr(state, "semaphore", semaphore)
-    with pytest.raises(TimeoutError), operation_limit("configured-wait", "aggregation"):
-        pytest.fail("busy semaphore admitted work")
-    semaphore.acquire.assert_called_once_with(timeout=wait)
+@pytest.mark.parametrize("retired_value", ["0", "999", "invalid"])
+def test_retired_aggregation_timeout_cannot_change_admission(
+    monkeypatch, retired_value
+):
+    monkeypatch.setenv(
+        "REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS", retired_value
+    )
+    with operation_limiter_module.try_aggregation_capacity("retired-clock") as admitted:
+        assert admitted
+        with operation_limiter_module.try_aggregation_capacity("retired-clock") as busy:
+            assert not busy
+        refusal = operation_limiter_module.limiter_http_exception("aggregation")
+        assert refusal.status_code == 503
+        assert refusal.headers is None
 
 
 def test_aggregation_admission_is_nonblocking_and_never_registers_waiters(monkeypatch):
@@ -461,18 +519,3 @@ def test_aggregation_capacity_is_released_when_execution_raises():
         raise TimeoutError("provider")
     with operation_limiter_module.try_aggregation_capacity("failed") as admitted:
         assert admitted
-
-
-def test_nonblocking_and_blocking_aggregation_share_physical_capacity():
-    with operation_limiter_module.try_aggregation_capacity("shared") as admitted:
-        assert admitted
-        with (
-            pytest.raises(TimeoutError),
-            operation_limit("shared", "aggregation", timeout_seconds=0),
-        ):
-            pytest.fail("blocking caller bypassed an owned physical slot")
-    with (
-        operation_limit("shared", "aggregation", timeout_seconds=0),
-        operation_limiter_module.try_aggregation_capacity("shared") as admitted,
-    ):
-        assert not admitted

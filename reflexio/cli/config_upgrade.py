@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import os
 import tempfile
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from reflexio.config_file import LocalConfigFile, encode_local_config_document
 from reflexio.config_migration import canonicalize_config_document
@@ -25,9 +27,14 @@ def convert_config_file(source: Path, destination: Path) -> None:
             "Input and output paths must differ; keep the original configuration."
         )
     try:
-        payload = LocalConfigFile(source).read_document_for_conversion()
+        payload, historical_model = LocalConfigFile(
+            source
+        ).read_conversion_document_with_eligibility_evidence()
         converted = canonicalize_config_document(payload)
-        encoded = encode_local_config_document(converted)
+        metadata = (
+            {"legacy_eligibility_model": historical_model} if historical_model else None
+        )
+        encoded = encode_local_config_document(converted, metadata)
     except ValueError:
         raise ValueError(
             "Input is not a valid configuration for safe conversion."
@@ -53,8 +60,23 @@ def convert_config_file(source: Path, destination: Path) -> None:
                 temporary.unlink(missing_ok=True)
 
 
+def _require_sqlite(document: dict[str, Any], _version: int) -> None:
+    from reflexio.models.config_schema import (
+        StorageConfigSQLite,
+        validate_stored_config,
+    )
+
+    if not isinstance(
+        validate_stored_config(document).storage_config, StorageConfigSQLite
+    ):
+        raise ValueError("The embedded backend requires its local SQLite instance.")
+
+
 def prepare_local_config(
-    org_id: str | None = None, *, base_dir: str | None = None
+    org_id: str | None = None,
+    *,
+    base_dir: str | None = None,
+    require_sqlite: bool = False,
 ) -> bool:
     """Prepare only the selected local org before strict startup readers.
 
@@ -62,9 +84,30 @@ def prepare_local_config(
     never call this method, and enterprise auth rows use their migration owner.
     """
     from reflexio.cli.bootstrap_config import default_org_id
+    from reflexio.local_instance import (
+        DEFAULT_ORG_ID,
+        LocalInstanceError,
+        bound_local_org_id_for_preparation,
+        verify_bound_config_storage,
+    )
     from reflexio.server.services.configurator.local_file_config_storage import (
         LocalFileConfigStorage,
     )
 
-    storage = LocalFileConfigStorage(org_id or default_org_id(), base_dir=base_dir)
-    return storage.prepare_for_startup()
+    bound = bound_local_org_id_for_preparation() if org_id is None else None
+    storage = LocalFileConfigStorage(
+        org_id or bound or DEFAULT_ORG_ID, base_dir=base_dir
+    )
+    initial = (
+        storage.get_default_config().model_dump(mode="json")
+        if require_sqlite and bound is None and not Path(storage.config_file).exists()
+        else None
+    )
+    updated = storage.prepare_for_startup(
+        edit=_require_sqlite if require_sqlite else None,
+        initial_document=initial,
+        verify_storage=partial(verify_bound_config_storage, bound) if bound else None,
+    )
+    if bound is not None and default_org_id() != bound:
+        raise LocalInstanceError("The local instance changed during preparation.")
+    return updated

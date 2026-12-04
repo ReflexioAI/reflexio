@@ -134,3 +134,54 @@ def test_manual_window_round_trip_does_not_acquire_automatic_stride_gate(
     assert reloaded.profile_stride_size == 0
     with pytest.raises(ValueError, match="stride_size must be <= window_size"):
         window.require_automatic()
+
+
+def test_omitting_the_selector_does_not_resume_eligibility(configurator):
+    configurator.set_config(
+        configurator.get_config().model_copy(
+            update={
+                "llm_config": LLMConfig(
+                    should_run_model_name=False,
+                    evaluation_model_name="openai/evaluator",
+                )
+            }
+        )
+    )
+
+    candidate = configurator.prepare_config_patch(
+        {"llm_config": {"generation_model_name": "openai/generation"}}
+    )
+    assert candidate.extraction_eligibility_disabled
+    assert candidate.llm_config.evaluation_model_name == "openai/evaluator"
+    assert candidate.llm_config.generation_model_name == "openai/generation"
+    configurator.set_config(candidate)
+    assert configurator.config_storage.load_config().extraction_eligibility_disabled
+    assert not configurator.prepare_config_patch(
+        {"llm_config": {"should_run_model_name": None}}
+    ).extraction_eligibility_disabled
+    cleared = configurator.prepare_config_patch({"llm_config": None})
+    assert cleared.extraction_eligibility_disabled
+    assert cleared.llm_config.evaluation_model_name is None
+    assert cleared.llm_config.generation_model_name is None
+    full = configurator.normalize_config_payload({"storage_config": None})
+    assert full["llm_config"] == {
+        "should_run_model_name": False,
+        "evaluation_model_name": None,
+    }
+    assert configurator.normalize_config_payload(full) == full
+
+    preserved = configurator.normalize_config_payload(
+        {"llm_config": LLMConfig(generation_model_name="openai/edited")}
+    )
+    assert preserved["llm_config"]["should_run_model_name"] is False
+    assert preserved["llm_config"]["generation_model_name"] == "openai/edited"
+    assert preserved["llm_config"]["evaluation_model_name"] == "openai/evaluator"
+    reset = configurator.normalize_config_payload(
+        {
+            "llm_config": LLMConfig(
+                should_run_model_name=None, evaluation_model_name=None
+            )
+        }
+    )
+    assert reset["llm_config"]["should_run_model_name"] is None
+    assert reset["llm_config"]["evaluation_model_name"] is None

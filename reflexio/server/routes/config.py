@@ -8,6 +8,7 @@ from fastapi import (
     Depends,
     HTTPException,
     Request,
+    Response,
     status,
 )
 
@@ -19,6 +20,10 @@ from reflexio.models.api_schema.service_schemas import (
 )
 from reflexio.models.config_schema import (
     Config,
+)
+from reflexio.models.config_wire import (
+    CONFIG_FORMAT_HEADER,
+    ELIGIBILITY_SELECTOR_FORMAT,
 )
 from reflexio.server.api_endpoints import (
     account_api,
@@ -38,6 +43,10 @@ router = APIRouter()
 _RETRIEVAL_EXPERIMENT_FIELDS = frozenset(
     {"retrieval_experiment_config", "retrieval_experiment_history"}
 )
+
+
+def _uses_legacy_eligibility(request: Request) -> bool:
+    return request.headers.get(CONFIG_FORMAT_HEADER) != ELIGIBILITY_SELECTOR_FORMAT
 
 
 def _drop_retired_optimizer_block(payload: dict[str, Any]) -> dict[str, Any]:
@@ -78,27 +87,14 @@ def my_config_endpoint(
     request: Request,
     org_id: str = Depends(default_get_org_id),
 ) -> MyConfigResponse:
-    """Return raw storage credentials for the caller's org.
-
-    Enablement is controlled by two independent opt-ins so the endpoint
-    is closed by default on unauthenticated self-host deployments:
-
-    - ``request.app.state.my_config_enabled`` — set to True by
-      :func:`create_app` when the host wires in a Bearer-auth
-      ``get_org_id`` dependency, so enterprise callers are always
-      authenticated before they reach this route.
-    - ``REFLEXIO_ALLOW_MY_CONFIG=true`` — OS self-host escape hatch.
-
-    If neither is set we return a closed response instead of a 404 so
-    the CLI can display an actionable hint.
-    """
-    app_state_enabled = bool(getattr(request.app.state, "my_config_enabled", False))
-    if not (app_state_enabled or account_api.my_config_allowed()):
+    """Return storage settings for the authenticated organization."""
+    if not getattr(request.app.state, "my_config_enabled", False):
         return MyConfigResponse(
             success=False,
             message=(
-                "GET /api/my_config is disabled. Set "
-                "REFLEXIO_ALLOW_MY_CONFIG=true to enable."
+                "Storage credential export is disabled without an authenticated "
+                "organization resolver. For local SQLite routing, use "
+                "reflexio status whoami."
             ),
         )
     return account_api.my_config(org_id=org_id)
@@ -132,7 +128,9 @@ def set_config(
         preserve_missing=True,
     )
     try:
-        normalized_config = configurator.normalize_config_payload(config)
+        normalized_config = configurator.normalize_config_payload(
+            config, legacy_eligibility=_uses_legacy_eligibility(request)
+        )
         Config.model_validate(normalized_config)
     except ValidationError as exc:
         raise HTTPException(
@@ -212,12 +210,15 @@ def update_config(
         preserve_missing=False,
     )
     existing = existing_config.model_dump(mode="python")
+    legacy_eligibility = _uses_legacy_eligibility(request)
     # Convert ValidationError into 422 so callers passing a partial that
     # would replace a nested extractor object with an incomplete dict (e.g.
     # {"user_playbook_extractor_config": {"aggregation_config": {...}}})
     # get a clean client-error response instead of a 500.
     try:
-        merged_config = configurator.prepare_config_patch(partial)
+        merged_config = configurator.prepare_config_patch(
+            partial, legacy_eligibility=legacy_eligibility
+        )
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -233,11 +234,13 @@ def update_config(
                 "validation_errors": safe_validation_errors(exc.errors()),
             },
         ) from exc
-    partial_uses_only_shared_fields = (
-        partial.keys() <= type(existing_config).model_fields.keys()
-    )
+    shared_fields = set(type(existing_config).model_fields)
+    if legacy_eligibility:
+        shared_fields.add("skip_should_run_check")
+    partial_uses_only_shared_fields = partial.keys() <= shared_fields
     if (
         partial_uses_only_shared_fields
+        and merged_config._legacy_eligibility_write is None
         and merged_config.model_dump(mode="python") == existing
         and getattr(configurator, "requires_durable_config_patch", False) is not True
     ):
@@ -261,6 +264,8 @@ def update_config(
 
 @router.get("/api/get_config")
 def get_config(
+    request: Request,
+    response: Response,
     org_id: str = Depends(default_get_org_id),
 ) -> dict[str, Any]:
     """Get configuration for the organization.
@@ -274,4 +279,7 @@ def get_config(
     # Create Reflexio instance to access the configurator through request_context
     reflexio = reflexio_cache.get_reflexio(org_id=org_id)
 
-    return reflexio.request_context.configurator.get_config_for_response()
+    response.headers["Vary"] = CONFIG_FORMAT_HEADER
+    return reflexio.request_context.configurator.get_config_for_response(
+        legacy_eligibility=_uses_legacy_eligibility(request)
+    )

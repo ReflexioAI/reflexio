@@ -45,6 +45,7 @@ from reflexio.server.auth import DEFAULT_ORG_ID
 from reflexio.server.background_work import (
     report_background_failure,
     report_background_success,
+    report_failure_at_interval,
 )
 from reflexio.server.env_utils import env_str
 from reflexio.server.error_reporting import capture_anomaly
@@ -105,10 +106,16 @@ _CLASS_B_SWEEPS: tuple[tuple[str, int, int], ...] = (
 # provider here at startup so the single OSS-started scheduler sweeps ALL tenant
 # orgs. maybe_start_lineage_gc reads this when no explicit provider is passed.
 # None (OSS default) keeps behavior byte-for-byte identical to before.
-_org_id_provider_hook: Callable[[], list[str]] | None = None
+_org_id_provider_hook: (
+    tuple[Callable[[], list[str]], Callable[[set[str]], set[str]] | None] | None
+) = None
 
 
-def set_org_id_provider(provider: Callable[[], list[str]] | None) -> None:
+def set_org_id_provider(
+    provider: Callable[[], list[str]] | None,
+    *,
+    eligible_continuation_orgs: Callable[[set[str]], set[str]] | None = None,
+) -> None:
     """Register the org-id provider consulted by ``maybe_start_lineage_gc``.
 
     Managed multi-tenant deployments call this at app-construction time so the
@@ -119,9 +126,13 @@ def set_org_id_provider(provider: Callable[[], list[str]] | None) -> None:
     Args:
         provider (Callable[[], list[str]] | None): Callable returning the tenant
             org ids to sweep, or ``None`` to clear.
+        eligible_continuation_orgs: Optional targeted check against the same
+            authoritative roster for organizations with pending evidence work.
     """
     global _org_id_provider_hook  # noqa: PLW0603
-    _org_id_provider_hook = provider
+    _org_id_provider_hook = (
+        (provider, eligible_continuation_orgs) if provider is not None else None
+    )
 
 
 # Injection seam: a deployment with projects registers a per-org project
@@ -293,7 +304,9 @@ class LineageGCScheduler(ThreadedScheduler):
         *,
         request_context_factory: Callable[[str], RequestContext],
         bootstrap_org_id: str,
+        bootstrap_org_id_resolver: Callable[[], str] | None = None,
         org_id_provider: Callable[[], list[str]] | None = None,
+        eligible_continuation_orgs: Callable[[set[str]], set[str]] | None = None,
         leader_gate: LeaderGate | None = None,
         schedule: MaintenanceSchedule | None = None,
     ) -> None:
@@ -308,6 +321,10 @@ class LineageGCScheduler(ThreadedScheduler):
         )
         self.request_context_factory = request_context_factory
         self.bootstrap_org_id = bootstrap_org_id
+        # Re-run at the start of every full tick. The bootstrap org is an
+        # ordinary tenant and can be deleted while the process lives; a value
+        # fixed at startup then fails every later tick until a restart.
+        self._bootstrap_org_id_resolver = bootstrap_org_id_resolver
         # Optional injectable org-id source. When set (managed/multi-tenant mode),
         # it is the authoritative enumeration seam; enterprise supplies a
         # provider that lists tenant orgs via the control-plane repository — the
@@ -315,6 +332,7 @@ class LineageGCScheduler(ThreadedScheduler):
         # raises NotImplementedError on Supabase. When None (OSS default),
         # discovery falls back to storage.list_org_ids() exactly as before.
         self.org_id_provider = org_id_provider
+        self._eligible_continuation_orgs = eligible_continuation_orgs
         # Orgs that timed out on the PREVIOUS tick; a repeat escalates.
         self._prior_timeout_orgs: set[str] = set()
         self._fanout_owner: OrgFanout | None = None
@@ -331,6 +349,10 @@ class LineageGCScheduler(ThreadedScheduler):
         self._worker_generation = threading.local()
         # Consecutive ticks that ended in failure, to bound the fast retry.
         self._consecutive_failed_ticks = 0
+        self._next_full_sweep: float | None = None
+        self._sweep_workers = 1
+        # Charge retries even when the shared fan-out cannot start the work.
+        self._evidence_attempts: dict[tuple[str, str | None], int] = {}
 
     def _on_started(self) -> None:
         logger.info("event=lineage_gc_scheduler_started")
@@ -417,7 +439,7 @@ class LineageGCScheduler(ThreadedScheduler):
 
         Extracted from ``_gc_tick``'s per-org loop body so it can be handed to
         :func:`iterate_orgs_bounded` as the per-org work item; the stop-event
-        check that used to guard the loop iteration now lives in that helper.
+        check lives in that helper.
 
         Args:
             org_id (str): The org to sweep this tick.
@@ -517,8 +539,8 @@ class LineageGCScheduler(ThreadedScheduler):
             #
             # NOT a fallback to one unscoped pass. Under project row-level
             # policies an unscoped sweep matches nothing anyway, so the fallback
-            # would do no work while re-emitting the very unbound-credential
-            # warning this change exists to clear. Skipping says the same thing
+            # would do no work while re-emitting an unbound-credential
+            # warning. Skipping says the same thing
             # honestly. Mirrors the aggregation capability, which skips an org
             # with no project to attribute its work to.
             logger.warning(
@@ -717,10 +739,17 @@ class LineageGCScheduler(ThreadedScheduler):
         # `sweep_retention_caps` absorbs its own errors and emits its own
         # `retention.sweep.failed` anomaly, so there is no generic backstop here.
         result: RetentionSweepResult = sweep_retention_caps(org_id, storage)
+        self._record_evidence_result(org_id, project_id, result.evidence_pending)
         if result.failed:
             self._record_tick_failure()
 
-    def _gc_tick(self, org_ids: list[str], *, max_workers: int = 1) -> None:
+    def _gc_tick(
+        self,
+        org_ids: list[str],
+        *,
+        max_workers: int = 1,
+        sweep_org: Callable[[str], None] | None = None,
+    ) -> None:
         """Run one GC pass across the given org IDs.
 
         Factored out of ``_run_loop`` so tests can exercise it without threads.
@@ -730,13 +759,14 @@ class LineageGCScheduler(ThreadedScheduler):
         Args:
             org_ids (list[str]): Org IDs to process in this tick.
             max_workers (int): Bounded fan-out width (1 = serial).
+            sweep_org: Targeted continuation in place of the full org sweep.
         """
         generation = self._tick_generation
 
         def _sweep_in_generation(org_id: str) -> None:
             self._worker_generation.value = generation
             try:
-                self._sweep_org(org_id)
+                (sweep_org or self._sweep_org)(org_id)
             finally:
                 del self._worker_generation.value
 
@@ -761,9 +791,10 @@ class LineageGCScheduler(ThreadedScheduler):
         # and, for an org that times out on consecutive ticks, the anomaly
         # below. A straggler that later FAILS is kept out of the next tick's
         # state by the generation check in `_record_tick_failure`.
-        for org_id in set(timed_out) & self._prior_timeout_orgs:
-            capture_anomaly("lineage.gc.org_sweep_timeout_repeat", org_id=org_id)
-        self._prior_timeout_orgs = set(timed_out)
+        if sweep_org is None:
+            for org_id in set(timed_out) & self._prior_timeout_orgs:
+                capture_anomaly("lineage.gc.org_sweep_timeout_repeat", org_id=org_id)
+            self._prior_timeout_orgs = set(timed_out)
 
     def _org_fanout_workers(self, bootstrap_ctx: RequestContext) -> int:
         """Resolve the fan-out width: SQLite pins to 1; else env (default 8).
@@ -964,13 +995,132 @@ class LineageGCScheduler(ThreadedScheduler):
         )
         return max(fast, _MIN_POLL_SECONDS)
 
+    def _record_evidence_result(
+        self, org_id: str, project_id: str | None, evidence_pending: bool | None
+    ) -> None:
+        if evidence_pending is None:
+            return
+        generation = getattr(self._worker_generation, "value", None)
+        with self._failure_lock:
+            if generation is not None and generation != self._tick_generation:
+                return
+            key = (org_id, project_id)
+            if evidence_pending:
+                self._evidence_attempts[key] = 0
+            else:
+                self._evidence_attempts.pop(key, None)
+
+    def _continue_evidence_tick(self, pending: dict[str, set[str | None]]) -> None:
+        # Recheck against the current roster before opening tenant storage.
+        # If discovery raises, the bounded retry owns recovery.
+        eligible = set(pending)
+        if self._eligible_continuation_orgs is not None:
+            eligible = self._eligible_continuation_orgs(set(pending))
+        elif self.org_id_provider is not None:
+            eligible = set(self.org_id_provider())
+        for org_id in pending.keys() - eligible:
+            for project_id in pending.pop(org_id):
+                self._record_evidence_result(org_id, project_id, False)
+        self._gc_tick(
+            list(pending),
+            max_workers=self._sweep_workers,
+            sweep_org=lambda org_id: self._continue_evidence(org_id, pending[org_id]),
+        )
+
+    def _continue_evidence(self, org_id: str, projects: set[str | None]) -> None:
+        eligible = set(self._project_ids_for(org_id))
+        # An empty project roster can also represent a failed lookup. Preserve
+        # pending work without writing until the provider confirms eligibility.
+        if not eligible:
+            return
+        for project_id in projects - eligible:
+            self._record_evidence_result(org_id, project_id, False)
+        projects &= eligible
+        if not projects:
+            return
+        try:
+            ctx = self.request_context_factory(org_id)
+        except Exception as exc:
+            logger.warning(
+                "event=lineage_gc_retrieval_evidence_context_failed org_id=%s",
+                org_id,
+                exc_info=exc,
+            )
+            return
+        if ctx.storage is None:
+            for project_id in projects:
+                self._record_evidence_result(org_id, project_id, False)
+            return
+        for project_id in projects:
+            scope = (
+                None
+                if project_id is None
+                else WorkScope(org_id=org_id, project_id=project_id)
+            )
+            try:
+                with bind_work_scope(scope):
+                    result = sweep_retention_caps(
+                        org_id, ctx.storage, evidence_only=True
+                    )
+            except WorkScopeError:
+                logger.exception(
+                    "event=lineage_gc_scope_failed org_id=%s project_id=%s",
+                    org_id,
+                    project_id,
+                )
+                continue
+            self._record_evidence_result(org_id, project_id, result.evidence_pending)
+
+    def _evidence_wait(self, until_full: float) -> float:
+        with self._failure_lock:
+            if any(
+                attempts < _MAX_CONSECUTIVE_FAST_RETRIES
+                for attempts in self._evidence_attempts.values()
+            ):
+                return min(until_full, _FAILED_TICK_RETRY_SECONDS)
+        return until_full
+
     def _run_once(self) -> float:
+        full_due = self._next_full_sweep
+        pending: dict[str, set[str | None]] = {}
         with self._failure_lock:
             self._tick_generation += 1
             self._tick_had_failure = False
+            if full_due is not None and time.monotonic() < full_due:
+                for key, attempts in self._evidence_attempts.items():
+                    if attempts < _MAX_CONSECUTIVE_FAST_RETRIES:
+                        org_id, project_id = key
+                        pending.setdefault(org_id, set()).add(project_id)
+                        self._evidence_attempts[key] = attempts + 1
+            else:
+                self._evidence_attempts.update(
+                    dict.fromkeys(self._evidence_attempts, 0)
+                )
+        if pending and full_due is not None:
+            try:
+                self._continue_evidence_tick(pending)
+            except Exception as exc:
+                until_full = max(0.0, full_due - time.monotonic())
+                wait = self._evidence_wait(until_full)
+                report_failure_at_interval(
+                    logger,
+                    "lineage_gc_retrieval_evidence_tick_failed",
+                    exc,
+                    scope="lineage-gc-retrieval-evidence-tick",
+                    interval_seconds=wait if wait < until_full else None,
+                )
+                return wait
+            report_background_success("lineage-gc-retrieval-evidence-tick")
+            return self._evidence_wait(max(0.0, full_due - time.monotonic()))
         self._run_always_global_sweeps()
         poll_interval = self._schedule.interval_seconds
         try:
+            if self._bootstrap_org_id_resolver is not None:
+                # The resolver answers DEFAULT_ORG_ID when its lookup fails or
+                # finds no org; keep the last real org rather than dropping it.
+                resolved = self._bootstrap_org_id_resolver()
+                if resolved != DEFAULT_ORG_ID:
+                    self.bootstrap_org_id = resolved
             if (
                 self.bootstrap_org_id == DEFAULT_ORG_ID
                 and self.org_id_provider is not None
@@ -986,7 +1136,8 @@ class LineageGCScheduler(ThreadedScheduler):
             bootstrap_ctx = self.request_context_factory(self.bootstrap_org_id)
             cfg = bootstrap_ctx.configurator.get_config()
             org_ids = self._discover_org_ids(bootstrap_ctx)
-            self._gc_tick(org_ids, max_workers=self._org_fanout_workers(bootstrap_ctx))
+            self._sweep_workers = self._org_fanout_workers(bootstrap_ctx)
+            self._gc_tick(org_ids, max_workers=self._sweep_workers)
             self._run_global_sweeps(cfg)
         except Exception as exc:
             report_background_failure(
@@ -995,13 +1146,16 @@ class LineageGCScheduler(ThreadedScheduler):
             self._record_tick_failure()
         else:
             report_background_success("lineage-gc-tick")
-        return self._next_interval(poll_interval)
+        full_wait = self._next_interval(poll_interval)
+        self._next_full_sweep = time.monotonic() + full_wait
+        return self._evidence_wait(full_wait)
 
 
 def maybe_start_lineage_gc(
     request_context_factory: Callable[[str], RequestContext],
     *,
     bootstrap_org_id: str,
+    bootstrap_org_id_resolver: Callable[[], str] | None = None,
     org_id_provider: Callable[[], list[str]] | None = None,
     leader_gate: LeaderGate | None = None,
 ) -> LineageGCScheduler | None:
@@ -1040,6 +1194,10 @@ def maybe_start_lineage_gc(
     Args:
         request_context_factory: Builds an org-scoped :class:`RequestContext`.
         bootstrap_org_id: Org used to read config and seed cross-org discovery.
+        bootstrap_org_id_resolver: Optional source of the bootstrap org, re-run
+            at the start of every full tick so a deleted bootstrap org is
+            replaced instead of failing every tick until restart. When
+            ``None``, ``bootstrap_org_id`` is used for the process lifetime.
         org_id_provider: Optional tenant-enumerating org-id source. When ``None``
             (OSS default), falls back to the module-level provider hook set via
             :func:`set_org_id_provider`; when both are ``None`` discovery uses
@@ -1053,8 +1211,10 @@ def maybe_start_lineage_gc(
         condition holds (see the startup criteria above).
     """
     schedule = _maintenance_schedule_hook or MaintenanceSchedule.from_env()
-    effective_org_id_provider = (
-        org_id_provider if org_id_provider is not None else _org_id_provider_hook
+    effective_org_id_provider, eligible_continuation_orgs = (
+        (org_id_provider, None)
+        if org_id_provider is not None
+        else _org_id_provider_hook or (None, None)
     )
 
     # Registered sweeps carry their own per-org gates, so they must start the
@@ -1158,7 +1318,9 @@ def maybe_start_lineage_gc(
     scheduler = LineageGCScheduler(
         request_context_factory=request_context_factory,
         bootstrap_org_id=bootstrap_org_id,
+        bootstrap_org_id_resolver=bootstrap_org_id_resolver,
         org_id_provider=effective_org_id_provider,
+        eligible_continuation_orgs=eligible_continuation_orgs,
         leader_gate=leader_gate,
         schedule=schedule,
     )

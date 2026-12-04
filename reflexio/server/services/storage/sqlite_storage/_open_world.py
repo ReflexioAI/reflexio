@@ -51,12 +51,13 @@ from reflexio.server.services.offline_tuner.exposure_receipts import (
 )
 from reflexio.server.services.offline_tuner.open_world_records import (
     EVIDENCE_REATTEMPT_COOLDOWN_SECONDS,
-    EVIDENCE_REATTEMPT_LOOKBACK_SECONDS,
     EVIDENCE_REATTEMPT_PREFIX,
     MAX_SAME_DAY_SWEEP_ATTEMPTS,
     NEVER_ATTEMPTED_EPOCH,
+    OPEN_WORLD_EVIDENCE_OPTIMIZER_KIND,
     RATE_LIMIT_RETRY_COOLDOWN_SECONDS,
     RETRY_ELIGIBLE_OUTCOME,
+    InFlightAttemptRow,
     SweepProgressRecord,
     SweepQueueEntry,
 )
@@ -429,6 +430,29 @@ _EXPOSURE_IN_WINDOW = """(
     AND COALESCE({e}.exposed_at, {e}.ingested_at) >= :day_start - :window_seconds
 )"""
 
+# The attempt the tuner is running right now, if any. The JOB row, not the
+# progress row: a progress row reads ``attempt_frozen`` until the paid half
+# overwrites it, which never happens if that process dies, while a job's lease
+# is renewed through the attempt and lapses on its own after a crash.
+_IN_FLIGHT_ATTEMPT_SQL = """
+SELECT job_id, target_id AS user_playbook_id, created_at AS started_at
+FROM playbook_optimization_jobs
+WHERE optimizer_kind = :optimizer_kind
+  AND target_kind = 'user_playbook'
+  AND status IN ('pending', 'running')
+  AND lease_expires_at IS NOT NULL
+  AND lease_expires_at > :now
+ORDER BY created_at DESC, job_id DESC
+LIMIT 1
+"""
+
+_RECENT_PROGRESS_SQL = """
+SELECT user_playbook_id, progress_day, outcome, job_id, attempted_at
+FROM open_world_sweep_progress
+ORDER BY attempted_at DESC, user_playbook_id DESC
+LIMIT :limit
+"""
+
 _QUEUE_SQL = f"""
 WITH candidates AS (
     SELECT playbooks.user_playbook_id
@@ -452,18 +476,25 @@ spent AS MATERIALIZED (
       AND substr(progress.outcome, 1, length(:evidence_prefix)) = :evidence_prefix
       AND progress.attempt_count < :attempt_cap
 ),
--- Sessions with activity since the earliest such attempt. A request counts as
--- of created_at + lookback: until then its session may still have been
--- waiting on the judge when the attempt ran.
+-- Inactivity starts at the last request for the user/session. Restrict the
+-- scan to requests that can affect an attempt under this delay.
+latest_requests AS MATERIALIZED (
+    SELECT later.session_id, later.user_id, max(unixepoch(later.created_at)) AS last_request_at
+    FROM requests AS later
+    WHERE unixepoch(later.created_at)
+          > (SELECT min(spent.attempted_at) FROM spent) - :lookback
+    GROUP BY later.session_id, later.user_id
+),
 active AS MATERIALIZED (
     SELECT activity.session_id, activity.user_id,
            max(activity.at_epoch) AS last_epoch
     FROM (
-        SELECT later.session_id, later.user_id,
-               unixepoch(later.created_at) + :lookback AS at_epoch
-        FROM requests AS later
-        WHERE unixepoch(later.created_at)
-              > (SELECT min(spent.attempted_at) FROM spent) - :lookback
+        SELECT latest.session_id, latest.user_id,
+               CASE WHEN latest.last_request_at + :lookback <= :now
+                    THEN latest.last_request_at + :lookback
+                    ELSE latest.last_request_at
+               END AS at_epoch
+        FROM latest_requests AS latest
         UNION ALL
         SELECT outcome.session_id, outcome.user_id, outcome.created_at
         FROM session_outcomes AS outcome
@@ -716,6 +747,10 @@ class SQLiteOpenWorldMixin:
             ``NEVER_ATTEMPTED_EPOCH``), then oldest last attempt first, ties by
             id.
         """
+        from reflexio.server.services.agent_success_evaluation.scheduler import (
+            GROUP_EVALUATION_DELAY_SECONDS,
+        )
+
         now, today = _clock_reading(self._sweep_progress_clock)
         params = {
             "now": now,
@@ -729,7 +764,7 @@ class SQLiteOpenWorldMixin:
             "attempt_cap": MAX_SAME_DAY_SWEEP_ATTEMPTS,
             "rate_limit_cooldown": RATE_LIMIT_RETRY_COOLDOWN_SECONDS,
             "evidence_cooldown": EVIDENCE_REATTEMPT_COOLDOWN_SECONDS,
-            "lookback": EVIDENCE_REATTEMPT_LOOKBACK_SECONDS,
+            "lookback": GROUP_EVALUATION_DELAY_SECONDS,
         }
         with self._lock:
             rows = self.conn.execute(_QUEUE_SQL, params).fetchall()
@@ -741,6 +776,63 @@ class SQLiteOpenWorldMixin:
                     if row["last_attempted_at"] is None
                     else int(row["last_attempted_at"])
                 ),
+            )
+            for row in rows
+        )
+
+    @SQLiteStorageBase.handle_exceptions
+    def load_in_flight_open_world_attempt(
+        self, *, now: int
+    ) -> InFlightAttemptRow | None:
+        """The open-world attempt holding a live lease right now, if any.
+
+        Args:
+            now (int): Unix seconds the lease expiry is compared against.
+
+        Returns:
+            InFlightAttemptRow | None: The newest pending or running attempt
+            whose lease outlives ``now``; ``None`` when nothing is in flight.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                _IN_FLIGHT_ATTEMPT_SQL,
+                {
+                    "optimizer_kind": OPEN_WORLD_EVIDENCE_OPTIMIZER_KIND,
+                    "now": int(now),
+                },
+            ).fetchone()
+        if row is None:
+            return None
+        return InFlightAttemptRow(
+            job_id=int(row["job_id"]),
+            user_playbook_id=int(row["user_playbook_id"]),
+            started_at=int(row["started_at"]),
+        )
+
+    @SQLiteStorageBase.handle_exceptions
+    def list_open_world_sweep_progress(
+        self, *, limit: int
+    ) -> tuple[SweepProgressRecord, ...]:
+        """The most recent sweep progress records, newest first.
+
+        Args:
+            limit (int): Ceiling on rows returned; values below 1 read as 1.
+
+        Returns:
+            tuple[SweepProgressRecord, ...]: Ordered by ``attempted_at``
+            descending, ties by playbook id descending.
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                _RECENT_PROGRESS_SQL, {"limit": max(int(limit), 1)}
+            ).fetchall()
+        return tuple(
+            SweepProgressRecord(
+                user_playbook_id=int(row["user_playbook_id"]),
+                progress_day=str(row["progress_day"]),
+                outcome=str(row["outcome"]),
+                job_id=None if row["job_id"] is None else int(row["job_id"]),
+                attempted_at=int(row["attempted_at"]),
             )
             for row in rows
         )

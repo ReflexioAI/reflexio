@@ -189,3 +189,60 @@ def test_configuration_hold_keeps_other_users_progressing_after_worker_restart(
     )
     _drain_once(restarted, storage)
     assert storage.extraction_status("u", "bad-policy")["status"] == "done"
+
+
+def test_a_replayed_saved_failure_parks_on_first_replay_and_rearms(
+    pipeline, monkeypatch, caplog
+):
+    """A saved method failure replays without a model call, so it parks at once.
+
+    The first failure is the window's own (a charged retry); the next attempt
+    replays it, which no further attempt could change. It parks then, with the
+    ordinary retry-exhausted hold and re-arm, rather than spending the rest of
+    the ceiling on identical replays.
+    """
+    from reflexio.server.services.playbook.procedural.models import ContractError
+    from reflexio.server.services.playbook.procedural.transport import (
+        retained_failure,
+    )
+
+    engine, worker, client = pipeline
+    assert client.post("/api/publish_interaction", json=payload("replayed")).json()[
+        "success"
+    ]
+    storage = engine.get_storage()
+    calls: list[int] = []
+
+    def gate(*_args: object) -> bool:
+        calls.append(1)
+        if len(calls) == 1:
+            raise ContractError("invalid declaration")
+        raise retained_failure("ContractError", "invalid declaration")
+
+    monkeypatch.setattr(ProfileGenerationService, "_should_run_before_extraction", gate)
+    with caplog.at_level(logging.WARNING, logger=worker_module.__name__):
+        for _ in range(5):
+            _drain_once(worker, storage)
+
+    assert len(calls) == 2
+    cursor = _cursor(storage)
+    assert cursor["attempts"] == 2
+    assert cursor["retry_at"] == float("inf")
+    assert cursor["last_error"].startswith(
+        f"{RETRY_EXHAUSTED_PREFIX}RetainedContractError@"
+    )
+    assert storage.extraction_status("u", "replayed") == {
+        "status": "failed",
+        "reason": "retry_exhausted",
+    }
+    parked = [r for r in caplog.records if "parked on a replayed" in r.getMessage()]
+    assert len(parked) == 1 and parked[0].levelno == logging.ERROR
+
+    receipt = plan_input_budget_recovery(storage, cursor["window_id"])
+    assert receipt["recoverable"] and receipt["hold"] == "retry_exhausted"
+    apply_input_budget_recovery(storage, receipt)
+    monkeypatch.setattr(
+        ProfileGenerationService, "_should_run_before_extraction", lambda *_: False
+    )
+    _drain_once(worker, storage)
+    assert storage.extraction_status("u", "replayed")["status"] == "done"

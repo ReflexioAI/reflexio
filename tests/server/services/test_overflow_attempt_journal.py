@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from reflexio.lib._base import create_generation_litellm_client
+from reflexio.server.llm import token_accounting
 from reflexio.server.llm._litellm_types import (
     LiteLLMConfig,
     ModelProvenance,
@@ -56,6 +57,22 @@ USAGE = {
 }
 
 
+def _predecessor_accepts_usage(usage):
+    """The attempt-usage rule of every release before reasoning was recorded.
+
+    Frozen from ``validate_extraction_overflow_manifest`` at 5bb9558c, where the
+    exact key set came from the then four-field ``RunTokenTotals``. Frozen here
+    rather than imported, because the live class now has a fifth field. An
+    image with this rule is what resumes a window mid-rollout or after a
+    rollback, so a record it refuses must not be written while it can run.
+    """
+    return usage is None or (
+        isinstance(usage, dict)
+        and set(usage) == set(USAGE)
+        and all(type(value) is int and value >= 0 for value in usage.values())
+    )
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [("version", True), ("version", 1.0), ("attempt_limit", 128.0)],
@@ -78,6 +95,10 @@ def test_protocol_header_requires_integer_literals(field, value):
         [{**UNKNOWN, "usage": {"prompt_tokens": 10}}],
         [{**UNKNOWN, "usage": {**USAGE, "prompt_tokens": True}}],
         [{**UNKNOWN, "usage": {**USAGE, "completion_tokens": -1}}],
+        [{**UNKNOWN, "usage": {**USAGE, "reasoning_tokens": None}}],
+        [{**UNKNOWN, "usage": {**USAGE, "reasoning_tokens": True}}],
+        [{**UNKNOWN, "usage": {**USAGE, "reasoning_tokens": -1}}],
+        [{**UNKNOWN, "usage": {**USAGE, "invented_tokens": 1}}],
         [{**UNKNOWN, "model_provenance": {"model_name": 42}}],
         [{**UNKNOWN, "model_provenance": {"model": "invented"}}],
         [{**UNKNOWN, "id": str(index)} for index in range(129)],
@@ -207,6 +228,103 @@ def test_actual_client_guard_rechecks_locked_journal_and_preserves_unknown_usage
             assert coordinator.token_totals.prompt_tokens == 10
             assert coordinator.token_totals.completion_tokens == 2
         assert storage.count_all_profiles() == 0
+
+
+@pytest.mark.parametrize(
+    ("persist", "completion_details", "expected_usage"),
+    [
+        # MiniMax-M3 reports the hidden-reasoning share of the output.
+        (True, {"reasoning_tokens": 2}, {**USAGE, "reasoning_tokens": 2}),
+        # A provider that reports no count records none -- never a 0.
+        (True, None, USAGE),
+        (True, {"reasoning_tokens": None}, USAGE),
+        # Until the compatibility floor is lifted, a previous image must be
+        # able to resume this journal, so the record keeps four fields.
+        (False, {"reasoning_tokens": 2}, USAGE),
+    ],
+)
+def test_attempt_usage_records_reasoning_only_when_reported(
+    journal_pipeline, monkeypatch, persist, completion_details, expected_usage
+):
+    """Each journaled attempt keeps the provider's reasoning count, if any.
+
+    The journal starts with an attempt saved before reasoning was recorded, so
+    the same run also proves old four-field records still load and sum.
+    """
+    monkeypatch.setattr(token_accounting, "PERSIST_REASONING_TOKENS", persist)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-no-provider")
+    monkeypatch.setenv("MOCK_LLM_RESPONSE", "false")
+    old = {"id": "old", "usage": USAGE, "model_provenance": None}
+    storage, window, token = _overflow_coordinator(journal_pipeline, attempts=[old])
+    with owned_user_work_context(storage, window.user_id, token, 300):
+        parent = storage.get_agent_run(f"window:{window.window_id}")
+        assert parent is not None
+        parent = adopt_agent_run_for_execution(storage, parent)
+        coordinator = OverflowCoordinator(
+            storage,
+            window,
+            token,
+            parent.generation_request_snapshot["overflow"],
+            source_digest="captured-source",
+            context_limits={"gpt-4o": 128000},
+        )
+        coordinator.saved_run = parent
+        assert coordinator.token_totals.reasoning_tokens is None
+        client = LiteLLMClient(
+            LiteLLMConfig(model="gpt-4o", max_tokens=1024, fallback_models=[])
+        )
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+        if completion_details is not None:
+            usage.completion_tokens_details = SimpleNamespace(**completion_details)
+        response = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"profiles":[]}', tool_calls=None, refusal=None
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+            usage=usage,
+            model="gpt-4o",
+            _hidden_params={"custom_llm_provider": "openai"},
+        )
+        monkeypatch.setattr(
+            client, "_completion_with_hard_timeout", Mock(return_value=response)
+        )
+        with coordinator.provider_scope():
+            client.generate_chat_response_with_provenance(
+                messages=[{"role": "user", "content": "Verified original source"}],
+                response_format=StructuredProfilesOutput,
+            )
+        after = storage.get_agent_run(parent.id)
+        assert after is not None
+        manifest = after.generation_request_snapshot["overflow"]
+        assert manifest["attempts"][0] == old
+        assert manifest["attempts"][1]["usage"] == expected_usage
+        # Under the compatibility floor a previous image can resume this
+        # journal; only lifting the floor writes what it would refuse.
+        recorded = manifest["attempts"][1]["usage"]
+        assert _predecessor_accepts_usage(recorded) is (
+            "reasoning_tokens" not in recorded
+        )
+        if not persist:
+            assert all(
+                _predecessor_accepts_usage(a["usage"]) for a in manifest["attempts"]
+            )
+        # The saved journal, old and new attempts together, reloads and sums.
+        assert validate_extraction_overflow_manifest(manifest) is manifest
+        reloaded = OverflowCoordinator(
+            storage,
+            window,
+            token,
+            manifest,
+            source_digest="captured-source",
+            context_limits={"gpt-4o": 128000},
+        )
+        totals = reloaded.token_totals
+        assert (totals.prompt_tokens, totals.completion_tokens) == (20, 4)
+        assert totals.reasoning_tokens == expected_usage.get("reasoning_tokens")
 
 
 @pytest.mark.parametrize(

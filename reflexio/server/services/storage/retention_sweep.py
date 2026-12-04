@@ -1,19 +1,18 @@
 """Row-count retention caps, swept on the shared lineage GC scheduler.
 
-This body used to run on the publish request thread, two lines before the
-generation service's own clock started. It probes every registered retention
-target -- 17 today -- each one a serialised remote round trip, so one unlucky
-publish per throttle window paid for all of them and reported a fast request.
-Measured at 968ms on idle staging: 52% of that publish.
+It stays off the publish request thread. It probes every registered retention
+target, each one a serialised remote round trip, so on the request path one
+unlucky publish per throttle window would pay for all of them while the
+generation service's own clock reported a fast request. Measured at 968ms on
+idle staging: 52% of that publish.
 
-It now runs once per project per lineage-GC tick, and sizes every target in
+It runs once per project per lineage-GC tick, and sizes every target in
 ONE ``RetentionMixin.probe_retention_targets`` call before the per-target loop.
 On a remote backend that is a catalog read plus at most one batched count, not
-two to three round trips per target: an empty, never-analyzed org used to pay
-for 17 exact counts one by one, ~23 s per project, all of it overhead. The
-decisions are the per-target ones -- a delete still rests on an exact count, and
-after any delete the remaining targets are probed one at a time, as they always
-were, because a cascade may have shrunk them (``user_playbooks`` ->
+two to three round trips per target: exact counts one by one cost an empty,
+never-analyzed org ~23 s per project, all of it overhead. The decisions are
+the per-target ones -- a delete still rests on an exact count, and after any
+delete the remaining targets are probed one at a time, because a cascade may have shrunk them (``user_playbooks`` ->
 ``agent_playbook_source_user_playbooks``).
 
 The probe is a snapshot taken at the start of the pass, and a snapshot is only
@@ -31,7 +30,7 @@ It is the same shape as, and narrower than, the residual the estimate already
 carries -- a burst of 20% of the cap inside the statistics flush delay, the
 documented limit of a ``reltuples``-based ``estimate_retention_target_rows``.
 Closing it entirely means counting every target at its own turn, which is the
-cost this change exists to remove.
+cost the batched probe exists to avoid.
 
 Two properties are
 load-bearing and easy to lose:
@@ -71,6 +70,7 @@ from reflexio.server.services.storage.retention import (
     DEFAULT_RETENTION_POLICY,
     FAIL_SAFE_RETENTION_POLICY,
     RETENTION_TARGETS_BY_NAME,
+    RETRIEVAL_LOG_FALLBACK,
     RetentionPolicy,
     delete_count_for_retention,
     get_row_retention_limits,
@@ -152,21 +152,24 @@ class RetentionSweepResult:
             But EVERY target failing is a different animal -- that is the shape a
             backend-wide transient takes, and absorbing it target by target would
             hand the scheduler a clean-looking tick.
+        evidence_pending: True when there is a saved cursor to resume, False
+            when the scan finished or is unavailable, None when unconfirmed.
     """
 
     deleted: int
     failed: bool = False
+    evidence_pending: bool | None = None
 
 
 #: Minimum gap between embedded-library sweeps for one org.
 #:
 #: The library has NO background scheduler -- `maybe_start_lineage_gc` is called
 #: only from the FastAPI lifespan -- so an embedded/SQLite user who publishes
-#: through `Reflexio.publish_interaction` would otherwise get no row caps at all
-#: once the sweep left the server's request path. Sweeping there is correct and
-#: cheap: the cost this change removed was a REMOTE round trip per target, and
-#: the embedded case is typically a local file. The throttle keeps it from
-#: running on every single publish, exactly as the request path used to.
+#: through `Reflexio.publish_interaction` would otherwise get no row caps at all,
+#: because the sweep is not on the server's request path. Sweeping there is
+#: correct and cheap: the cost that matters is a REMOTE round trip per target,
+#: and the embedded case is typically a local file. The throttle keeps it from
+#: running on every single publish.
 LIBRARY_SWEEP_MIN_INTERVAL_SECONDS = 300.0
 
 _library_last_sweep: dict[str, float] = {}
@@ -220,12 +223,15 @@ def maybe_sweep_retention_caps_for_library(
     return sweep_retention_caps(org_id, storage)
 
 
-def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepResult:
+def sweep_retention_caps(
+    org_id: str, storage: BaseStorage, *, evidence_only: bool = False
+) -> RetentionSweepResult:
     """Enforce row-count caps for the project bound on this thread.
 
     Args:
         org_id (str): Org being swept, for lease scope and anomaly attribution.
         storage (BaseStorage): The org's app-role storage.
+        evidence_only: Continue an unfinished scan without revisiting caps or expiry.
 
     Returns:
         RetentionSweepResult: Rows deleted, and whether the pass could not
@@ -252,6 +258,8 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
     # kept out of the slow-sweep measure, which exists to catch slow probes.
     age_seconds = 0.0
     age_failed = False
+    evidence_failed = False
+    evidence_pending: bool | None = None
     try:
         project_id = current_project_id()
 
@@ -274,10 +282,18 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
             )
             return RetentionSweepResult(0, failed=True)
 
-        policy = _resolve_policy(org_id, project_id)
-        limits = _effective_limits(policy)
-        if not limits and policy.age_days is None:
-            return RetentionSweepResult(0)
+        policy = (
+            DEFAULT_RETENTION_POLICY
+            if evidence_only
+            else _resolve_policy(org_id, project_id)
+        )
+        limits = {} if evidence_only else _effective_limits(policy)
+        reclaim_evidence = getattr(
+            type(storage), "reclaim_orphaned_retrieval_logs", None
+        )
+        evidence_pending = None if callable(reclaim_evidence) else False
+        if not limits and policy.age_days is None and evidence_pending is False:
+            return RetentionSweepResult(0, evidence_pending=False)
 
         mgr = OperationStateManager(
             storage,  # type: ignore[reportArgumentType]
@@ -292,6 +308,30 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
                 age_deleted, age_failed = _age_pass(org_id, project_id, storage, policy)
                 deleted_total += age_deleted
                 age_seconds = time.monotonic() - age_started
+            if callable(reclaim_evidence):
+                reclaimed: tuple[int, bool | None] | None = (0, None)
+                try:
+                    reclaimed = reclaim_evidence(storage, limit=AGE_ROWS_PER_TARGET)
+                except Exception:  # noqa: BLE001 - keep other retention work independent
+                    evidence_failed = True
+                    capture_anomaly(
+                        "retention.retrieval_evidence.failed",
+                        org_id=org_id,
+                        project_id=project_id or UNBOUND_PROJECT_TAG,
+                    )
+                    logger.exception("Failed to reclaim orphaned retrieval evidence")
+                # Only an explicitly unavailable rollout dependency falls
+                # back. A failed active scan must never evict live evidence.
+                if reclaimed is not None:
+                    limits.pop(RETRIEVAL_LOG_FALLBACK.name, None)
+                    deleted, evidence_pending = reclaimed
+                    deleted_total += deleted
+                else:
+                    evidence_pending = False
+            if evidence_only:
+                return RetentionSweepResult(
+                    deleted_total, evidence_failed, evidence_pending
+                )
             approaching_before = _load_approaching(storage, org_id, project_id)
             approaching_now: set[str] = set()
             probe_started = time.monotonic()
@@ -360,7 +400,9 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
             error_type=type(exc).__name__,
         )
         logger.exception("event=retention_sweep_failed org_id=%s", org_id)
-        return RetentionSweepResult(deleted_total, failed=True)
+        return RetentionSweepResult(
+            deleted_total, failed=True, evidence_pending=evidence_pending
+        )
 
     elapsed = time.monotonic() - started - age_seconds
     if elapsed > SLOW_SWEEP_SECONDS:
@@ -380,11 +422,13 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
     # table is isolated and usually permanent, but a backend-wide transient
     # (the PGRST002 that prompted the retry cadence) lands on all of them and
     # would otherwise be absorbed target by target into a clean-looking tick.
-    if age_failed:
+    if age_failed or evidence_failed:
         # Every age target raised or was blocked: the shape a backend-wide or
         # archive-wide transient takes. Report it so the scheduler takes its
         # bounded fast retry rather than waiting a full poll interval.
-        return RetentionSweepResult(deleted_total, failed=True)
+        return RetentionSweepResult(
+            deleted_total, failed=True, evidence_pending=evidence_pending
+        )
     if targets_failed and targets_failed == len(limits):
         capture_anomaly(
             "retention.sweep.all_targets_failed",
@@ -392,8 +436,10 @@ def sweep_retention_caps(org_id: str, storage: BaseStorage) -> RetentionSweepRes
             project_id=project_id or UNBOUND_PROJECT_TAG,
             targets=targets_failed,
         )
-        return RetentionSweepResult(deleted_total, failed=True)
-    return RetentionSweepResult(deleted_total)
+        return RetentionSweepResult(
+            deleted_total, failed=True, evidence_pending=evidence_pending
+        )
+    return RetentionSweepResult(deleted_total, evidence_pending=evidence_pending)
 
 
 def _resolve_policy(org_id: str, project_id: str | None) -> RetentionPolicy:

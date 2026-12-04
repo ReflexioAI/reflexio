@@ -5,6 +5,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 
 from reflexio.server.llm._litellm_types import (
     CompletionResult,
@@ -152,7 +153,31 @@ def _client(responses: list[CompletionResult]) -> tuple[StageClient, MagicMock]:
 
     def complete(**kwargs: Any) -> CompletionResult:
         kwargs["provider_request_guard"]({}, 240, (kwargs["model"],), False)
-        return next(pending)
+        response = next(pending)
+        if kwargs["model"] == "minimax/MiniMax-M3.1-Flash":
+            assert isinstance(response.value, ToolCallingChatResponse)
+            assert response.value.tool_calls is not None
+            members = [
+                {
+                    "id": item["id"],
+                    "name": item["function"]["name"],
+                    "arguments": json.loads(item["function"]["arguments"]),
+                }
+                for item in response.value.tool_calls
+            ]
+            if members[-1]["name"] != "finish_batch":
+                members.append(
+                    {
+                        "id": "done",
+                        "name": "finish_batch",
+                        "arguments": {
+                            "status": "complete",
+                            "reason": "Complete declarations.",
+                        },
+                    }
+                )
+            return _response(_call("return_procedural_batch", {"calls": members}))
+        return response
 
     native.generate_chat_response_with_provenance.side_effect = complete
     return StageClient(native, "minimax/MiniMax-M3"), native
@@ -226,7 +251,7 @@ def test_complete_selected_pipeline_uses_three_calls_and_exact_full_result() -> 
         and requests[1]["reasoning_effort"] == "low"
         and "reasoning_effort" not in requests[2]
     )
-    compiler_body = json.loads(requests[1]["messages"][1]["content"])
+    compiler_body = yaml.safe_load(requests[1]["messages"][1]["content"])
     assert compiler_body["source_observations"] == [
         {
             "topic": "Source-linked learning",
@@ -238,7 +263,7 @@ def test_complete_selected_pipeline_uses_three_calls_and_exact_full_result() -> 
         "Reader's untrusted proposed answer."
         not in requests[1]["messages"][1]["content"]
     )
-    review_body = json.loads(requests[2]["messages"][1]["content"])
+    review_body = yaml.safe_load(requests[2]["messages"][1]["content"])
     assert (
         review_body["result_review_units"][0]["resulting_record"]
         == receipt["rendered"]["W0"]
@@ -312,12 +337,29 @@ def test_malformed_json_repairs_complete_batch_and_preserves_bad_delivery() -> N
     ]
 
 
-@pytest.mark.parametrize("finish", ["length", "stop"])
-def test_truncated_or_plain_stop_is_terminal_not_repair(finish: str) -> None:
-    client, native = _client([_response(_finish(), finish=finish)])
+def test_plain_stop_is_terminal_not_repair() -> None:
+    client, native = _client([_response(_finish(), finish="stop")])
     with pytest.raises(ContractError, match="complete terminal"):
         _ask_source(client)
     assert native.generate_chat_response_with_provenance.call_count == 1
+
+
+def test_truncation_is_an_output_cutoff_not_a_method_failure_or_repair() -> None:
+    from reflexio.server.services.playbook.procedural.transport import (
+        ProceduralOutputTruncatedError,
+    )
+
+    client, native = _client(
+        [_response(_finish(), finish="length"), _response(_finish(), finish="length")]
+    )
+    with pytest.raises(ProceduralOutputTruncatedError) as raised:
+        _ask_source(client)
+    assert not isinstance(raised.value, ContractError)
+    # MiniMax-M3: one thinking-off resend of the same messages, no repair turn.
+    first, resend = native.generate_chat_response_with_provenance.call_args_list
+    assert "extra_body" not in first.kwargs
+    assert resend.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert resend.kwargs["messages"] == first.kwargs["messages"]
 
 
 def test_explicit_incomplete_overrides_bad_prior_declaration_without_reroll() -> None:
@@ -351,7 +393,12 @@ def test_six_call_operation_bound_does_not_allow_a_seventh_stage() -> None:
     client, native = _client([_response(_finish()) for _ in range(6)])
     for _ in range(6):
         assert _ask_source(client) == []
-    with pytest.raises(ContractError, match="allowance exhausted"):
+    from reflexio.server.services.playbook.procedural.transport import (
+        ProceduralAllowanceExhaustedError,
+    )
+
+    # A capacity hold, not a model-contract outcome the journal would retain.
+    with pytest.raises(ProceduralAllowanceExhaustedError, match="allowance exhausted"):
         _ask_source(client)
     assert client.calls == client.physical_calls == 6
     assert native.generate_chat_response_with_provenance.call_count == 6

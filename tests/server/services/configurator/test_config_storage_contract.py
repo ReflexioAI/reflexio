@@ -373,11 +373,13 @@ def test_invalid_recognized_policy_preserves_file_and_blocks_cli_fallback(
 
 
 def test_saved_retired_optimizer_block_loads_without_rewrite(tmp_path):
+    from reflexio.config_file import FILE_FORMAT_VERSION
+
     storage = LocalFileConfigStorage(org_id="quality-policy", base_dir=str(tmp_path))
     path = Path(storage.config_file)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "_reflexio_config_file": {"version": 16},
+        "_reflexio_config_file": {"version": FILE_FORMAT_VERSION},
         "storage_config": None,
         "playbook_optimizer_config": {
             "enabled": True,

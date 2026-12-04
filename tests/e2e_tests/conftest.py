@@ -18,6 +18,7 @@ from reflexio.models.config_schema import (
     SINGLETON_USER_PLAYBOOK_NAME,
     AgentSuccessConfig,
     Config,
+    LLMConfig,
     PlaybookAggregatorConfig,
     PlaybookConfig,
     ProfileExtractorConfig,
@@ -57,7 +58,7 @@ _CUSTOMER_SUPPORT_WINDOW_SIZE = 10
 # reason that has nothing to do with what it covers. A stride of 1 means one
 # extraction pass per publish call, which is what these tests assume.
 #
-# ``skip_should_run_check=True`` is pinned alongside it for the same reason. It
+# A disabled eligibility model is pinned alongside it for the same reason. It
 # is the OTHER gate that can suppress extraction: a real LLM decides whether a
 # batch is worth extracting, and on the small batches these tests publish it
 # says no often enough to be a coin flip ("Pre-extraction check returned False
@@ -175,7 +176,7 @@ def reflexio_instance(
     config = Config(
         storage_config=sqlite_storage_config,
         agent_context_prompt="this is a sales agent",
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         profile_window_size=_CUSTOMER_SUPPORT_WINDOW_SIZE,
         playbook_window_size=_CUSTOMER_SUPPORT_WINDOW_SIZE,
         profile_stride_size=_E2E_STRIDE_SIZE,
@@ -234,7 +235,7 @@ def reflexio_instance_profile_only(
     config = Config(
         profile_stride_size=_E2E_STRIDE_SIZE,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         storage_config=sqlite_storage_config,
         agent_context_prompt="this is a sales agent",
         profile_window_size=_CUSTOMER_SUPPORT_WINDOW_SIZE,
@@ -273,7 +274,7 @@ def reflexio_instance_lifestyle_profile(
         agent_context_prompt="this is a personal assistant that learns about the user over time",
         profile_stride_size=_E2E_STRIDE_SIZE,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         profile_extractor_config=ProfileExtractorConfig.model_validate(
             {
                 "extractor_name": "lifestyle_extractor",
@@ -343,7 +344,7 @@ def reflexio_instance_playbook_only(
         agent_context_prompt="this is a sales agent",
         profile_stride_size=_E2E_STRIDE_SIZE,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         user_playbook_extractor_config=PlaybookConfig.model_validate(
             {
                 "extractor_name": "test_playbook",
@@ -371,7 +372,7 @@ def reflexio_instance_agent_success_only(
     config = Config(
         profile_stride_size=_E2E_STRIDE_SIZE,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         storage_config=sqlite_storage_config,
         agent_context_prompt="this is a sales agent",
         agent_success_config=AgentSuccessConfig.model_validate(
@@ -524,7 +525,7 @@ def reflexio_instance_playbook_source_filtering(
     config = Config(
         profile_stride_size=_E2E_STRIDE_SIZE,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         storage_config=sqlite_storage_config,
         agent_context_prompt="this is a sales agent",
         # Single playbook extractor, only enabled for the "api" source. The
@@ -566,7 +567,7 @@ def reflexio_instance_manual_profile(
     config = Config(
         profile_stride_size=0,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         storage_config=sqlite_storage_config,
         agent_context_prompt="this is a sales agent",
         profile_window_size=10,
@@ -609,7 +610,7 @@ def reflexio_instance_manual_playbook(
     config = Config(
         profile_stride_size=_E2E_STRIDE_SIZE,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         storage_config=sqlite_storage_config,
         agent_context_prompt="this is a sales agent",
         profile_window_size=10,
@@ -650,7 +651,7 @@ def reflexio_instance_multiple_profile_extractors(
     config = Config(
         profile_stride_size=_E2E_STRIDE_SIZE,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         storage_config=sqlite_storage_config,
         agent_context_prompt="this is a sales agent",
         profile_window_size=20,
@@ -693,7 +694,7 @@ def reflexio_instance_multiple_playbook_extractors(
     config = Config(
         profile_stride_size=_E2E_STRIDE_SIZE,
         playbook_stride_size=_E2E_STRIDE_SIZE,
-        skip_should_run_check=True,
+        llm_config=LLMConfig(should_run_model_name=False),
         storage_config=sqlite_storage_config,
         agent_context_prompt="this is a sales agent",
         profile_window_size=20,

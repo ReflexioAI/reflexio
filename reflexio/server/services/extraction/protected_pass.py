@@ -9,7 +9,6 @@ from typing import Any
 import tiktoken
 from pydantic import BaseModel, ValidationError
 
-from reflexio.server.llm._litellm_types import LiteLLMClientError
 from reflexio.server.llm.input_budget import (
     InputBudgetExceededError,
     extraction_provider_guard,
@@ -191,11 +190,22 @@ def _selection_validator(
     return validate
 
 
+class EvidenceCorrectionUnansweredError(RuntimeError):
+    """The one evidence correction was not answered with an evaluated reply."""
+
+
 @contextmanager
 def evidence_selection_repair_scope(
     validator: Callable[[BaseModel], list[str]],
 ) -> Iterator[Callable[[BaseModel], list[str]]]:
-    """Allow one capacity correction, then hold without fallback or retry spend."""
+    """Allow one capacity correction, then stop without spending fallback calls.
+
+    Only an evaluated correction that is still too large is a capacity overrun
+    (the validator raises it), which skips the window. A correction that never
+    produced an evaluated reply -- the provider failed, refused or answered
+    unparsably, or the ladder moved on to a fallback -- proves nothing about
+    capacity: it stays an ordinary failure, retried as usual.
+    """
     previous_guard = extraction_provider_guard.get()
     calls = 0
     capacity_error: InputBudgetExceededError | None = None
@@ -208,7 +218,9 @@ def evidence_selection_repair_scope(
     ) -> None:
         nonlocal calls
         if capacity_error is not None and calls >= 2:
-            raise capacity_error
+            raise EvidenceCorrectionUnansweredError(
+                "Evidence correction produced no evaluated reply"
+            )
         if previous_guard is not None:
             previous_guard(params, hard_timeout, ladder, structured)
         calls += 1
@@ -231,10 +243,6 @@ def evidence_selection_repair_scope(
     token = extraction_provider_guard.set(guard)
     try:
         yield validate
-    except LiteLLMClientError as error:
-        if capacity_error is not None:
-            raise capacity_error from error
-        raise
     finally:
         extraction_provider_guard.reset(token)
 

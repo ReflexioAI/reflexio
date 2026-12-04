@@ -7,9 +7,13 @@ drop-a-method tripwire for the playbook decomposition.
 
 from __future__ import annotations
 
+from reflexio.server.services.local_offline_tuner.runner import (
+    OpenWorldTunerStatusReads,
+)
 from reflexio.server.services.offline_tuner.open_world_port import (
     OpenWorldStoragePort,
 )
+from reflexio.server.services.offline_tuner.profile.store import ProfileTuningStore
 from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
 from reflexio.server.services.storage.storage_base import BaseStorage
 
@@ -79,7 +83,11 @@ def test_sqlite_surface_matches_base_abc() -> None:
     # Open-world port members SQLite implements. The port is a Protocol, not
     # part of the ABC, so its members are derived from it rather than listed.
     port_members = _public_methods(OpenWorldStoragePort) - base_methods
-    allowed = _ALLOWED_EXTRAS | port_members
+    # The local tuner's status reads: a separate Protocol, derived the same way.
+    status_members = _public_methods(OpenWorldTunerStatusReads) - base_methods
+    # The profile tuner store: another Protocol, derived the same way.
+    profile_tuning_members = _public_methods(ProfileTuningStore) - base_methods
+    allowed = _ALLOWED_EXTRAS | port_members | status_members | profile_tuning_members
 
     # Membership guard: fail if a retention-allowlisted method is dropped from
     # SQLiteStorage (the subtraction check below stays green in that case).

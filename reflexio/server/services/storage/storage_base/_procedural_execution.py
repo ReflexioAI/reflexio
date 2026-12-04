@@ -8,6 +8,11 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
 from reflexio.server.llm._litellm_types import ExtractionInputIntegrityError
+from reflexio.server.llm.token_accounting import (
+    REASONING_TOKENS,
+    USAGE_RECORD_FIELDS,
+    is_usage_record,
+)
 from reflexio.server.work_scope import current_project_id
 
 from ._agent_run import AgentRunRecord
@@ -51,23 +56,18 @@ class ProceduralExecutionStore:
                 "Invalid procedural execution checkpoint"
             )
         usage = requested.get("observed_usage")
-        fields = {
-            "prompt_tokens",
-            "completion_tokens",
-            "cache_read_input_tokens",
-            "cache_write_input_tokens",
-        }
-        if usage is not None and (
-            not isinstance(usage, dict)
-            or set(usage) != fields
-            or any(type(value) is not int or value < 0 for value in usage.values())
-        ):
+        # ``reasoning_tokens`` is optional, so checkpoints saved before it was
+        # recorded (and usage no provider reported it for) stay valid.
+        if usage is not None and not is_usage_record(usage):
             raise ExtractionInputIntegrityError("Invalid procedural observed usage")
         previous = deepcopy(expected)
         earlier_usage = previous.get("observed_usage") if previous is not None else None
+        monotonic = [*USAGE_RECORD_FIELDS]
+        if earlier_usage is not None and REASONING_TOKENS in earlier_usage:
+            monotonic.append(REASONING_TOKENS)
         if earlier_usage is not None and (
             usage is None
-            or any(usage[field] < earlier_usage[field] for field in fields)
+            or any(usage.get(field, -1) < earlier_usage[field] for field in monotonic)
         ):
             raise ExtractionInputIntegrityError(
                 "Procedural observed usage cannot decrease"

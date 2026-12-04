@@ -33,7 +33,6 @@ from reflexio.models.config_schema import (
     RetrievalExperimentRecord,
     StorageConfigSQLite,
 )
-from reflexio.server.rate_limit import limiter
 from reflexio.server.route_inventory import api_route_contexts
 from reflexio.server.services.configurator.base_configurator import BaseConfigurator
 from reflexio.server.services.configurator.config_storage import (
@@ -71,11 +70,9 @@ class TestPublishInteraction:
     @staticmethod
     def _publish_payload():
         # Every key inside interaction_data_list must be a real InteractionData
-        # field. This fixture previously sent user_message/agent_message/
-        # interaction_type -- none of which exist on the model -- so it posted
-        # an interaction that bound to nothing and stored content=''. It still
-        # asserted 200, which is exactly the silent failure this suite now
-        # guards against.
+        # field. Keys the model lacks (e.g. user_message/agent_message/
+        # interaction_type) bind to nothing, so the interaction carries no
+        # content -- the silent failure this suite guards against.
         return {
             "user_id": "user-1",
             "session_id": "sess-1",
@@ -88,9 +85,9 @@ class TestPublishInteraction:
     def test_sync_publish_returns_200(self, client, patched_reflexio):
         """``wait_for_response=true`` waits for coverage, then reports it.
 
-        The publish limiter no longer wraps this call: the route owns admission
+        The publish limiter does not wrap this call: the route owns admission
         capacity itself (``acquire_ingestion``) and the ingest always runs with
-        ``use_publish_limiter=False``. What ``wait_for_response`` now buys the
+        ``use_publish_limiter=False``. What ``wait_for_response`` buys the
         caller is the coverage wait, so that is what this asserts.
         """
         mock_response = PublishUserInteractionResponse(
@@ -175,8 +172,8 @@ class TestPublishInteraction:
         This is the regression that matters most: the async path returns 200
         "queued" before the publisher runs, and discards the publisher's result,
         so a rejection there is invisible to the caller. Validating on the
-        request model is what makes this path fail loudly. Previously this
-        returned 200 and silently stored rows with content=''.
+        request model is what makes this path fail loudly instead of returning
+        200 and storing rows with content=''.
         """
         payload = self._publish_payload()
         payload["interaction_data_list"] = [{"role": "User"}]
@@ -202,16 +199,11 @@ class TestPublishInteraction:
     def test_publish_rejection_reaches_the_caller(self, client, patched_reflexio):
         """A rejected publish is reported to the caller, not just logged.
 
-        Replaces ``test_background_publish_rejection_is_logged``. That test
-        guarded a real hazard in the old design: the async path answered 200
-        "queued" *before* the publisher ran and discarded its return value, so a
-        server-side ERROR log was the only evidence a rejection ever produced,
-        and the log deliberately withheld the unbounded ``str(e)`` reason.
-
-        There is no background hand-off left to lose the result in — the route
-        awaits admission and returns the publisher's own response — so the
-        stronger property now holds and is asserted directly: the caller sees
-        the rejection. The reason is the publisher's own ``message``, which
+        A path that answered 200 "queued" *before* the publisher ran and
+        discarded its return value would leave a server-side ERROR log as the
+        only evidence of a rejection. The route instead awaits admission and
+        returns the publisher's own response, so the caller sees the
+        rejection. The reason is the publisher's own ``message``, which
         travels in the response body to the caller who submitted it rather than
         into a shared multi-tenant log stream.
         """
@@ -491,8 +483,8 @@ class TestPublishInteraction:
     ):
         """A worker that hits the deadline before committing admitted nothing.
 
-        It used to fold into a 200 ``success=False`` body logged at ERROR. It is
-        the capacity refusal above, reached one step later, so it must carry the
+        It must not fold into a 200 ``success=False`` body logged at ERROR. It
+        is the capacity refusal above, reached one step later, so it must carry the
         same reason -- not the 504, whose meaning is "admission may have
         happened" -- and must hand its ingestion slot back.
         """
@@ -741,7 +733,8 @@ class TestSetConfigRoute:
                 **payload,
                 "retrieval_experiment_config": None,
                 "retrieval_experiment_history": [],
-            }
+            },
+            legacy_eligibility=True,
         )
         mock_reflexio.set_config.assert_called_once_with(normalized)
         assert mock_reflexio.set_config.call_args.args[0] is normalized
@@ -752,7 +745,7 @@ class TestSetConfigRoute:
         current = Config(storage_config=StorageConfigSQLite())
         configurator = mock_reflexio.request_context.configurator
         configurator.get_config.return_value = current
-        configurator.normalize_config_payload.side_effect = lambda payload: payload
+        configurator.normalize_config_payload.side_effect = lambda payload, **_: payload
         mock_reflexio.set_config.return_value = SetConfigResponse(
             success=True, msg="Configuration set successfully"
         )
@@ -775,7 +768,7 @@ class TestSetConfigRoute:
         configurator.get_config.return_value = Config(
             storage_config=StorageConfigSQLite()
         )
-        configurator.normalize_config_payload.side_effect = lambda payload: payload
+        configurator.normalize_config_payload.side_effect = lambda payload, **_: payload
 
         response = client.post(
             "/api/set_config",
@@ -808,7 +801,9 @@ class TestSetConfigRoute:
         )
         configurator = mock_reflexio.request_context.configurator
         configurator.get_config.return_value = existing
-        configurator.normalize_config_payload.side_effect = Config.model_validate
+        configurator.normalize_config_payload.side_effect = lambda payload, **_: (
+            Config.model_validate(payload)
+        )
         mock_reflexio.set_config.return_value = SetConfigResponse(
             success=True, msg="Configuration set successfully"
         )
@@ -884,6 +879,73 @@ class TestSetConfigRoute:
         saved = Config.model_validate(mock_reflexio.set_config.call_args.args[0])
         assert saved.llm_config is None
 
+    @pytest.mark.parametrize("model_fields", [{}, {"llm_config": None}])
+    @pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "selector"])
+    def test_full_write_uses_the_defaults_of_its_wire_format(
+        self, client, patched_reflexio, mock_reflexio, tmp_path, model_fields, legacy
+    ):
+        from reflexio.models.config_wire import (
+            CONFIG_FORMAT_HEADER,
+            ELIGIBILITY_SELECTOR_FORMAT,
+        )
+
+        existing = Config(
+            storage_config=StorageConfigSQLite(),
+            llm_config=LLMConfig(should_run_model_name=False),
+        )
+        _wire_real_configurator(mock_reflexio, existing, tmp_path)
+        configurator = mock_reflexio.request_context.configurator
+        response = client.post(
+            "/api/set_config",
+            json={"storage_config": {}, **model_fields},
+            headers={}
+            if legacy
+            else {CONFIG_FORMAT_HEADER: ELIGIBILITY_SELECTOR_FORMAT},
+        )
+        assert response.status_code == 200, response.text
+        [request] = mock_reflexio.set_config.call_args.args
+        saved = configurator.normalize_typed_config_payload(
+            Config.model_validate(request)
+        )
+        assert saved.extraction_eligibility_disabled is not legacy
+        if legacy:
+            assert saved.llm_config is None
+            revised = saved.model_copy(
+                update={"llm_config": {"generation_model_name": "openai/generator"}}
+            )
+            normalized = configurator.normalize_typed_config_payload(revised)
+            assert normalized.extraction_eligibility_disabled
+            assert normalized.llm_config.generation_model_name == "openai/generator"
+
+    def test_legacy_explicit_switch_and_null_model_block_clear_other_roles(
+        self, client, patched_reflexio, mock_reflexio, tmp_path
+    ):
+        existing = Config(
+            storage_config=StorageConfigSQLite(),
+            llm_config=LLMConfig(
+                should_run_model_name="openai/original",
+                generation_model_name="openai/generator",
+                evaluation_model_name="anthropic/evaluator",
+            ),
+        )
+        _wire_real_configurator(mock_reflexio, existing, tmp_path)
+
+        response = client.post(
+            "/api/set_config",
+            json={
+                "storage_config": {},
+                "skip_should_run_check": True,
+                "llm_config": None,
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        saved = Config.model_validate(mock_reflexio.set_config.call_args.args[0])
+        assert saved.extraction_eligibility_disabled
+        assert saved.llm_config is not None
+        assert saved.llm_config.evaluation_model_name is None
+        assert saved.llm_config.generation_model_name is None
+
 
 class TestUpdateConfigRoute:
     """Tests for POST /api/update_config (PATCH-style partial update).
@@ -892,10 +954,6 @@ class TestUpdateConfigRoute:
     payload over it, and delegates to the active configurator before shared
     Pydantic validation. Storage validation lives in ``reflexio.set_config``.
     """
-
-    @pytest.fixture(autouse=True)
-    def _reset_rate_limit(self) -> None:
-        limiter.reset()
 
     @staticmethod
     def _existing_config() -> Config:
@@ -910,11 +968,11 @@ class TestUpdateConfigRoute:
         configurator = MagicMock()
         configurator.get_config.return_value = existing
         configurator.get_org_config.return_value = existing
-        configurator.normalize_config_payload.side_effect = lambda payload: payload
-        configurator.prepare_config_patch.side_effect = lambda partial: (
+        configurator.normalize_config_payload.side_effect = lambda payload, **_: payload
+        configurator.prepare_config_patch.side_effect = lambda partial, **kwargs: (
             Config.model_validate(
                 configurator.normalize_config_payload(
-                    {**existing.model_dump(mode="python"), **partial}
+                    {**existing.model_dump(mode="python"), **partial}, **kwargs
                 )
             )
         )
@@ -948,7 +1006,7 @@ class TestUpdateConfigRoute:
         assert merged.storage_config == existing.storage_config
         configurator = mock_reflexio.request_context.configurator
         configurator.prepare_config_patch.assert_called_once_with(
-            {"profile_window_size": 25}
+            {"profile_window_size": 25}, legacy_eligibility=True
         )
 
         # Cache invalidated on success.
@@ -1000,7 +1058,7 @@ class TestUpdateConfigRoute:
     def test_retired_shadow_patch_is_rejected_without_writing(
         self, client, patched_reflexio, mock_reflexio
     ):
-        """API writes reject retired names; only explicit upgrades drop them (#747).
+        """API writes reject retired names; only explicit upgrades drop them.
 
         The whole patch is refused, so its canonical half is not applied and
         the live customization is neither saved over nor invalidated.
@@ -1011,8 +1069,8 @@ class TestUpdateConfigRoute:
         self._wire_mock(mock_reflexio, existing)
         configurator = mock_reflexio.request_context.configurator
         # Exercise the shared production merge rather than the mock's copy of it.
-        configurator.prepare_config_patch.side_effect = lambda partial: (
-            BaseConfigurator.prepare_config_patch(configurator, partial)
+        configurator.prepare_config_patch.side_effect = lambda partial, **kwargs: (
+            BaseConfigurator.prepare_config_patch(configurator, partial, **kwargs)
         )
 
         with patch(
@@ -1088,6 +1146,22 @@ class TestUpdateConfigRoute:
         }
         mock_reflexio.set_config.assert_not_called()
         mock_invalidate.assert_not_called()
+
+    def test_legacy_default_patch_preserves_an_absent_model_block(
+        self, client, patched_reflexio, mock_reflexio, tmp_path
+    ):
+        existing = self._existing_config()
+        assert existing.llm_config is None
+        _wire_real_configurator(mock_reflexio, existing, tmp_path)
+        configurator = mock_reflexio.request_context.configurator
+
+        response = client.post(
+            "/api/update_config", json={"skip_should_run_check": False}
+        )
+
+        assert response.json() == {"success": True, "msg": "Configuration unchanged"}
+        assert configurator.get_org_config().llm_config is None
+        mock_reflexio.set_config.assert_not_called()
 
     def test_managed_patch_matching_cache_is_persisted(
         self, client, patched_reflexio, mock_reflexio

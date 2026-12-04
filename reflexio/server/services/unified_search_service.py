@@ -14,12 +14,20 @@ import logging
 import os
 import threading
 import time
-from collections import OrderedDict
+from array import array
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
+from itertools import count
+from math import inf
+from struct import calcsize
+from sys import getsizeof
 from typing import TYPE_CHECKING, Any, cast
+
+from cachetools import TLRUCache
 
 from reflexio.models.api_schema.retriever_schema import (
     ConversationTurn,
@@ -45,8 +53,12 @@ from reflexio.server import search_runtime
 from reflexio.server.llm.embedding_policy import is_multilingual_e5_model
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.llm.rerank.common import reranker_enabled
+from reflexio.server.operation_limiter import available_memory_for_optional_work
 from reflexio.server.prompt.prompt_manager import PromptManager
 from reflexio.server.services.embedding_text import resolve_retrieval_threshold
+from reflexio.server.services.offline_tuner.profile.records import (
+    PROVISIONAL_PROFILE_FEATURE,
+)
 from reflexio.server.services.pre_retrieval import QueryReformulator
 from reflexio.server.services.profile.attention import (
     candidate_attention,
@@ -159,13 +171,34 @@ _ENTITY_ID_ATTRS = {
 _EMBEDDING_CACHE_TTL_SECONDS = max(
     0, int(os.getenv("REFLEXIO_QUERY_EMBEDDING_CACHE_TTL_SECONDS", "300") or "300")
 )
-_EMBEDDING_CACHE_MAX_SIZE = max(
-    1, int(os.getenv("REFLEXIO_QUERY_EMBEDDING_CACHE_MAX_SIZE", "1024") or "1024")
-)
+
+
+_QueryVectorKey = tuple[object, str, int, bytes]
+
+
+@dataclass(frozen=True, slots=True)
+class _QueryVector:
+    payload: bytes
+    expires_at: float
+    retained_bytes: int
+
+
+_QUERY_VECTOR_OVERHEAD = getsizeof(_QueryVector(b"", 0, 0)) + getsizeof(b"")
+_VECTOR_VALUE_BYTES = calcsize("d")
+# Amortize pressure reads on traffic that does not admit a vector. Admissions
+# already take a fresh sample and do not rely on the periodic check.
+_QUERY_CACHE_PRESSURE_CHECK_SECONDS = 1.0
+_embedding_cache_next_pressure_check = 0.0
+_embedding_cache_check_running = False
+_embedding_cache_observations = count(1)
+_embedding_cache_applied_observation = 0
 _embedding_cache_lock = threading.Lock()
-_embedding_cache: OrderedDict[
-    tuple[object, str, int, bytes, str], tuple[float, list[float]]
-] = OrderedDict()
+_embedding_cache: TLRUCache[_QueryVectorKey, _QueryVector] = TLRUCache(
+    maxsize=inf,
+    ttu=lambda _key, entry, _now: entry.expires_at,
+    timer=lambda: time.monotonic(),
+    getsizeof=lambda entry: entry.retained_bytes,
+)
 
 
 def run_unified_search(
@@ -377,7 +410,7 @@ def _run_unified_search(
 
     # PARTIAL failure: the profiles arm failed while a requested playbook arm
     # answered. Serve what we have, but say so, rather than letting a storage
-    # outage read as "this user has no profile" (the pooled-connection incident).
+    # outage read as "this user has no profile".
     profiles_degraded = profiles is None
     if profiles_degraded:
         logger.warning(
@@ -1220,8 +1253,7 @@ def _run_phase_b_single_rpc(
         search_runtime.increment("retrieval.compatibility_fallbacks")
         return None
 
-    future = _submit_with_current_context(
-        _SEARCH_FANOUT_EXECUTOR.submit,
+    run = partial(
         unified_hybrid_search,
         query=query,
         query_embedding=embedding,
@@ -1238,8 +1270,29 @@ def _run_phase_b_single_rpc(
         include_agent_playbooks="agent_playbooks" in entity_types,
         include_user_playbooks="user_playbooks" in entity_types,
     )
+    scope = search_runtime.current()
+    bounded = getattr(type(storage), "_can_run_bounded_combined_search", None)
+    inline = (
+        scope is not None
+        and scope.deadline is not None
+        and bounded is not None
+        and bounded(storage)
+    )
+    future = (
+        None
+        if inline
+        else _submit_with_current_context(_SEARCH_FANOUT_EXECUTOR.submit, run)
+    )
     try:
-        profiles, agent_playbooks, user_playbooks = search_runtime.result(future)
+        if future is None:
+            search_runtime.checkpoint()
+            profiles, agent_playbooks, user_playbooks = cast(
+                tuple[list[Any], list[Any], list[Any]],
+                contextvars.copy_context().run(run),
+            )
+            search_runtime.checkpoint()
+        else:
+            profiles, agent_playbooks, user_playbooks = search_runtime.result(future)
     except FuturesTimeoutError:
         raise
     except Exception as exc:
@@ -1419,11 +1472,36 @@ def _unwrap_items(items: list[Any]) -> list[Any]:
 
 
 def _entity_key(kind: str, item: Any) -> EntityKey | None:
-    """Return the session-dedup key for a (possibly score-wrapped) item."""
-    raw_id = getattr(_unwrap_item(item), _ENTITY_ID_ATTRS[kind], None)
+    """Return the session-dedup key for a (possibly score-wrapped) item.
+
+    A provisional profile (a pending correction served under its
+    predecessor's ``profile_id``) is keyed under its own kind by its proposal
+    and that ``profile_id``. A session already shown the predecessor is shown
+    the corrected text once, the same proposal is not shown twice, no
+    canonical profile ID can collide with it, and a marker on one profile can
+    never suppress another.
+    """
+    entity = _unwrap_item(item)
+    raw_id = getattr(entity, _ENTITY_ID_ATTRS[kind], None)
     if raw_id in (None, "", 0):
         return None
+    if kind == "profile" and (proposal_id := _provisional_proposal_id(entity)):
+        return ("profile_correction", f"{proposal_id}:{raw_id}")
     return (kind, str(raw_id))
+
+
+def _provisional_proposal_id(profile: Any) -> str | None:
+    """The proposal a served profile's provisional marker names, if any."""
+    features = getattr(profile, "custom_features", None)
+    marker = (
+        features.get(PROVISIONAL_PROFILE_FEATURE)
+        if isinstance(features, dict)
+        else None
+    )
+    if not isinstance(marker, dict) or marker.get("status") != "provisional":
+        return None
+    proposal_id = marker.get("proposal_id")
+    return str(proposal_id) if proposal_id else None
 
 
 def _drop_seen_items(
@@ -1515,43 +1593,119 @@ def _suppress_source_user_playbooks(
     return filtered
 
 
+def _observe_query_cache_budget() -> tuple[int, int]:
+    """Order the observation before reading host memory outside the cache lock."""
+    with _embedding_cache_lock:
+        observation = next(_embedding_cache_observations)
+    return observation, available_memory_for_optional_work() or 0
+
+
+def _apply_query_cache_budget(observation: int, remaining: int) -> bool:
+    """Trim to a new budget while holding the cache lock."""
+    global _embedding_cache_applied_observation
+
+    if observation <= _embedding_cache_applied_observation:
+        return False
+    _embedding_cache_applied_observation = observation
+    while _embedding_cache.currsize > remaining:
+        _embedding_cache.popitem()
+    return True
+
+
+def _check_query_cache_pressure() -> None:
+    global _embedding_cache_check_running
+
+    try:
+        observation, room = _observe_query_cache_budget()
+        with _embedding_cache_lock, _embedding_cache.timer:
+            _apply_query_cache_budget(observation, room)
+    finally:
+        with _embedding_cache_lock:
+            _embedding_cache_check_running = False
+
+
+def _schedule_query_cache_pressure_check() -> None:
+    """Schedule at most one optional pressure read without waiting on the request."""
+    global _embedding_cache_next_pressure_check, _embedding_cache_check_running
+
+    if time.monotonic() < _embedding_cache_next_pressure_check:
+        return
+    with _embedding_cache_lock, _embedding_cache.timer as now:
+        if (
+            _embedding_cache_check_running
+            or now < _embedding_cache_next_pressure_check
+            or not _embedding_cache
+        ):
+            return
+        _embedding_cache_check_running = True
+        _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
+
+    try:
+        threading.Thread(
+            target=_check_query_cache_pressure,
+            name="reflexio-query-cache-pressure",
+            daemon=True,
+        ).start()
+    except RuntimeError:
+        with _embedding_cache_lock:
+            _embedding_cache_check_running = False
+        logger.debug(
+            "Could not schedule optional query cache pressure check", exc_info=True
+        )
+
+
 def _get_cached_query_embedding(
     storage: BaseStorage,
     query: str,
 ) -> list[float]:
     """Return a cached query embedding when available."""
-    model_name = storage.embedding_model_name
-    dimensions = int(getattr(storage, "embedding_dimensions", 0) or 0)
+    global _embedding_cache_next_pressure_check
+
+    if _EMBEDDING_CACHE_TTL_SECONDS == 0:
+        return storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
+
     input_digest = hashlib.sha256(
         query.encode("utf-8", errors="surrogatepass")
     ).digest()
-    now = time.monotonic()
-    with _embedding_cache_lock:
-        # A model name is not a provider/tenant identity, and distinct raw
-        # inputs need not encode alike. The token never retains storage.
-        key = (
-            storage._query_embedding_cache_identity,
-            model_name,
-            dimensions,
-            input_digest,
-            "query",
-        )
-        if _EMBEDDING_CACHE_TTL_SECONDS > 0:
-            cached = _embedding_cache.get(key)
-            if cached is not None:
-                created_at, value = cached
-                if now - created_at <= _EMBEDDING_CACHE_TTL_SECONDS:
-                    _embedding_cache.move_to_end(key)
-                    return list(value)
-                del _embedding_cache[key]
+    # A model name is not a provider or tenant identity. Keep the exact query
+    # digest and the owner's token, which does not retain the store.
+    key = (
+        storage._query_embedding_cache_identity,
+        storage.embedding_model_name,
+        int(getattr(storage, "embedding_dimensions", 0) or 0),
+        input_digest,
+    )
+    expires_at = time.monotonic() + _EMBEDDING_CACHE_TTL_SECONDS
+    with _embedding_cache_lock, _embedding_cache.timer as now:
+        _embedding_cache.expire()
+        cached = _embedding_cache.get(key)
+        pressure_check_due = now >= _embedding_cache_next_pressure_check
+    if cached is not None:
+        if pressure_check_due:
+            _schedule_query_cache_pressure_check()
+        return list(memoryview(cached.payload).cast("d"))
 
     embedding = storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
-    if _EMBEDDING_CACHE_TTL_SECONDS > 0 and embedding:
-        with _embedding_cache_lock:
-            _embedding_cache[key] = (now, list(embedding))
-            _embedding_cache.move_to_end(key)
-            while len(_embedding_cache) > _EMBEDDING_CACHE_MAX_SIZE:
-                _embedding_cache.popitem(last=False)
+    if not embedding:
+        _schedule_query_cache_pressure_check()
+        return embedding
+
+    observation, room = _observe_query_cache_budget()
+    cost = (
+        _QUERY_VECTOR_OVERHEAD
+        + getsizeof(key)
+        + getsizeof(input_digest)
+        + len(embedding) * _VECTOR_VALUE_BYTES
+    )
+    with _embedding_cache_lock, _embedding_cache.timer as now:
+        keep = cost <= room and now < expires_at and key not in _embedding_cache
+        if not _apply_query_cache_budget(observation, room - cost if keep else room):
+            return embedding
+        _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
+        if keep:
+            _embedding_cache[key] = _QueryVector(
+                array("d", embedding).tobytes(), expires_at, cost
+            )
     return embedding
 
 
@@ -1633,8 +1787,8 @@ def _search_profiles_via_storage(
 
     Returns ``None`` -- not ``[]`` -- when the search FAILED, so a storage
     outage is distinguishable from "this user genuinely has no matching
-    profile". Collapsing the two is what let a dead pooled connection surface
-    to an agent as an empty, successful answer (the pooled-connection incident).
+    profile". Collapsing the two lets a dead pooled connection surface to an
+    agent as an empty, successful answer.
 
     Args:
         storage (BaseStorage): Storage instance
@@ -1766,7 +1920,7 @@ class UnifiedSearchService:
 
     Wraps :func:`run_unified_search` so the dispatcher factory can return an
     object whose ``__class__.__name__`` can be inspected uniformly alongside
-    the agentic search service (Phase 4).
+    the agentic search service.
 
     Args:
         llm_client (LiteLLMClient): Configured LLM client.

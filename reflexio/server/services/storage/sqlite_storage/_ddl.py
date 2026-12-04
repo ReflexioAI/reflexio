@@ -9,9 +9,8 @@ from reflexio.models.api_schema.service_schemas import (
 
 logger = logging.getLogger(__name__)
 
-# Literals Phase 7 retired. The rebuild's trigger asks TWO questions, not one:
-# "is every required literal present?" (the expand direction, which was all it
-# ever asked) AND "is any retired literal still present?" (the contract
+# Retired literals. The rebuild's trigger asks TWO questions, not one:
+# "is every required literal present?" (the expand direction) AND "is any retired literal still present?" (the contract
 # direction). Without the second, an existing database whose table_sql still
 # holds every SURVIVING literal satisfies the first and returns early -- the
 # rebuild never runs and the permissive CHECK survives forever.
@@ -110,6 +109,20 @@ PUBLICATION_RESULTS_DDL = """CREATE TABLE IF NOT EXISTS user_playbook_publicatio
     FOREIGN KEY (job_id) REFERENCES playbook_optimization_jobs(job_id)
         ON DELETE CASCADE
 );"""
+
+
+#: Job-id indexes ``(name, table)`` for the publication tables whose keys lead
+#: with ``optimizer_kind``: the job-graph cascade looks rows up by ``job_id``.
+PUBLICATION_JOB_ID_INDEXES: tuple[tuple[str, str], ...] = (
+    ("idx_upp_claims_job", "user_playbook_publication_claims"),
+    ("idx_upp_staging_job", "user_playbook_publication_staging"),
+    ("idx_upp_results_job", "user_playbook_publication_results"),
+)
+
+
+def publication_job_id_index_ddl(name: str, table: str) -> str:
+    """The statement creating one publication job-id index."""
+    return f"CREATE INDEX IF NOT EXISTS {name} ON {table}(job_id)"
 
 
 # ---------------------------------------------------------------------------

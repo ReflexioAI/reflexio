@@ -4,6 +4,10 @@ Integration tests for polarity emission by the classic playbook extractor.
 These tests verify the end-to-end wording flow from LLM response through
 ``PlaybookExtractor.run()`` to the produced ``UserPlaybook`` objects:
 
+The classic extractor is the single-call structured contract that serves
+expert/visual input, overflow windows and retained older windows; ordinary text
+otherwise routes to the procedural engine, so the module pins that contract.
+
 * Neutral / routine-success windows produce no playbook.
 * Failure-evidence windows with avoidance wording and rationale produce at
   least one playbook whose content starts with a negative/avoidance prefix
@@ -50,6 +54,23 @@ _NEGATIVE_PREFIXES = ("Avoid", "Do not", "Don't", "Never")
 # ===============================
 # Fixtures
 # ===============================
+
+
+@pytest.fixture(autouse=True)
+def classic_single_call_contract(monkeypatch):
+    """Route ``run()`` to the classic single-call contract these tests assert.
+
+    Ordinary text goes to the procedural engine by default; the single-call
+    ``StructuredPlaybookList`` contract still serves expert/visual input,
+    overflow windows and retained older windows. Polarity, rationale and
+    evidence handling are properties of that contract, so pin it here while
+    keeping ``run()`` (interaction collection and outcome wiring) under test.
+    """
+    monkeypatch.setattr(
+        PlaybookExtractor,
+        "extract_playbook_entries",
+        PlaybookExtractor._extract_retained_or_special_entries,
+    )
 
 
 @pytest.fixture

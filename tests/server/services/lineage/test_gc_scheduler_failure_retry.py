@@ -10,6 +10,7 @@ persistent outage there would need days of consecutive failures to page.
 import ast
 import inspect
 import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from reflexio.models.config_schema import LineageGCConfig
 from reflexio.server.services.lineage import gc_scheduler
 from reflexio.server.services.lineage.gc_scheduler import LineageGCScheduler
+from reflexio.server.services.storage.retention_sweep import RetentionSweepResult
 
 
 def _calls(node: ast.AST) -> set[str]:
@@ -88,11 +90,12 @@ def fanout_scheduler(monkeypatch):
     )
     monkeypatch.setattr(gc_scheduler, "_ORG_SWEEP_TIMEOUT_SECONDS", 0.2)
 
-    def _build(org_ids: list[str], factory=_ctx) -> LineageGCScheduler:
+    def _build(org_ids: list[str], factory=_ctx, **kwargs) -> LineageGCScheduler:
         scheduler = LineageGCScheduler(
             request_context_factory=factory,  # type: ignore[arg-type]
             bootstrap_org_id="org-boot",
             org_id_provider=lambda: list(org_ids),
+            **kwargs,
         )
         scheduler._org_fanout_workers = lambda _ctx: 2  # type: ignore[method-assign]
         return scheduler
@@ -129,6 +132,233 @@ def test_a_real_org_failure_still_takes_the_fast_retry(fanout_scheduler):
     scheduler = build(["good", "bad"], factory=factory)
 
     assert scheduler._run_once() == gc_scheduler._FAILED_TICK_RETRY_SECONDS
+
+
+def test_evidence_follow_up_only_revisits_pending_projects(
+    fanout_scheduler, monkeypatch
+):
+    build, _ = fanout_scheduler
+    scheduler = build(["48", "49"])
+
+    def continuation_context(org_id):
+        ctx = _ctx(org_id)
+        ctx.storage = object()
+        return ctx
+
+    scheduler.request_context_factory = continuation_context
+    now = 0.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(gc_scheduler, "time", clock)
+    full_sweeps = set()
+    followed = []
+    sweep_outcomes = iter(
+        (
+            RetentionSweepResult(0, failed=True),
+            RetentionSweepResult(deleted=1, evidence_pending=False),
+        )
+    )
+    global_sweeps = []
+
+    def full_sweep(org_id):
+        full_sweeps.add(org_id)
+        if org_id == "48":
+            scheduler._record_evidence_result(org_id, "project-1", True)
+
+    @contextmanager
+    def bind(scope):
+        followed.append((scope.org_id, scope.project_id))
+        yield
+
+    def sweep(org_id, storage, *, evidence_only):
+        assert org_id == "48"
+        assert storage is not None
+        assert evidence_only
+        return next(sweep_outcomes)
+
+    monkeypatch.setattr(scheduler, "_sweep_org", full_sweep)
+    monkeypatch.setattr(
+        scheduler, "_run_always_global_sweeps", lambda: global_sweeps.append(now)
+    )
+    monkeypatch.setattr(
+        gc_scheduler, "_project_id_provider_hook", lambda _: ["project-1"]
+    )
+    monkeypatch.setattr(gc_scheduler, "bind_work_scope", bind)
+    monkeypatch.setattr(gc_scheduler, "sweep_retention_caps", sweep)
+
+    retry = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    assert scheduler._run_once() == retry
+    assert full_sweeps == {"48", "49"}
+    assert not followed
+    full_sweeps.clear()
+    now += retry
+    assert scheduler._run_once() == retry
+    assert followed == [("48", "project-1")]
+    now += retry
+    assert scheduler._run_once() == _DAY - retry * 2
+    assert followed == [("48", "project-1"), ("48", "project-1")]
+    assert not full_sweeps
+    assert global_sweeps == [0.0]
+
+
+def test_unconfirmed_evidence_survives_a_full_tick_with_bounded_retries(
+    fanout_scheduler, monkeypatch
+):
+    build, _ = fanout_scheduler
+    scheduler = build(["48", "49"])
+    now = 0.0
+    monkeypatch.setattr(
+        gc_scheduler, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    )
+    full_sweeps = []
+    continuations = []
+
+    def tick(org_ids, *, max_workers, sweep_org=None):
+        assert max_workers == 2
+        if sweep_org is None:
+            full_sweeps.append(org_ids)
+            if len(full_sweeps) == 1:
+                scheduler._record_evidence_result("48", "project-1", True)
+            # Later full passes simulate a busy project lease: no confirmation.
+        else:
+            continuations.append(org_ids)
+            # Simulate fan-out saturation: the callback never gets a slot.
+
+    monkeypatch.setattr(scheduler, "_gc_tick", tick)
+    retry = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    budget = gc_scheduler._MAX_CONSECUTIVE_FAST_RETRIES
+
+    wait = scheduler._run_once()
+    for _ in range(budget):
+        assert wait == retry
+        now += wait
+        wait = scheduler._run_once()
+    assert continuations == [["48"]] * budget
+    assert wait == _DAY - retry * budget
+
+    now += wait
+    assert scheduler._run_once() == retry
+    assert full_sweeps == [["48", "49"]] * 2
+    now += retry
+    assert scheduler._run_once() == retry
+    assert continuations == [["48"]] * (budget + 1)
+
+
+@pytest.mark.parametrize(
+    ("retry_left", "full_due"), [(True, _DAY), (False, _DAY), (True, 600)]
+)
+def test_continuation_failure_reports_the_next_real_retry(
+    fanout_scheduler, monkeypatch, retry_left, full_due
+):
+    build, _ = fanout_scheduler
+    scheduler = build(["48"])
+    monkeypatch.setattr(
+        gc_scheduler,
+        "time",
+        SimpleNamespace(monotonic=lambda: 300.0, time=lambda: 300.0),
+    )
+    scheduler._next_full_sweep = full_due
+    scheduler._record_evidence_result("48", "project-1", True)
+    if not retry_left:
+        scheduler._evidence_attempts[("48", "project-1")] = (
+            gc_scheduler._MAX_CONSECUTIVE_FAST_RETRIES - 1
+        )
+    failure = RuntimeError("temporary maintenance failure")
+    reported = []
+
+    def fail_once(_pending):
+        if not reported:
+            raise failure
+
+    monkeypatch.setattr(scheduler, "_continue_evidence_tick", fail_once)
+    monkeypatch.setattr(
+        gc_scheduler,
+        "report_failure_at_interval",
+        lambda _logger, event, exc, *, scope, interval_seconds: reported.append(
+            (event, exc, scope, interval_seconds)
+        ),
+    )
+    monkeypatch.setattr(gc_scheduler, "report_background_success", reported.append)
+
+    fast = gc_scheduler._FAILED_TICK_RETRY_SECONDS
+    until_full = full_due - 300
+    continuation = retry_left and fast < until_full
+    wait = fast if continuation else until_full
+    scope = "lineage-gc-retrieval-evidence-tick"
+    assert scheduler._run_once() == wait
+    assert reported == [
+        (
+            "lineage_gc_retrieval_evidence_tick_failed",
+            failure,
+            scope,
+            wait if continuation else None,
+        ),
+    ]
+    if continuation:
+        assert scheduler._run_once() == wait
+        assert reported[-1] == scope
+
+
+@pytest.mark.parametrize("targeted", [False, True])
+def test_continuation_rechecks_tenant_eligibility_before_opening_storage(
+    fanout_scheduler, monkeypatch, targeted
+):
+    orgs = ["48", "49"]
+    opened = []
+    build, _ = fanout_scheduler
+
+    def context(org_id):
+        opened.append(org_id)
+        return _ctx(org_id)
+
+    def eligible_continuation_orgs(pending):
+        assert pending == {"48", "49"}
+        return pending.intersection(orgs)
+
+    scheduler = build(
+        orgs,
+        factory=context,
+        eligible_continuation_orgs=eligible_continuation_orgs if targeted else None,
+    )
+    if targeted:
+
+        def unexpected_fleet_read():
+            pytest.fail("continuation expanded to the entire fleet")
+
+        scheduler.org_id_provider = unexpected_fleet_read
+    monkeypatch.setattr(gc_scheduler, "_project_id_provider_hook", lambda _: ["kept"])
+    scheduler._record_evidence_result("48", "project", True)
+    scheduler._record_evidence_result("49", "removed", True)
+    orgs.remove("48")
+
+    scheduler._continue_evidence_tick({"48": {"project"}, "49": {"removed"}})
+
+    assert not opened
+    assert scheduler._evidence_wait(_DAY) == _DAY
+
+
+def test_startup_captures_one_roster_registration(monkeypatch):
+    def fleet():
+        return ["48"]
+
+    def eligible(pending):
+        return pending & {"48"}
+
+    def context(org_id):
+        gc_scheduler.set_org_id_provider(
+            lambda: ["49"], eligible_continuation_orgs=lambda ids: ids & {"49"}
+        )
+        return _ctx(org_id)
+
+    gc_scheduler.set_org_id_provider(fleet, eligible_continuation_orgs=eligible)
+    monkeypatch.setattr(LineageGCScheduler, "start", lambda _: None)
+    scheduler = gc_scheduler.maybe_start_lineage_gc(
+        context,  # type: ignore[arg-type]
+        bootstrap_org_id="48",
+    )
+
+    assert scheduler is not None
+    assert scheduler.org_id_provider is fleet
+    assert scheduler._eligible_continuation_orgs is eligible
 
 
 def test_a_straggler_failing_late_does_not_fail_the_next_tick(fanout_scheduler):

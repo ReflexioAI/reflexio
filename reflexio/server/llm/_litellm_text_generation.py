@@ -45,6 +45,7 @@ from pydantic import BaseModel
 from reflexio.removed_env import reject_removed_env
 from reflexio.server import search_runtime
 from reflexio.server.error_reporting import set_error_tags
+from reflexio.server.exception_detail import exception_detail
 from reflexio.server.llm._azure_transport import normalize_azure_v1_endpoints
 from reflexio.server.llm._litellm_subprocess import (
     _litellm_completion_worker,
@@ -124,7 +125,12 @@ from reflexio.server.llm.model_defaults import (
     resolve_model_name,
 )
 from reflexio.server.llm.provider_circuit import circuit_route, provider_circuit
-from reflexio.server.llm.token_accounting import RunTokenTotals, run_token_capture
+from reflexio.server.llm.token_accounting import (
+    RunTokenTotals,
+    recordable_reasoning_tokens,
+    reported_reasoning_tokens,
+    run_token_capture,
+)
 from reflexio.server.operational_metrics import record_health
 
 if TYPE_CHECKING:
@@ -170,14 +176,89 @@ _MAX_CORRECTION_CHARS = 8000
 # outlives the guard is abandoned by its caller anyway, while still holding a
 # provider slot.
 #
-# This used to be advisory: the walk summed the per-rung hard timeouts on every
-# call and warned when the sum exceeded the budget, never enforcing it. With a
-# 300 s generation timeout on two rungs that sum was 610 s, so production logged
-# `llm_ladder_budget_exceeded` on every structured call (376 in 14 h) while the
-# real worst case -- repair turns get their own timeouts -- was higher still.
+# It is enforced, not advisory. Summing the per-rung hard timeouts and only
+# warning when the sum exceeds the budget fires on every structured call -- with
+# a 300 s generation timeout on two rungs that sum is 610 s -- while the real
+# worst case (repair turns get their own timeouts) is higher still.
 _LADDER_WALL_CLOCK_BUDGET_SECONDS = 600.0
 
 StructuredOutputValidator = Callable[[BaseModel], Sequence[str]]
+
+# Models that only support temperature=1.0 (custom values cause errors or
+# degraded performance). Matched by prefix on the routed name with any provider
+# prefix stripped, so ``gpt-5`` covers ``gpt-5.5`` and ``openai/gpt-5-mini``.
+TEMPERATURE_RESTRICTED_MODELS = frozenset(
+    {
+        "gpt-5",
+        "gpt-5.4-mini",
+        "gpt-5-nano",
+        "gpt-5-codex",
+        "gemini-3-flash-preview",
+        "gemini-3-pro-preview",
+    }
+)
+RESTRICTED_MODEL_TEMPERATURE = 1.0
+
+
+def is_temperature_restricted_model(model: str) -> bool:
+    """Return whether ``model`` only accepts ``RESTRICTED_MODEL_TEMPERATURE``.
+
+    Args:
+        model (str): Routed model name, with or without provider prefixes
+            (e.g. ``openrouter/openai/gpt-5-nano``).
+
+    Returns:
+        bool: True when the model has a temperature restriction.
+    """
+    model_name = model.lower().rsplit("/", 1)[-1]
+    return any(
+        model_name.startswith(restricted)
+        for restricted in TEMPERATURE_RESTRICTED_MODELS
+    )
+
+
+def provider_temperature(model: str, requested: float | None) -> float | None:
+    """Return the temperature the provider receives when ``requested`` is asked.
+
+    Mirrors the substitution ``_build_completion_params`` applies, from the
+    same model list and value, so a caller that must attest the exact request
+    (the offline tuner's qualified analyst) derives it instead of copying the
+    list.
+
+    Args:
+        model (str): Routed model name the request is sent to.
+        requested (float | None): Temperature the caller asked for.
+
+    Returns:
+        float | None: ``RESTRICTED_MODEL_TEMPERATURE`` for a restricted model,
+        otherwise ``requested`` unchanged.
+    """
+    if is_temperature_restricted_model(model):
+        return RESTRICTED_MODEL_TEMPERATURE
+    return requested
+
+
+def _provider_default_max_tokens(model: str, floor: int | None) -> int | None:
+    """The provider-level default output cap, raised to ``floor`` for one request.
+
+    Never above the model's advertised output maximum (a fallback such as
+    ``minimax/MiniMax-M2.5`` advertises 8,192), and never below the default.
+    """
+    default = default_max_tokens_for_model(model)
+    if default is None or floor is None or floor <= default:
+        return default
+    import litellm
+
+    try:
+        advertised = litellm.get_model_info(model).get("max_output_tokens")
+    except Exception as exc:  # unmapped model: no advertised maximum to respect
+        logging.getLogger(__name__).debug(
+            "No advertised output maximum: %s", exception_detail(exc)
+        )
+        advertised = None
+    if type(advertised) is int and advertised > 0:
+        floor = min(floor, advertised)
+    return max(default, floor)
 
 
 class LadderBudgetExhaustedError(LiteLLMClientError):
@@ -688,8 +769,7 @@ def _stamp_parse_failure(
     exc.provenance = provenance
     usage = getattr(response, "usage", None)
     exc.completion_tokens = _token_count(getattr(usage, "completion_tokens", None))
-    details = getattr(usage, "completion_tokens_details", None)
-    exc.reasoning_tokens = _token_count(getattr(details, "reasoning_tokens", None))
+    exc.reasoning_tokens = reported_reasoning_tokens(usage)
     exc.max_tokens = _token_count(turn_params.get("max_tokens"))
     exc.content_len = len(content) if isinstance(content, str) else None
 
@@ -723,20 +803,40 @@ def record_terminal_llm_failure() -> None:
     record_health("llm.failures")
 
 
+_embedded_completion_workers = False
+
+
+def configure_embedded_completion_workers() -> None:
+    """Select physical worker ownership for this dedicated listener process."""
+    global _embedded_completion_workers
+    _embedded_completion_workers = True
+
+
 def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
     """Own physical execution until receipt or the single attempt deadline."""
     provider_timeout = params.get("timeout")
     hard_timeout = deadline - time.monotonic()
-    process_context = multiprocessing.get_context()
-    native_owner = NativeCLIOwner(deadline)
-    process, result_queue = native_owner.create_worker(
-        process_context, _litellm_completion_worker, params
-    )
+    payload = None
+    if _embedded_completion_workers:
+        from reflexio.server.llm._embedded_completion import capture_embedded_call
+
+        process_context = multiprocessing.get_context("spawn")
+        payload = capture_embedded_call(params, deadline)
+        native_owner = NativeCLIOwner(deadline)
+        process, result_queue = native_owner.create_embedded_worker(process_context)
+    else:
+        process_context = multiprocessing.get_context()
+        native_owner = NativeCLIOwner(deadline)
+        process, result_queue = native_owner.create_worker(
+            process_context, _litellm_completion_worker, params
+        )
     try:
         if time.monotonic() >= deadline:
             raise LLMHardTimeoutError("LLM request deadline expired before startup")
         start_completion_worker(process)
         native_owner.worker_started()
+        if payload is not None:
+            native_owner.send_embedded_input(payload)
         # Drain the result queue BEFORE joining the child. A large completion
         # payload overflows the OS pipe buffer, so the child's queue-feeder
         # thread blocks on ``put`` until a reader drains it — and the child
@@ -744,8 +844,8 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
         # deadlock the parent against a child that finished but is wedged on a
         # full pipe, tripping a *false* hard timeout (a large-but-successful
         # result reported as a wall-clock kill). Reading here unblocks the
-        # feeder so the child can exit. The read is bounded by the same
-        # ``hard_timeout`` budget the join used to enforce.
+        # feeder so the child can exit. The read is bounded by the
+        # ``hard_timeout`` budget.
         # Startup spends this same budget. An already available response
         # may be drained after expiry so the caller can record its usage;
         # public acceptance below rejects the late output after accounting.
@@ -754,7 +854,12 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
             remaining = deadline - time.monotonic()
             try:
                 result = result_queue.get(timeout=max(0.0, min(0.1, remaining)))
-            except queue.Empty as exc:
+            except queue.Empty:
+                # ``queue.Empty`` is only how this poll notices the deadline or
+                # a dead child; it is never the cause. Each raise below severs
+                # it (``from None``) so callers that locate a failure by its
+                # root cause (the durable worker's ``cause=``/``at=``) report
+                # the timeout or the exit here, not ``multiprocessing/queues.py``.
                 if remaining <= 0:
                     # True wall-clock timeout: the child ran past the hard
                     # bound without producing a result. Kill it (if still
@@ -764,11 +869,11 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
                         raise LLMHardTimeoutError(
                             f"LLM request exceeded hard timeout of {hard_timeout:.3f}s "
                             f"(provider timeout={provider_timeout!r})"
-                        ) from exc
+                        ) from None
                     raise LiteLLMClientError(
                         "LLM request process exited without returning a result "
                         f"(exitcode={process.exitcode})"
-                    ) from exc
+                    ) from None
                 if not process.is_alive():
                     # The child exited before the deadline. Give the queue one
                     # last read in case the feeder flushed the payload just
@@ -776,11 +881,11 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
                     try:
                         queue_timeout = max(0.0, min(1.0, deadline - time.monotonic()))
                         result = result_queue.get(timeout=queue_timeout)
-                    except queue.Empty as exc2:
+                    except queue.Empty:
                         raise LiteLLMClientError(
                             "LLM request process exited without returning a result "
                             f"(exitcode={process.exitcode})"
-                        ) from exc2
+                        ) from None
 
             if result is not None and result[0] == NATIVE_CLI_REQUEST:
                 native_owner.dispatch(result[1])
@@ -792,6 +897,8 @@ def _run_isolated_completion(params: dict[str, Any], deadline: float) -> Any:
         status, payload = result
         if status == "ok":
             return payload
+        if status == "input_timeout":
+            raise LLMHardTimeoutError("LLM input exceeded the completion deadline")
         if status != "error":
             raise LiteLLMClientError("Unknown isolated completion result kind")
         _raise_completion_error(payload)
@@ -815,16 +922,6 @@ class TextGenerationMixin:
     _run_completion = staticmethod(_run_isolated_completion)
 
     SUPPORTED_IMAGE_FORMATS: set[str] = set(SUPPORTED_IMAGE_MIME_TYPES.keys())
-
-    # Models that only support temperature=1.0 (custom values cause errors or degraded performance)
-    TEMPERATURE_RESTRICTED_MODELS = {
-        "gpt-5",
-        "gpt-5.4-mini",
-        "gpt-5-nano",
-        "gpt-5-codex",
-        "gemini-3-flash-preview",
-        "gemini-3-pro-preview",
-    }
 
     # Base-owned attributes these methods read (init'd in the facade ``__init__``).
     config: "LiteLLMConfig"
@@ -915,7 +1012,6 @@ class TextGenerationMixin:
                 f"got {type(response_format).__name__}"
             )
 
-        # Build user message content
         user_content = self._build_user_content(prompt, images, image_media_type)
 
         # Build messages list
@@ -1184,7 +1280,7 @@ class TextGenerationMixin:
         reject_removed_env(os.environ, {"REFLEXIO_LLM_SEED": ""})
         temperature = kwargs.pop("temperature", self.config.temperature)
         if self._is_temperature_restricted_model(actual_model):
-            params["temperature"] = 1.0
+            params["temperature"] = RESTRICTED_MODEL_TEMPERATURE
         else:
             params["temperature"] = temperature
 
@@ -1193,6 +1289,10 @@ class TextGenerationMixin:
         params["drop_params"] = True
 
         max_tokens = kwargs.pop("max_tokens", self.config.max_tokens)
+        # A request may raise the provider-level default for itself only; it
+        # never replaces a configured or explicit cap, and a custom endpoint
+        # (which inherits no provider default) is unaffected.
+        provider_default_floor = kwargs.pop("provider_default_max_tokens", None)
         explicit_output_policy = (
             max_tokens is not None or kwargs.get("max_completion_tokens") is not None
         )
@@ -1205,7 +1305,9 @@ class TextGenerationMixin:
         if max_tokens is None and not custom_extraction:
             # Provider-level guard: some providers (MiniMax-M3) stall into the
             # request timeout when max_tokens is omitted. See model_defaults.
-            max_tokens = default_max_tokens_for_model(actual_model)
+            max_tokens = _provider_default_max_tokens(
+                actual_model, provider_default_floor
+            )
         if max_tokens:
             params["max_tokens"] = max_tokens
         if self.config.top_p != 1.0:
@@ -1500,6 +1602,12 @@ class TextGenerationMixin:
             cache_info = (
                 f", cache_write: {cache_creation or 0}, cache_read: {cache_read or 0}"
             )
+        # A sub-bucket of the output count, logged and recorded only when the
+        # provider reports it: it tells an output-limit cut-off spent on hidden
+        # reasoning from one spent on the answer.
+        reasoning = reported_reasoning_tokens(usage)
+        reasoning_info = f", reasoning: {reasoning}" if reasoning is not None else ""
+        recordable_reasoning = recordable_reasoning_tokens(usage)
 
         # Accumulate into the run-scoped total, if a run installed one. This is
         # the single chokepoint: `_completion_with_hard_timeout` is the only
@@ -1530,6 +1638,7 @@ class TextGenerationMixin:
                     else getattr(details, "cached_tokens", None)
                 ),
                 cache_write_input_tokens=cache_creation,
+                reasoning_tokens=recordable_reasoning,
             )
 
         observer = extraction_usage_observer.get()
@@ -1544,6 +1653,7 @@ class TextGenerationMixin:
                     else getattr(details, "cached_tokens", None)
                 ),
                 cache_write_input_tokens=cache_creation,
+                reasoning_tokens=recordable_reasoning,
             )
             choices = getattr(response, "choices", None)
             finish_reason = (
@@ -1568,11 +1678,12 @@ class TextGenerationMixin:
         cost_suffix = f", cost: ${cost:.6f}" if cost is not None else ""
 
         self.logger.info(
-            "Token usage - model: %s, input: %s, output: %s, total: %s%s%s",
+            "Token usage - model: %s, input: %s, output: %s, total: %s%s%s%s",
             params.get("model"),
             usage.prompt_tokens,
             usage.completion_tokens,
             usage.total_tokens,
+            reasoning_info,
             cache_info,
             cost_suffix,
         )
@@ -1621,9 +1732,8 @@ class TextGenerationMixin:
     ) -> None:
         """Record that a fallback rung served the request (authoritative, loop-driven).
 
-        The reflexio-owned walk knows exactly which rung served the call, so this
-        replaces the old response-model-diffing heuristic (which never fired once
-        fallbacks left litellm). Preserves the pre-existing wire format —
+        The reflexio-owned walk knows exactly which rung served the call, so no
+        response-model diffing is needed. Keeps the wire format —
         ``event=llm_fallback_used`` plus the ``llm.fallback_used`` /
         ``llm.primary_model`` / ``llm.fallback_model`` error-reporting tags — so
         dashboards and alerts keep working; adds ``llm.fallback_reason`` so alerting can page
@@ -2356,12 +2466,12 @@ class TextGenerationMixin:
             The retry is CORRECTIVE whenever the parse failure produced
             content-free validation errors: the rung's original messages plus a
             bounded turn naming the field paths and pydantic error tags that
-            failed. It was previously byte-identical, which at ``temperature=0``
-            is two identical attempts at a schema the model has already misread
-            -- the second could only fail the same way. When the failure names
+            failed. A byte-identical retry at ``temperature=0`` would be two
+            identical attempts at a schema the model has already misread -- the
+            second could only fail the same way. When the failure names
             nothing (the deliberate "appears truncated" diagnostic, or an empty
             or whitespace-only body, whose ``validation_errors`` are empty), the
-            retry stays the byte-identical re-issue it always was.
+            retry is a byte-identical re-issue.
 
             Raises ``StructuredOutputParseError`` when both attempts return a
             malformed body (the walk catches it and advances), or
@@ -2753,7 +2863,9 @@ class TextGenerationMixin:
                 raise
             # The diagnostics suffix is present only when attempt 1 failed to
             # parse: a semantic failure has a parsed body and nothing to add.
-            self.logger.warning(
+            # INFO, like ``_succeeded``: most repairs recover, so the attempt
+            # is routine. ``llm_structured_repair_exhausted`` is the WARNING.
+            self.logger.info(
                 "event=llm_structured_repair_attempted model=%s repair_target_model=%s schema=%s failure_kind=%s%s",
                 params.get("model"),
                 repair_params.get("model"),
@@ -3088,8 +3200,7 @@ class TextGenerationMixin:
             raise LiteLLMClientError(str(exc)) from exc
 
     def _is_temperature_restricted_model(self, model: str) -> bool:
-        """
-        Check if a model has temperature restrictions (e.g., GPT-5 and Gemini 3 models only support temperature=1.0).
+        """Check if a model only supports ``RESTRICTED_MODEL_TEMPERATURE``.
 
         Args:
             model: Model name to check.
@@ -3097,11 +3208,4 @@ class TextGenerationMixin:
         Returns:
             True if the model has temperature restrictions.
         """
-        model_lower = model.lower()
-        # Strip provider routing prefixes (e.g., "openrouter/openai/gpt-6-luna" -> "gpt-6-luna")
-        model_name = model_lower.rsplit("/", 1)[-1]
-        # Check if model starts with any of the restricted model prefixes
-        return any(
-            model_name.startswith(restricted) or model_name == restricted
-            for restricted in self.TEMPERATURE_RESTRICTED_MODELS
-        )
+        return is_temperature_restricted_model(model)

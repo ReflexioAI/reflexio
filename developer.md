@@ -104,6 +104,15 @@ body and add `Retry-After` in seconds from the rejecting rule's whole window.
 This advisory hint does not reserve capacity or guarantee the retry will pass
 other stacked/shared rules. Successful responses omit optional quota metadata.
 
+`RATELIMIT_STORAGE_URL` selects the quota counter. The default is
+`memory://`, a supported shared backend URI selects distributed counters,
+and `off` disables quota admission and external counters. Before upgrading,
+replace an explicit `RATELIMIT_ENABLED=false` or `0` with
+`RATELIMIT_STORAGE_URL=off`. For true, 1 or blank, keep the configured backend
+or leave it unset for the memory default. Remove the old assignment in all
+cases. If you keep a backend URI for later re-enablement, preserve its
+existing secret binding.
+
 The six old `RATELIMIT_HEADERS_ENABLED` / `RATELIMIT_HEADER_*` settings are
 retired and rejected whenever assigned, including blank values. Remove those
 assignments and migrate custom
@@ -362,6 +371,21 @@ The `--reload + --workers > 1` combination is rejected at CLI parse time (autore
 
 When the storage backend is SQLite and `--workers > 1`, a warning is logged at startup — SQLite supports concurrent reads but serializes writes (even in WAL mode), so high-QPS writes hit `SQLITE_BUSY`. Switch to Postgres/Supabase for higher write throughput.
 
+The embedded Claude Smart launcher can start the application through
+`reflexio.cli.run_services.start_embedded_backend`. The existing SDK supervisor
+starts required local inference and then runs one application process against
+the bound SQLite instance. The application has no scheduled worker recycling.
+The supervisor restarts it after an unexpected exit or sustained event-loop
+stall after bind. The direct application process reports progress over a
+private nonblocking loopback socket for its own launch. An independent,
+bounded output queue keeps the embedded supervisor and its child output
+readers moving if the log sink stops accepting lines. Excess queued logs
+can be dropped during backpressure. The supervised listener starts clean
+completion workers so a worker cannot hold its listening socket across
+replacement. Initial SQLite recovery has a separate startup path, and
+responsive draining or explicit supervisor stop follows normal shutdown
+handling.
+
 Fresh SQLite databases declare the current columns directly in their creation
 DDL, avoiding additive column upgrades during initialization. Existing migration
 helpers still install indexes/triggers and upgrade older or partial database
@@ -518,6 +542,7 @@ Copy `.env.example` to `.env` and fill in values. Key variables:
 - **LLM API keys**: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, etc.
 - **Storage**: `LOCAL_STORAGE_PATH` (defaults to `~/.reflexio/data`) — houses the SQLite DB file. (Not used by `supabase`/`postgres`, which use external connections.)
 - **Storage backend**: `REFLEXIO_STORAGE` — `sqlite` (default), `supabase`, or `postgres`. Selects the data storage backend independently from auth configuration.
+- **Offline tuner queue**. SQLite uses the session evaluator's configured inactivity delay when deciding whether activity was still pending at an earlier sweep attempt. Earlier activity becomes new evidence after the session's latest request has been idle for that delay.
 - **Testing**: `MOCK_LLM_RESPONSE`; explicitly set `GROUP_EVALUATION_DELAY_SECONDS=30` before server startup for fast group evaluation. `IS_TEST_ENV` is local/offline tooling only and changes neither scheduler timing nor SDK routing. Point local clients at the printed backend port through `REFLEXIO_URL`; active/unknown legacy test mode without an explicit endpoint is refused before transport creation. Tagging and Braintrust tests use their scheduler injection seams. Logging profile: `REFLEXIO_LOG_PROFILE=production|verbose` (remove retired `DEBUG_LOG_TO_CONSOLE` assignments)
 
 Never change env variable values in `.env` directly for port overrides — use shell exports instead.
@@ -1053,6 +1078,16 @@ A backend with project credentials can use this one boundary to pin cleanup's
 credential and refuse an incompatible active transaction before any SQL,
 instead of relying on ambient defaults separately in every retention hook.
 
+Projects with a retrieval-evidence collector reclaim orphaned retrieval logs
+under this same lease. A ready collector owns the lifetime of retrieval logs,
+including during a transient scan failure. Older adapters and databases waiting
+on the cursor index inherit `REFLEXIO_OPERATIONAL_ROW_LIMIT`. Unfinished scans
+resume for affected projects between full sweeps. After the maintenance retry
+budget is spent without scan progress, the project waits for the next full sweep.
+Remove explicit values of
+`REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS` from launch environments. The
+blank shipped in older environment files is treated as unset.
+
 Cleanup's simple lock is acquired atomically and released only with its holder's
 token. If storage raises during release, the manager retains that token for an
 explicit retry. A definitive release result forgets the token, including when a
@@ -1221,6 +1256,11 @@ embedded SDK search methods still acquire neither HTTP scope nor admission.
 
 Retiring the independent queue policy removes one supported environment input.
 No fixed queue timeout replaces it.
+
+A backend that guarantees bounded connection admission, statement execution,
+and cleanup can opt in through `_can_run_bounded_combined_search`. The combined
+read then runs on the bounded request worker outside a caller-owned transaction.
+Unscoped calls and other backends use the existing search executor.
 
 ### Mutation testing
 
@@ -1702,6 +1742,15 @@ The common encoder owns lazy loading and serialized encoding; Nomic's model,
 input truncation, vector normalization and configurable mini-batch budget retain
 their prior behavior.
 
+### Reranker device selection
+
+`REFLEXIO_RERANK_DEVICE` selects the reranker device and defaults to `cpu`.
+Set it to `off` to skip reranker prewarm, scoring, and client discovery.
+A query-only workload still refuses rerank requests independently. Before
+starting the new SDK, remove `REFLEXIO_RERANK_ENABLED`. For a previously
+disabled deployment, set the device to `off`. For an enabled deployment,
+keep the configured device or leave it unset for the CPU default.
+
 ### One explicit inference workload role
 
 `reflexio.inference_launch.inference_workload` validates the existing `shared`
@@ -1718,6 +1767,45 @@ retains `shared`. Upgrade image and configuration together: historical API image
 need their historical launcher contract and do not use the workload role to
 select this child. This SDK foundation alone claims no configuration reduction.
 
+
+### Extraction eligibility
+
+Set `llm_config.should_run_model_name` to a model name to select the extraction
+eligibility model, `null` to inherit the default, or JSON `false` to skip the
+check. Manual and forced extraction keep their existing behavior. Windows
+queued before a policy change retain the eligibility decision made at admission.
+
+Clearing the LLM settings block clears the other model overrides and retains a
+saved bypass. Set the eligibility selector itself to `null` to resume the
+default check.
+
+Use `Reflexio-Config-Format: eligibility-selector` with the settings HTTP
+endpoints for the selector representation. Existing clients continue to read
+and write the legacy switch through the same endpoints. The legacy spelling
+is accepted by the HTTP compatibility path and rejected by the canonical
+policy schema. SDK full saves and updates that explicitly edit the selector
+use the connected server's format. Before each full save the SDK checks the
+server format again, including after an upgrade or rollback at the same URL.
+If the earlier read saw a legacy replica and the probe sees a current
+replica, the SDK fetches a fresh legacy view so either replica can receive
+the save when both views agree on eligibility and the legacy write does not
+copy a model that the selector view hides. If the views disagree or the dormant model cannot be verified,
+the client stops before writing. Reload settings after the upgrade and retry
+the save. Selector-format saves retain omitted eligibility using the server's
+saved state at write time. In the legacy format, clearing other
+model overrides during a bypass keeps the
+dormant route from the format read, as does a bypass PATCH. A headerless
+legacy full replacement with no LLM settings uses the enabled default when
+no switch is supplied. Apply eligibility edits on that server without concurrent model
+changes if the latest dormant model must be retained.
+
+Local file generation18 replaces the old `skip_should_run_check` field. Launch
+through normal preparation or use `reflexio config upgrade-file` to convert a
+saved file while keeping the source. Preparation retains a historical custom
+model for older queued work outside the editable settings. An explicit full
+replacement of an older file also retains its original bytes. Storage-only
+edits require startup preparation first. Use the preserved original file when
+returning to an earlier SDK.
 
 ### Custom gateway model authority
 
@@ -2105,22 +2193,20 @@ execution timeout is a run failure, rather than evidence of limiter contention.
 The direct explicit-operation executor also reserves before inspecting its queue,
 so a receipt completed concurrently before admission is not executed from a stale snapshot.
 
-Both `REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT` and
-`REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` retain their current meanings
-and defaults. This architecture prerequisite retires no configuration. Database
-fences protect logical publication; they do not replace ownership of physical
-work that may still be running after a lease expires. Legacy outbox execution and
-synchronous library reruns remain separate follow-up consumers before any
-queue-wait setting can be retired.
+HTTP aggregation on durable storage submits through the same receipt
+interface as the SDK and CLI. The blocking compatibility route waits within
+its existing HTTP request lifetime and formats the terminal result for older
+callers. An admitted operation can finish after the caller disconnects.
+Legacy direct execution and report-only reviews acquire the same immediate
+physical permit as scheduled work and return HTTP 503 if it is busy.
+`REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT` still controls physical concurrency.
+Remove `REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` from deployments.
+Stale assignments have no runtime effect. The independent drained-cycle
+interval remains configurable.
 
-Durable scheduler and direct explicit-operation admission now use
-`try_aggregation_capacity`, an immediate admitted/busy decision with no waiter
-queue. Busy requests keep their durable state and use the existing scope deferral
-and polling cadence. This does **not** retire the timeout setting: synchronous
-HTTP aggregation and user-playbook review calls still use the blocking limiter;
-background apply reviews need a safe accepted-work lifecycle before their wait
-policy can be removed. Synchronous library reruns remain a separate ownership
-follow-up. No wait is replaced with a code-owned constant in this change.
+In local mode, a scheduler follows the latest request context for its SQLite
+target. A live database-path change starts a worker for the new target and the
+old worker can finish its outstanding receipts before server shutdown.
 
 The existing heartbeat stop still uses a five-second bounded join. A blocked
 renewal thread may therefore outlive that stop call; this change holds capacity
@@ -2235,6 +2321,21 @@ slicing still uses the standalone slicing utility, independently of ordinary
 evidence rendering. Historical storage projections retain their existing limits.
 
 ### MiniMax endpoint authority
+
+The exact direct routes `minimax/MiniMax-M3.1-Flash` and its `-Preview`
+counterpart retain caller reasoning effort through LiteLLM's provider mapper.
+Both accept `low`, `medium`, `high`, `xhigh` and `max`; omission preserves the
+provider default. Disabled thinking, `none` effort and `reasoning_split=false`
+refuse before dispatch. Caller `extra_body` retains its existing precedence.
+These capabilities do not register prices or change third-party routes.
+Existing full provider-prefixed or bare catalog entries retain their prices and
+context limits; the fallback does not shadow a bare entry with partial metadata.
+See
+the [MiniMax Chat Completions contract](https://platform.minimax.io/docs/api-reference/text-openai-api),
+verified 2026-11-27. In particular, the procedural maintain stage's explicit
+`low` effort must reach the payload; silently dropping it could select the
+provider's `max` default. This is a request-policy guarantee, not a measured
+latency or usage claim.
 
 The shared completion builder resolves existing MiniMax endpoint overrides before
 output/input admission and provider-circuit selection. Request overrides take

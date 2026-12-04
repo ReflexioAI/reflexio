@@ -22,8 +22,10 @@ from .._ddl import (
     _TERMINAL_OUTCOME_CHECK,
     _TERMINAL_OUTCOME_LITERALS,
     PROVISIONAL_STAGING_COLUMNS,
+    PUBLICATION_JOB_ID_INDEXES,
     PUBLICATION_RESULTS_DDL,
     VEC_PENDING_DDL,
+    publication_job_id_index_ddl,
 )
 from .._row_mappers import _json_loads
 from .._search_ranking import _UNICODE_LEXICAL_INDEX_VERSION
@@ -102,6 +104,19 @@ class SQLiteSchemaMigrationsMixin:
     def _create_vec_pending_table(self) -> None:
         with self._lock:
             self.conn.execute(VEC_PENDING_DDL)
+            self.conn.commit()
+
+    def _index_publication_job_ids(self) -> None:
+        """Index ``job_id`` on the three publication tables keyed by kind first.
+
+        Their primary keys are ``(optimizer_kind, job_id)``, so the
+        ``ON DELETE CASCADE`` lookup by ``job_id`` alone -- every job graph
+        history retention deletes -- scanned each table while holding the
+        writer lock.
+        """
+        with self._lock:
+            for name, table in PUBLICATION_JOB_ID_INDEXES:
+                self.conn.execute(publication_job_id_index_ddl(name, table))
             self.conn.commit()
 
     def _repair_pending_vectors(self) -> None:
@@ -285,6 +300,12 @@ class SQLiteSchemaMigrationsMixin:
 
         with self._lock:
             migrate_open_world(self.conn)
+
+    def _apply_profile_tuning_migration(self) -> None:
+        from .._profile_tuning import migrate_profile_tuning
+
+        with self._lock:
+            migrate_profile_tuning(self.conn)
 
     def _init_stall_state(self) -> None:
         init_stall_state_table(self.conn)
@@ -1638,7 +1659,7 @@ class SQLiteSchemaMigrationsMixin:
             )
             """.replace("__TERMINAL_OUTCOME_CHECK__", _TERMINAL_OUTCOME_CHECK)
             )
-            # Phase 7 review finding P4-2. The pre-existing legacy sweep in
+            # The legacy sweep in
             # _classify_legacy_playbook_optimization_jobs retires every ACTIVE
             # 'offline_tuner_legacy' / 'optimizer_legacy_unknown' job, but it
             # runs BEFORE this relabel. Without this statement the relabel below
@@ -1821,18 +1842,17 @@ class SQLiteSchemaMigrationsMixin:
             # 'replay_manifest' onto. Local development SQLite only -- no tenant
             # Postgres row is touched by this path.
             #
-            # Phase 7 review finding P4-3: this is the OPPOSITE strategy from the
+            # This is the OPPOSITE strategy from the
             # sibling optimizer_kind vocabulary in
-            # _enforce_playbook_optimization_job_constraints, where OQ-1 option A
+            # _enforce_playbook_optimization_job_constraints, which
             # RETAINS 'offline_tuner_legacy' / 'optimizer_legacy_unknown'
             # permanently as historical labels precisely so historical rows
             # survive. Retention was available here too and was rejected: the
-            # tenant contract (supabase/data/tenant/20260830020000, constraint
+            # tenant contract (constraint
             # playbook_optimization_artifacts_artifact_kind_check) drops
             # 'replay_manifest' outright, so retaining it on SQLite alone would
             # leave the two backends disagreeing about the artifact
-            # vocabulary -- the dual-expression divergence the rest of
-            # Phase 7 exists to remove. The rows are destroyed rather than
+            # vocabulary -- a dual-expression divergence. The rows are destroyed rather than
             # migrated, so the deletion is logged with its count instead of being
             # silent.
             deleted_replay_manifests = self.conn.execute(
@@ -1910,15 +1930,13 @@ class SQLiteSchemaMigrationsMixin:
     def _migrate_retire_profile_change_logs(self) -> None:
         """Retire the frozen ``profile_change_logs`` table via a reversible RENAME.
 
-        Lineage B3 Task 8: the legacy change log is fully de-referenced (no
-        readers, writers, or GDPR delete callers remain) and the view is served
-        from reconstruction. We rename the table out of the way now and DROP it
-        in a later migration after the recovery window — keeping the data
-        recoverable in the interim.
+        The change log has no readers, writers, or GDPR delete callers, and the
+        view is served from reconstruction. The table is renamed out of the way
+        rather than dropped, keeping the data recoverable.
 
         Idempotent: SQLite has no ``RENAME ... IF EXISTS``, so we guard on the
         source table's presence and no-op once it has been renamed. The
-        ``CREATE TABLE`` for ``profile_change_logs`` was deleted from ``_DDL`` so
+        ``_DDL`` has no ``CREATE TABLE`` for ``profile_change_logs``, so
         ``executescript(_DDL)`` does not recreate an empty table after the rename.
         """
         with self._lock:
@@ -1951,16 +1969,14 @@ class SQLiteSchemaMigrationsMixin:
     def _migrate_retire_playbook_aggregation_change_logs(self) -> None:
         """Retire the frozen ``playbook_aggregation_change_logs`` table via a reversible RENAME.
 
-        Lineage Track B Task 4: the legacy change log is fully de-referenced (no
-        readers, writers, or GDPR delete callers remain) and the view is served
-        from reconstruction. We rename the table out of the way now and DROP it
-        in a later migration after the recovery window — keeping the data
-        recoverable in the interim.
+        The change log has no readers, writers, or GDPR delete callers, and the
+        view is served from reconstruction. The table is renamed out of the way
+        rather than dropped, keeping the data recoverable.
 
         Idempotent: SQLite has no ``RENAME ... IF EXISTS``, so we guard on the
         source table's presence and no-op once it has been renamed. The
-        ``CREATE TABLE`` for ``playbook_aggregation_change_logs`` was deleted from
-        ``_DDL`` so ``executescript(_DDL)`` does not recreate an empty table after
+        ``_DDL`` has no ``CREATE TABLE`` for ``playbook_aggregation_change_logs``,
+        so ``executescript(_DDL)`` does not recreate an empty table after
         the rename.
         """
         with self._lock:

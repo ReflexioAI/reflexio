@@ -420,7 +420,7 @@ def test_invalid_shared_quote_view_never_freezes_a_receipt_or_checkpoint(
         value=proposed, provenance=None
     )
     if not cached:
-        # A quote-shaped value is no longer the live provider response contract.
+        # A quote-shaped value is not the live provider response contract.
         # Invalid legacy receipts still take the precise ambiguity/capacity path.
         expected = ValueError
     with pytest.raises(expected):
@@ -741,6 +741,12 @@ def test_quoted_coverage_union_preserves_new_text_between_old_excerpts():
 
 @pytest.mark.parametrize("failure", ["capacity", "parse", "fallback"])
 def test_capacity_correction_is_bounded_and_exhaustion_stays_typed(failure):
+    """Only an evaluated, still-oversized correction is a capacity overrun.
+
+    A capacity overrun skips the window, so a correction with no evaluated
+    reply (unparsable, or the ladder moving to a fallback) stays an ordinary
+    failure; either way no fallback call is spent.
+    """
     from unittest.mock import Mock
 
     from reflexio.server.llm._litellm_types import LiteLLMClientError
@@ -748,14 +754,22 @@ def test_capacity_correction_is_bounded_and_exhaustion_stays_typed(failure):
         InputBudgetExceededError,
         extraction_provider_guard,
     )
+    from reflexio.server.services.extraction.protected_pass import (
+        EvidenceCorrectionUnansweredError,
+    )
 
+    expected = {
+        "capacity": InputBudgetExceededError,
+        "parse": LiteLLMClientError,
+        "fallback": EvidenceCorrectionUnansweredError,
+    }[failure]
     reservation = Mock()
     original = extraction_provider_guard.set(reservation)
     oversized = Mock(side_effect=InputBudgetExceededError("record capacity"))
     output = ProtectedRecordSelection()
     try:
         with (
-            pytest.raises(InputBudgetExceededError, match="record capacity"),
+            pytest.raises(expected),
             evidence_selection_repair_scope(oversized) as validate,
         ):
             guard = extraction_provider_guard.get()
@@ -771,6 +785,38 @@ def test_capacity_correction_is_bounded_and_exhaustion_stays_typed(failure):
                 guard({}, 10, ("primary", "fallback"), True)
         assert reservation.call_count == 2
         assert extraction_provider_guard.get() is reservation
+    finally:
+        extraction_provider_guard.reset(original)
+
+
+def test_an_unanswered_capacity_correction_stays_a_provider_failure():
+    """A correction lost to an outage must not become a (skipped) capacity hold."""
+    from unittest.mock import Mock
+
+    from reflexio.server.llm._litellm_types import LiteLLMClientError
+    from reflexio.server.llm.input_budget import (
+        InputBudgetExceededError,
+        extraction_provider_guard,
+    )
+
+    reservation = Mock()
+    original = extraction_provider_guard.set(reservation)
+    outage = LiteLLMClientError("Service unavailable")
+    outage.upstream_status_code = 503  # type: ignore[attr-defined]
+    try:
+        with (
+            pytest.raises(LiteLLMClientError) as raised,
+            evidence_selection_repair_scope(
+                Mock(side_effect=InputBudgetExceededError("record capacity"))
+            ) as validate,
+        ):
+            guard = extraction_provider_guard.get()
+            assert guard is not None
+            guard({}, 10, ("primary",), True)
+            assert validate(ProtectedRecordSelection())
+            guard({}, 10, ("primary",), True)
+            raise outage
+        assert raised.value is outage
     finally:
         extraction_provider_guard.reset(original)
 

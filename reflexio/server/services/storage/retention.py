@@ -10,11 +10,14 @@ from typing import Any, Literal
 
 from reflexio.removed_env import reject_removed_env
 from reflexio.server.env_utils import env_str
+from reflexio.server.services.offline_tuner.retention import (
+    OPEN_WORLD_TRAJECTORY_RETENTION_SECONDS,
+)
 from reflexio.server.services.storage.lifecycle_filters import GC_ELIGIBLE_STATUSES
 
 DEFAULT_ROW_RETENTION_LIMIT = 250_000
 ROW_RETENTION_DELETE_FRACTION = 0.20
-OPEN_WORLD_EVIDENCE_RETENTION_WINDOW_SECONDS = 14 * 24 * 60 * 60
+OPEN_WORLD_EVIDENCE_RETENTION_WINDOW_SECONDS = OPEN_WORLD_TRAJECTORY_RETENTION_SECONDS
 TOMBSTONE_STATUSES = tuple(sorted(GC_ELIGIBLE_STATUSES))
 
 
@@ -135,14 +138,6 @@ RETENTION_TARGETS: tuple[RetentionTarget, ...] = (
         "created_at",
         ("job_id",),
     ),
-    # Managed publication still writes retrieval occurrence history here and
-    # evidence readers consume it. Keep its independent retention and PII purge.
-    RetentionTarget(
-        "playbook_retrieval_logs",
-        "playbook_retrieval_logs",
-        "created_at",
-        ("retrieval_log_id",),
-    ),
     RetentionTarget(
         "user_playbook_exposure_events",
         "user_playbook_exposure_events",
@@ -159,7 +154,17 @@ RETENTION_TARGETS: tuple[RetentionTarget, ...] = (
     ),
 )
 
-RETENTION_TARGETS_BY_NAME = {target.name: target for target in RETENTION_TARGETS}
+# Compatibility for an old adapter or a deferred cursor index. This
+# fallback inherits the operational ceiling and has no independent input.
+RETRIEVAL_LOG_FALLBACK = RetentionTarget(
+    "playbook_retrieval_logs",
+    "playbook_retrieval_logs",
+    "created_at",
+    ("retrieval_log_id",),
+)
+RETENTION_TARGETS_BY_NAME = {
+    target.name: target for target in (*RETENTION_TARGETS, RETRIEVAL_LOG_FALLBACK)
+}
 
 # Capacity belongs to complete optimizer histories, rather than independently
 # deleting their jobs, candidates, evaluations and events. This physical inventory
@@ -318,7 +323,13 @@ def get_row_retention_limits(*, env: Mapping[str, str] | None = None) -> dict[st
     Customer controls and fixed caps stay independent.
     """
     env = os.environ if env is None else env
-    reject_removed_env(env, {"REFLEXIO_ROW_LIMIT_OFFLINE_TUNER_REWARD_LABEL": ""})
+    reject_removed_env(
+        env,
+        {
+            "REFLEXIO_ROW_LIMIT_OFFLINE_TUNER_REWARD_LABEL": "",
+            "REFLEXIO_ROW_LIMIT_PLAYBOOK_RETRIEVAL_LOGS": "",
+        },
+    )
     operational_limit = _operational_row_limit(
         "REFLEXIO_OPERATIONAL_ROW_LIMIT", DEFAULT_ROW_RETENTION_LIMIT, env
     )
@@ -356,6 +367,7 @@ def get_row_retention_limits(*, env: Mapping[str, str] | None = None) -> dict[st
             continue
         default = DEFAULT_ROW_RETENTION_LIMIT
         limits[target.name] = _get_int_env(env_name, default, env)
+    limits[RETRIEVAL_LOG_FALLBACK.name] = operational_limit
     return limits
 
 

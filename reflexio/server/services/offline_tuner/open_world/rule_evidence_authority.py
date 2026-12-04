@@ -38,6 +38,7 @@ from reflexio.server.services.playbook.rule_evidence.wire import (
 from ..evidence.manifests import canonical_json_bytes
 from ..evidence.open_world_models import (
     PLAYBOOK_REVISION_POLICY_ID,
+    PROCEDURAL_BUNDLE_QUALIFICATION,
     RULE_EVIDENCE_POLICY_ID,
 )
 from .analyst import generation_settings_digest
@@ -359,7 +360,9 @@ def qualify_rule_evidence_method(transport: Any) -> RuleEvidenceMethod:
                 output_schema_digest=_digest(schema.model_json_schema()),
                 generation_settings_digest=_digest(
                     {
-                        "transport": generation_settings_digest(),
+                        "transport": generation_settings_digest(
+                            transport.transport_identity.model_revision
+                        ),
                         "input_budget_policy": input_budget_policy(),
                         "wire_normalization": WIRE_NORMALIZATION_VERSION,
                         "stage": generation_profile(
@@ -368,7 +371,11 @@ def qualify_rule_evidence_method(transport: Any) -> RuleEvidenceMethod:
                         ),
                     }
                 ),
-                qualification_suite_version="native-global-rule-audit-contract-v7",
+                qualification_suite_version=(
+                    PROCEDURAL_BUNDLE_QUALIFICATION
+                    if role == "candidate"
+                    else "native-global-rule-audit-contract-v7"
+                ),
             )
         )
     trigger_components = []
@@ -391,7 +398,9 @@ def qualify_rule_evidence_method(transport: Any) -> RuleEvidenceMethod:
                 output_schema_digest=_digest(schema.model_json_schema()),
                 generation_settings_digest=_digest(
                     {
-                        "transport": generation_settings_digest(),
+                        "transport": generation_settings_digest(
+                            transport.transport_identity.model_revision
+                        ),
                         "profile": PROFILE,
                         "input_budget_policy": input_budget_policy(),
                         "implementation_digest": _trigger_implementation_digest(),
@@ -431,6 +440,26 @@ TRIGGER_CODE_DEPENDENCIES: tuple[tuple[str, str, str], ...] = (
     ("wire_profile", "reflexio.server.services.playbook.rule_evidence", "wire.py"),
     ("revision", "reflexio.server.services.playbook", "revision.py"),
     ("canonical_publication", "reflexio.server.services.playbook", "publication.py"),
+    (
+        "procedural_bundle_validation",
+        "reflexio.server.services.offline_tuner",
+        "procedural_bundle.py",
+    ),
+    (
+        "procedural_bundle_codec",
+        "reflexio.server.services.playbook.procedural",
+        "codec.py",
+    ),
+    (
+        "procedural_bundle_models",
+        "reflexio.server.services.playbook.procedural",
+        "models.py",
+    ),
+    (
+        "procedural_evidence_labels",
+        "reflexio.server.services.playbook",
+        "evidence_labels.py",
+    ),
     (
         "canonical_manifests",
         "reflexio.server.services.offline_tuner.evidence",

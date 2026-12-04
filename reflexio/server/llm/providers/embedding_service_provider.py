@@ -14,16 +14,26 @@ import math
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from ipaddress import ip_address
+from time import monotonic
+from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
 
-from reflexio.embedding_requests import embedding_request_max_texts
+from reflexio.embedding_requests import (
+    PREFERRED_EMBEDDING_BATCH_SIZE_HEADER,
+    embedding_request_max_texts,
+    parse_preferred_embedding_batch_size_header,
+    parse_preferred_embedding_batch_sizes,
+    rejected_embedding_input_limit,
+)
 from reflexio.inference_launch import container_inference_launch
 from reflexio.inference_launch import (
     inference_service_url as resolve_inference_service_url,
@@ -96,6 +106,17 @@ class InferenceServiceCapabilities:
     reranker_enabled: bool
     reranker_ready: bool
     workload: str = "shared"
+    preferred_embedding_batch_sizes: Mapping[str, int] | None = field(
+        default=None, hash=False
+    )
+
+    def __post_init__(self) -> None:
+        if self.preferred_embedding_batch_sizes is not None:
+            object.__setattr__(
+                self,
+                "preferred_embedding_batch_sizes",
+                MappingProxyType(dict(self.preferred_embedding_batch_sizes)),
+            )
 
 
 def inference_service_url() -> str:
@@ -287,6 +308,10 @@ def resolve_inference_service_capabilities(
             reranker_enabled=body.get("reranker_enabled") is True,
             reranker_ready=body.get("reranker_ready") is True,
             workload=workload,
+            preferred_embedding_batch_sizes=parse_preferred_embedding_batch_sizes(
+                body.get("preferred_embedding_batch_sizes")
+            )
+            or None,
         )
         checkpoint()
         _configured_model_cache[cache_key] = capabilities
@@ -619,6 +644,14 @@ def validate_query_embedding_service(
     return query_url
 
 
+@lru_cache(maxsize=32)
+def _embedding_batch_guidance(
+    _pid: int, _url: str, _model: str
+) -> dict[str, int | None]:
+    """Keep successful response advice scoped to the actual encoder route."""
+    return {}
+
+
 def get_service_embeddings(
     texts: list[str],
     *,
@@ -663,26 +696,62 @@ def get_service_embeddings(
     url = f"{base}/v1/embeddings"
     timeout = embedding_service_timeout_seconds(mode)
 
-    # Bound each request so a single large publish cannot exceed the client read
-    # timeout: split into fixed-size chunks and concatenate the results in order.
-    chunk_size = 1 if separate else embedding_request_max_texts()
+    preferred = None
+    # Keep the established groups for mixed inputs. Moving a boundary
+    # across a prefix change can otherwise reclassify foreground work.
+    if not separate:
+        priority = None
+        if _embedding_batch_is_interactive(texts, purpose):
+            priority = "interactive"
+        elif not any(_query_prefixed(text) for text in texts):
+            priority = "bulk"
+        if priority is not None:
+            pid = os.getpid()
+            guidance = _embedding_batch_guidance(pid, url, model)
+            capabilities = _configured_model_cache.get((pid, base))
+            if priority in guidance:
+                preferred = guidance[priority]
+            elif capabilities and capabilities.preferred_embedding_batch_sizes:
+                preferred = capabilities.preferred_embedding_batch_sizes.get(priority)
+    chunk_size = 1 if separate else embedding_request_max_texts(preferred)
+
     embeddings: list[list[float]] = []
+    receiver_limits: dict[str, int] = {}
     for start in range(0, len(texts), chunk_size):
         checkpoint()
-        chunk = texts[start : start + chunk_size]
         embeddings.extend(
             _post_embedding_batch(
                 url,
                 model=model,
-                texts=chunk,
+                texts=texts[start : start + chunk_size],
                 dimensions=dimensions,
                 timeout=timeout,
                 mode=mode,
                 purpose=purpose,
+                receiver_limits=receiver_limits,
             )
         )
     checkpoint()
     return embeddings
+
+
+def _query_prefixed(text: str) -> bool:
+    return text.startswith(("query: ", "search_query: "))
+
+
+def _embedding_batch_is_interactive(
+    texts: list[str], purpose: Literal["document", "query"]
+) -> bool:
+    return (
+        purpose == "query"
+        or current() is not None
+        or all(_query_prefixed(text) for text in texts)
+    )
+
+
+class _EmbeddingBatchRejectedError(Exception):
+    def __init__(self, maximum: int | None = None) -> None:
+        self.maximum = maximum
 
 
 def _post_embedding_batch(
@@ -694,17 +763,19 @@ def _post_embedding_batch(
     timeout: float,
     mode: EmbeddingProviderMode,
     purpose: Literal["document", "query"] = "document",
+    receiver_limits: dict[str, int] | None = None,
 ) -> list[list[float]]:
-    """POST one bounded batch of texts to the embedding service."""
-    payload: dict[str, Any] = {"model": model, "input": texts}
+    """Encode an ordered batch, sharing verified limits for its priority."""
+
+    payload: dict[str, Any] = {"model": model}
     if purpose == "query":
         payload["purpose"] = "query"
-    interactive = (
-        purpose == "query"
-        or current() is not None
-        or all(text.startswith(("query: ", "search_query: ")) for text in texts)
+    interactive = _embedding_batch_is_interactive(texts, purpose)
+    priority = "interactive" if interactive else "bulk"
+    payload["priority"] = priority
+    receiver_limit = (
+        receiver_limits.get(priority) if receiver_limits is not None else None
     )
-    payload["priority"] = "interactive" if interactive else "bulk"
     if not interactive:
         timeout = max(
             timeout,
@@ -714,25 +785,107 @@ def _post_embedding_batch(
     if dimensions:
         payload["dimensions"] = dimensions
 
+    deadline = monotonic() + timeout
+    splitting = False
+    pending = deque([texts])
+    embeddings: list[list[float]] = []
+    while pending:
+        chunk = pending.popleft()
+        if receiver_limit is not None and len(chunk) > receiver_limit:
+            splitting = True
+            pending.extendleft(
+                chunk[start : start + receiver_limit]
+                for start in reversed(range(0, len(chunk), receiver_limit))
+            )
+            continue
+        try:
+            embeddings.extend(
+                _request_embedding_vectors(
+                    url,
+                    payload={**payload, "input": chunk},
+                    count=len(chunk),
+                    dimensions=dimensions,
+                    timeout=timeout,
+                    mode=mode,
+                    purpose=purpose,
+                    split_deadline=deadline if splitting else None,
+                )
+            )
+        except _EmbeddingBatchRejectedError as refused:
+            # Receiver validation refused this batch before accepting work.
+            # The smaller calls retain its priority and original deadline.
+            splitting = True
+            if refused.maximum is None:
+                half = len(chunk) // 2
+                pending.appendleft(chunk[half:])
+                pending.appendleft(chunk[:half])
+            else:
+                receiver_limit = refused.maximum
+                if receiver_limits is not None:
+                    receiver_limits[priority] = receiver_limit
+                pending.appendleft(chunk)
+    return embeddings
+
+
+def _request_embedding_vectors(
+    url: str,
+    *,
+    payload: dict[str, Any],
+    count: int,
+    dimensions: int | None,
+    timeout: float,
+    mode: EmbeddingProviderMode,
+    purpose: Literal["document", "query"],
+    split_deadline: float | None,
+) -> list[list[float]]:
+    def time_left(budget: float) -> float:
+        left = remaining(budget)
+        if split_deadline is not None:
+            left = min(left, split_deadline - monotonic())
+            if left <= 0:
+                raise EmbeddingUnavailableError(
+                    "Embedding request split deadline exceeded"
+                )
+        return left
+
     last_error: Exception | None = None
     for attempt in range(2):
         try:
-            checkpoint()
-            payload["timeout_ms"] = max(1, min(600_000, int(remaining(timeout) * 1000)))
+            time_left(timeout)
             from reflexio.server.llm.compute_admission import (
                 admit_external_compute,
                 record_compute_result,
             )
 
             admit_external_compute()
-            response = _http_client().post(
-                url, json=payload, timeout=remaining(timeout)
-            )
-            checkpoint()
+            client = _http_client()
+            left = time_left(timeout)
+            if split_deadline is None:
+                payload["timeout_ms"] = max(1, min(600_000, int(left * 1000)))
+                response = client.post(url, json=payload, timeout=left)
+            else:
+                # Serialize the potentially large input first. Only the small
+                # timeout field is appended after taking the worker budget.
+                encoded = json.dumps(
+                    payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode("utf-8")
+                worker_ms = max(1, min(600_000, int(time_left(timeout) * 1000)))
+                timeout_field = f',"timeout_ms":{worker_ms}}}'.encode("ascii")
+                request = client.build_request(
+                    "POST",
+                    url,
+                    content=b"".join((memoryview(encoded)[:-1], timeout_field)),
+                    headers={"Content-Type": "application/json"},
+                )
+                request.extensions["timeout"] = httpx.Timeout(
+                    time_left(timeout)
+                ).as_dict()
+                response = client.send(request)
+            time_left(timeout)
             response.raise_for_status()
             record_compute_result()
             body = response.json()
-            vectors = _ordered_embeddings_from_response(body.get("data"), len(texts))
+            vectors = _ordered_embeddings_from_response(body.get("data"), count)
             if purpose == "query" and query_embedding_service_url():
                 expected = (
                     dimensions
@@ -751,7 +904,16 @@ def _post_embedding_batch(
                 ):
                     raise ValueError("Query worker returned invalid vectors")
                 increment("search.embedding.query_worker")
-            checkpoint()
+            time_left(timeout)
+            guidance = _embedding_batch_guidance(os.getpid(), url, payload["model"])
+            size = parse_preferred_embedding_batch_size_header(
+                response.headers.get(PREFERRED_EMBEDDING_BATCH_SIZE_HEADER)
+            )
+            priority = payload["priority"]
+            # Health-only receivers never issue response advice. Once a
+            # receiver has given it, withdrawal must not resurrect old health.
+            if size is not None or priority in guidance:
+                guidance[priority] = size
             return vectors
         except (
             httpx.ConnectError,
@@ -771,9 +933,20 @@ def _post_embedding_batch(
                     attempt=attempt + 1,
                     max_attempts=2,
                 ):
-                    time.sleep(remaining(_EMBEDDING_RETRY_BACKOFF_SECONDS))
-                    checkpoint()
+                    time.sleep(time_left(_EMBEDDING_RETRY_BACKOFF_SECONDS))
+                    time_left(timeout)
         except (httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
+            if (
+                count > 1
+                and isinstance(exc, httpx.HTTPStatusError)
+                and "retry-after" not in exc.response.headers
+            ):
+                if exc.response.status_code == 413:
+                    raise _EmbeddingBatchRejectedError from exc
+                if exc.response.status_code == 422:
+                    maximum = rejected_embedding_input_limit(exc.response.text, count)
+                    if maximum is not None:
+                        raise _EmbeddingBatchRejectedError(maximum) from exc
             # The server already received the request: a read timeout means it
             # is still encoding, and retrying would queue a second identical
             # encode behind the first and amplify load on an already-saturated

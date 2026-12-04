@@ -291,7 +291,7 @@ def test_pinned_profile_contract_admits_only_the_derived_resend():
 def test_plain_path_resends_without_thinking(caplog, first):
     """The no-validator rung's one retry is the thinking-disabled resend.
 
-    It used to re-issue the request byte-identically, thinking on, at the
+    It must not re-issue the request byte-identically, thinking on, at the
     same cap -- the reply that had just reasoned the whole budget away.
     """
     calls, result = _run(M3, [first, (VALID, "stop")], caplog, validator=None)
@@ -330,3 +330,24 @@ def test_plain_path_keeps_identical_reissue_where_thinking_stays_on(caplog):
     (line,) = _events(caplog, "llm_parse_retry")
     assert "failure_kind=reasoning_exhausted" in line
     assert not _events(caplog, "llm_reasoning_exhausted_retry")
+
+
+def test_repair_attempt_and_recovery_log_at_info(caplog):
+    """A repair that recovers is routine (most do): neither line is a warning."""
+    calls, result = _run("gpt-4o", [("not json", "stop"), (VALID, "stop")], caplog)
+
+    assert len(calls) == 2
+    assert not isinstance(result, LiteLLMClientError)
+    assert _levels(caplog, "llm_structured_repair_attempted") == [logging.INFO]
+    assert _levels(caplog, "llm_structured_repair_succeeded") == [logging.INFO]
+    assert not _events(caplog, "llm_structured_repair_exhausted")
+
+
+def test_repair_that_does_not_recover_still_warns(caplog):
+    """The attempt is INFO, but an exhausted repair is the actionable WARNING."""
+    calls, error = _run("gpt-4o", [("not json", "stop"), ("still not", "stop")], caplog)
+
+    assert len(calls) == 2
+    assert isinstance(error, StructuredOutputRepairError)
+    assert _levels(caplog, "llm_structured_repair_attempted") == [logging.INFO]
+    assert _levels(caplog, "llm_structured_repair_exhausted") == [logging.WARNING]

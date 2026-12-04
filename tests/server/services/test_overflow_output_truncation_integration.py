@@ -5,6 +5,7 @@ import logging
 import re
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -19,10 +20,21 @@ from tests.server.services.test_durable_window_pipeline import pipeline as pipel
 from tests.server.services.test_overflow_policy_revalidation import (
     _make_due,
     _respond,
-    _state,
+)
+from tests.server.services.test_overflow_policy_revalidation import (
+    _state as _current_state,
 )
 
 _TURNS = 8
+# The checkpoint of each window the worker skipped, as it stood just before the
+# skip closed it (closing replaces it with ``{"stage": "retired"}``).
+_SKIPPED_CHECKPOINTS: dict[str, dict[str, Any]] = {}
+
+
+def _state(storage, window_id) -> tuple[Any, Any, dict[str, Any]]:
+    cursor, run, checkpoint = _current_state(storage, window_id)
+    skipped = _SKIPPED_CHECKPOINTS.get(window_id)
+    return cursor, run, checkpoint if skipped is None else skipped
 
 
 def _extraction_request(params) -> bool:
@@ -78,6 +90,17 @@ def _run(pipeline, monkeypatch, respond):
     )
     dispatch = Mock(side_effect=respond)
     monkeypatch.setattr(LiteLLMClient, "_completion_with_hard_timeout", dispatch)
+    _SKIPPED_CHECKPOINTS.clear()
+    skip = storage.skip_extraction_window
+
+    def capture_then_skip(window, token, reason, error):
+        run = storage.get_agent_run(f"window:{window.window_id}")
+        _SKIPPED_CHECKPOINTS[window.window_id] = run.generation_request_snapshot[
+            "overflow"
+        ]["checkpoint"]
+        return skip(window, token, reason, error)
+
+    monkeypatch.setattr(storage, "skip_extraction_window", capture_then_skip)
     assert client.post(
         "/api/publish_interaction", json=payload("truncated", force=True)
     ).json()["success"]
@@ -87,7 +110,8 @@ def _run(pipeline, monkeypatch, respond):
         worker.drain_org(storage.org_id, 1, 300)
     with storage._stream_sql(read_only=True) as db:
         window_id = db.query(
-            "SELECT window_id FROM extraction_cursors WHERE user_id='u' AND kind='profile'"
+            "SELECT window_id FROM extraction_windows "
+            "WHERE user_id='u' AND kind='profile' ORDER BY end_seq LIMIT 1"
         )[0]["window_id"]
     return storage, window_id, dispatch
 
@@ -113,7 +137,7 @@ def _request_counts(dispatch) -> dict[str, int]:
     return counts
 
 
-def test_truncated_request_is_held_after_bounded_dispatches(
+def test_truncated_request_is_skipped_after_bounded_dispatches(
     pipeline, monkeypatch, caplog
 ):
     storage, window_id, dispatch = _run(
@@ -131,10 +155,11 @@ def test_truncated_request_is_held_after_bounded_dispatches(
     assert max(checkpoint["truncated_requests"].values()) == (
         MAX_TRUNCATED_REQUEST_DISPATCHES
     )
-    assert cursor["retry_at"] == float("inf")
-    assert cursor["last_error"] == "input_budget_exceeded"
+    # The capacity hold skips the window rather than parking it.
+    assert window_id in _SKIPPED_CHECKPOINTS
+    assert cursor["window_id"] is None and cursor["last_error"] is None
     assert storage.extraction_status("u", "truncated") == {
-        "status": "failed",
+        "status": "skipped",
         "reason": "input_budget_exceeded",
     }
     assert storage.count_all_profiles() == 0
@@ -159,7 +184,15 @@ def test_other_parse_failures_keep_retrying(
 def test_request_that_finishes_after_transient_truncation_is_learned(
     pipeline, monkeypatch, caplog
 ):
-    """Reasoning truncation is often transient; a later identical dispatch can finish."""
+    """Reasoning truncation is often transient; a later identical dispatch can finish.
+
+    A profile chunk child never resends a cut-off request unchanged: it halves
+    its batch (``profile_write_batches``) and fails fast once a single profile
+    is cut off, as an ordinary window retry (not a capacity skip). The retry
+    resends that single-profile request, which the coordinator still bounds at
+    ``MAX_TRUNCATED_REQUEST_DISPATCHES`` and which here finishes within that
+    bound.
+    """
     truncate = _failing_extraction("length", "")
     sent: dict[str, int] = {}
 
@@ -179,7 +212,11 @@ def test_request_that_finishes_after_transient_truncation_is_learned(
     assert MAX_TRUNCATED_REQUEST_DISPATCHES > 2
     assert storage.extraction_status("u", "truncated")["status"] == "done"
     assert storage.count_all_profiles() > 0
-    assert "OutputTruncatedRequestError" not in caplog.text
+    # The fail-fast retry, and the single-profile request it resent.
+    assert "event=profile_write_batch_truncated" in caplog.text
+    assert "next_size=1" in caplog.text
+    assert "error_type=ProfileWriteTruncatedError" in caplog.text
+    assert "event=extraction_window_skipped" not in caplog.text
 
 
 def _thinking_disabled(params) -> bool:
@@ -207,7 +244,11 @@ def test_thinking_disabled_resend_has_its_own_truncation_budget(pipeline, monkey
 
     The window is held only after the thinking-disabled request itself was
     truncated ``MAX_TRUNCATED_REQUEST_DISPATCHES`` times, never because the
-    thinking-on dispatches used up a shared count first.
+    thinking-on dispatches used up a shared count first. A profile chunk child
+    asks for a smaller batch after each cut-off reply, so each batch size is
+    its own request: every thinking-on form is sent once and recorded as
+    reasoning-exhausted, and only the final single-profile request, resent by
+    re-armed turns, reaches the cap in its thinking-disabled form.
     """
     _select_minimax_m3(pipeline, monkeypatch)
     storage, window_id, dispatch = _run(
@@ -219,16 +260,23 @@ def test_thinking_disabled_resend_has_its_own_truncation_budget(pipeline, monkey
         for call in dispatch.call_args_list
         if _extraction_request(call.args[0])
     ]
+
+    def identity(params) -> str:
+        return json.dumps(params.get("messages"), sort_keys=True, default=str)
+
     thinking_on = [params for params in extraction if not _thinking_disabled(params)]
     resends = [params for params in extraction if _thinking_disabled(params)]
-    assert len(thinking_on) == 1
-    assert len(resends) == MAX_TRUNCATED_REQUEST_DISPATCHES
-    assert sorted(checkpoint["truncated_requests"].values()) == [
-        1,
-        MAX_TRUNCATED_REQUEST_DISPATCHES,
-    ]
-    assert len(checkpoint["reasoning_exhausted_requests"]) == 1
-    assert cursor["last_error"] == "input_budget_exceeded"
+    on_counts = {identity(params) for params in thinking_on}
+    assert len(on_counts) == len(thinking_on)
+    resend_counts: dict[str, int] = {}
+    for params in resends:
+        resend_counts[identity(params)] = resend_counts.get(identity(params), 0) + 1
+    assert max(resend_counts.values()) == MAX_TRUNCATED_REQUEST_DISPATCHES
+    assert max(checkpoint["truncated_requests"].values()) == (
+        MAX_TRUNCATED_REQUEST_DISPATCHES
+    )
+    assert len(checkpoint["reasoning_exhausted_requests"]) == len(thinking_on)
+    assert window_id in _SKIPPED_CHECKPOINTS and cursor["window_id"] is None
 
 
 def test_thinking_disabled_resend_answer_flows_through(pipeline, monkeypatch, caplog):

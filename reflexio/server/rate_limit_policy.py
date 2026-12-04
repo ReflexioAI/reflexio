@@ -35,8 +35,7 @@ def _rules(name: str) -> str:
 class RateLimitPolicy:
     """One policy owns backend selection, rule scopes and outage behavior."""
 
-    enabled: bool
-    storage_url: str
+    storage_url: str | None
     strategy: str
     key_prefix: str
     application: str
@@ -52,9 +51,9 @@ class RateLimitPolicy:
         fallback = env_str("RATELIMIT_IN_MEMORY_FALLBACK")
         if fallback != "inherit":
             fallback = _rules("RATELIMIT_IN_MEMORY_FALLBACK")
+        storage_url = env_str("RATELIMIT_STORAGE_URL", "memory://")
         return cls(
-            enabled=_boolean("RATELIMIT_ENABLED", True),
-            storage_url=env_str("RATELIMIT_STORAGE_URL", "memory://"),
+            storage_url=None if storage_url == "off" else storage_url,
             strategy=env_str("RATELIMIT_STRATEGY", "fixed-window"),
             key_prefix=env_str("RATELIMIT_KEY_PREFIX"),
             application=_rules("RATELIMIT_APPLICATION"),
@@ -66,8 +65,10 @@ class RateLimitPolicy:
     def dependency_values(self) -> Mapping[str, Any]:
         """Closed integration contract; response metadata belongs to the SDK."""
         return {
-            C.ENABLED: self.enabled,
-            C.STORAGE_URL: self.storage_url,
+            C.ENABLED: self.storage_url is not None,
+            # SlowAPI constructs counters even when disabled. Keep that unused
+            # counter local so off mode never needs a remote counter service.
+            C.STORAGE_URL: self.storage_url or "memory://",
             C.STRATEGY: self.strategy,
             C.KEY_PREFIX: self.key_prefix,
             C.APPLICATION_LIMITS: self.application,

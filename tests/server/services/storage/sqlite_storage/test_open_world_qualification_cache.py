@@ -448,13 +448,17 @@ def test_upgrade_from_pre_task_9_schema_installs_table_and_triggers(
 ) -> None:
     baseline = SQLiteStorage(org_id="open-world-qualification", db_path=db_path)
     try:
-        # optimizer_kind="gepa" (not a legacy kind) so re-running migrate() on
-        # the second, upgraded instance does not itself retire this sentinel
-        # job as part of unrelated legacy-optimizer cleanup -- that would
+        # optimizer_kind="offline_tuner_open_world" because it is the only
+        # kind no storage-open sweep retires: migrate() retires active GEPA
+        # jobs whose lease has expired (the optimizer is retired), and active
+        # offline_tuner_legacy / optimizer_legacy_unknown jobs. A sentinel of
+        # any other kind would be rewritten by that unrelated cleanup and
         # confound this test's "unrelated data survives" assertion below.
         sentinel_job = baseline.create_playbook_optimization_job(
             schemas.PlaybookOptimizationJob(
-                optimizer_kind="gepa", target_kind="agent_playbook", target_id=1
+                optimizer_kind="offline_tuner_open_world",
+                target_kind="agent_playbook",
+                target_id=1,
             )
         )
     finally:

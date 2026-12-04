@@ -1,7 +1,6 @@
 """Corrected declarations resume frozen extraction without resetting its quota."""
 
 import json
-import math
 import socket
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -22,13 +21,13 @@ from tests.server.services.test_durable_window_pipeline import pipeline as pipel
     "model", ["openai/gpt-4o", "minimax/MiniMax-M3", "zai/glm-4.7"]
 )
 @pytest.mark.parametrize(
-    "mode", ["recover", "policy_changed", "capacity", "operator_capacity", "output_cap"]
+    "mode", ["recover", "policy_changed", "capacity", "output_cap"]
 )
 def test_corrected_context_declaration_resumes_only_the_original_contract(
     pipeline, monkeypatch, mode, model
 ):
     engine, worker, http = pipeline
-    capacity_mode = mode in {"capacity", "operator_capacity"}
+    capacity_mode = mode == "capacity"
     storage = engine.get_storage()
     with storage._stream_sql(read_only=True) as db:
         started = db.now()
@@ -132,9 +131,28 @@ def test_corrected_context_declaration_resumes_only_the_original_contract(
     ).json()["success"]
     assert worker.drain_org(storage.org_id, 1, 300) == 0
     assert dispatched == [] and storage.count_all_profiles() == 0
-    reason = (
-        "input_budget_exceeded" if capacity_mode else "input_budget_configuration_error"
-    )
+    if capacity_mode:
+        # A capacity hold is no longer parked for a corrected declaration: the
+        # window is skipped at once, unlearned, and the cursor moves past it.
+        assert storage.extraction_status("u", "declaration-recovery") == {
+            "status": "skipped",
+            "reason": "input_budget_exceeded",
+        }
+        with storage._stream_sql(read_only=True) as db:
+            skipped = db.query(
+                "SELECT completed_seq,window_id,attempts,last_error "
+                "FROM extraction_cursors WHERE user_id=? AND kind=?",
+                ("u", "profile"),
+            )[0]
+        assert skipped == {
+            "completed_seq": 10,
+            "window_id": None,
+            "attempts": 0,
+            "last_error": None,
+        }
+        complete.assert_not_called()
+        return
+    reason = "input_budget_configuration_error"
     assert storage.extraction_status("u", "declaration-recovery") == {
         "status": "failed",
         "reason": reason,
@@ -145,11 +163,7 @@ def test_corrected_context_declaration_resumes_only_the_original_contract(
             ("u", "profile"),
         )[0]
     assert cursor["attempts"] == 1
-    assert (
-        math.isinf(cursor["retry_at"])
-        if capacity_mode
-        else cursor["retry_at"] == started + 1
-    )
+    assert cursor["retry_at"] == started + 1
     run_id = f"window:{cursor['window_id']}"
     parent = storage.get_agent_run(run_id)
     manifest = parent.generation_request_snapshot["overflow"]
@@ -187,19 +201,6 @@ def test_corrected_context_declaration_resumes_only_the_original_contract(
         storage.get_agent_run(run_id).generation_request_snapshot["overflow"]
         == manifest
     )
-    if mode == "operator_capacity":
-        from reflexio.server.services.extraction.input_recovery import (
-            apply_input_budget_recovery,
-            plan_input_budget_recovery,
-        )
-
-        receipt = plan_input_budget_recovery(storage, cursor["window_id"])
-        assert receipt["recoverable"]
-        apply_input_budget_recovery(storage, receipt)
-        assert (
-            storage.get_agent_run(run_id).generation_request_snapshot["overflow"]
-            == manifest
-        )
     elapsed[0] = 2.0
     result = worker.drain_org(storage.org_id, 1, 300)
     after = storage.get_agent_run(run_id)
@@ -207,7 +208,7 @@ def test_corrected_context_declaration_resumes_only_the_original_contract(
     assert frozen["source_digest"] == manifest["source_digest"]
     assert frozen["chunk_digests"] == manifest["chunk_digests"]
     assert frozen["attempt_limit"] == manifest["attempt_limit"] == 128
-    if mode in {"recover", "operator_capacity", "output_cap"}:
+    if mode in {"recover", "output_cap"}:
         assert result == 1 and storage.count_all_profiles() == 1
         assert complete.call_count == 1
         assert len(dispatched) == len(frozen["attempts"]) == 2
@@ -238,9 +239,5 @@ def test_corrected_context_declaration_resumes_only_the_original_contract(
                 "SELECT retry_at,attempts FROM extraction_cursors WHERE user_id=? AND kind=?",
                 ("u", "profile"),
             )[0]
-        assert (
-            math.isinf(held["retry_at"])
-            if capacity_mode
-            else held["retry_at"] == started + 4
-        )
-        assert held["attempts"] == (1 if capacity_mode else 2)
+        assert held["retry_at"] == started + 4
+        assert held["attempts"] == 2

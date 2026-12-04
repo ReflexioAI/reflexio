@@ -8,15 +8,21 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import reflexio
 from reflexio.cli.env_loader import (
+    block_implicit_dotenv_walkup,
     load_local_launch_env,
     local_instance_env_path,
     local_worker_env,
 )
-from reflexio.cli.utils import ServiceConfig, get_env_port, run_services
+from reflexio.cli.utils import (
+    ServiceConfig,
+    get_env_port,
+    run_services,
+)
 from reflexio.inference_launch import ordinary_inference_launch
 
 logger = logging.getLogger(__name__)
@@ -334,8 +340,42 @@ def _ensure_nextjs_dependencies(project_dir: Path) -> bool:
     return True
 
 
+def start_embedded_backend(
+    *,
+    host: str,
+    port: int,
+    on_starting: Callable[[bool], None] | None = None,
+) -> None:
+    """Prepare the local instance and observe its supervised startup.
+
+    The observer sees SDK preparation and retries as startup. A live SQLite
+    migration may finish even when it exceeds a normal listener readiness wait.
+    """
+    block_implicit_dotenv_walkup()
+    args = argparse.Namespace(only="backend", backend_host=host, backend_port=port)
+    try:
+        _execute(
+            args,
+            embedded_backend=True,
+            on_starting=on_starting,
+        )
+    finally:
+        if on_starting is not None:
+            on_starting(False)
+
+
 def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
     """Execute the run-services command."""
+    _execute(args, storage=storage)
+
+
+def _execute(
+    args: argparse.Namespace,
+    *,
+    storage: str | None = None,
+    embedded_backend: bool = False,
+    on_starting: Callable[[bool], None] | None = None,
+) -> None:
     load_local_launch_env()
 
     # Banner so any captured stdout (e.g. ~/.reflexio/logs/server.log via the
@@ -343,7 +383,9 @@ def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
     # lifetime instead of blurring into output from a previous run.
     bar = "=" * 64
     ts = time.strftime("%Y-%m-%d %H:%M:%S %Z")
-    print(f"\n{bar}\n=== NEW REFLEXIO SERVER START — {ts} ===\n{bar}\n")
+    startup_message = f"\n{bar}\n=== NEW REFLEXIO SERVER START — {ts} ===\n{bar}\n"
+    if not embedded_backend:
+        print(startup_message)
 
     ports = resolve_ports(args, defaults=DEFAULT_OSS_PORTS)
     os.environ["API_BACKEND_URL"] = os.environ.get(
@@ -354,22 +396,32 @@ def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
     only = parse_only_flag(args.only, {"backend", "docs"})
     if "backend" in only or storage is not None:
         from reflexio.cli.config_upgrade import prepare_local_config
-        from reflexio.cli.utils import ensure_requested_ports_available
+        from reflexio.cli.utils import (
+            ensure_requested_ports_available,
+            get_stop_request_path,
+            remove_pidfile,
+        )
 
         # Explicit storage selection writes even when only docs are requested.
         # Do not rewrite a live predecessor's settings before a failed start.
         ensure_requested_ports_available(
             {"backend": ports["backend"]}, host=args.backend_host
         )
+        if embedded_backend:
+            # Discard an old request before preparation. From here the
+            # supervisor preserves a stop sent to this launch before bind.
+            remove_pidfile(get_stop_request_path("backend", ports["backend"]))
+            if on_starting is not None:
+                on_starting(True)
         if storage is None:
-            prepare_local_config()
-    if "backend" in only or storage is not None:
+            prepare_local_config(require_sqlite=embedded_backend)
+
         from reflexio.cli.bootstrap_config import (
             resolve_storage,
             save_storage_to_config,
         )
 
-        resolved = resolve_storage(storage)
+        resolved = "sqlite" if embedded_backend else resolve_storage(storage)
         os.environ["REFLEXIO_STORAGE"] = resolved
         if storage is not None:
             from reflexio.cli.env_loader import set_env_var
@@ -396,7 +448,26 @@ def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
     if "embedding" in only:
         services.append(build_embedding_service(ports))
 
-    if "backend" in only:
+    if embedded_backend:
+        services.append(
+            ServiceConfig(
+                name="backend",
+                command=[
+                    sys.executable,
+                    "-m",
+                    "reflexio.server._embedded",
+                    "--host",
+                    args.backend_host,
+                    "--port",
+                    str(ports["backend"]),
+                ],
+                env=local_worker_env(),
+                # Uvicorn completes lifespan before binding the socket.
+                ready_marker="Uvicorn running on",
+                watch_listener_startup=True,
+            )
+        )
+    elif "backend" in only:
         reload = not args.no_reload
         # Dev mode (--reload) is always single-worker; coerce silently so
         # users running with default flags (reload on, workers default 2)
@@ -441,5 +512,15 @@ def execute(args: argparse.Namespace, *, storage: str | None = None) -> None:
         return
 
     started_ports = {s.name: ports[s.name] for s in services}
-    print(f"Starting services: {', '.join(s.name for s in services)}")
-    run_services(services, started_ports)
+    service_message = f"Starting services: {', '.join(s.name for s in services)}"
+    if embedded_backend:
+        run_services(
+            services,
+            started_ports,
+            required_service="backend",
+            on_starting=on_starting,
+            startup_message=f"{startup_message}\n{service_message}",
+        )
+    else:
+        print(service_message)
+        run_services(services, started_ports)

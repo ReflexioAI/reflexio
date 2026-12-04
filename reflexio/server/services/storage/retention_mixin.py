@@ -94,7 +94,7 @@ def probe_retention_targets_individually(
 
     Takes ``Any`` rather than ``RetentionMixin`` because the sweep also falls
     back to it for a storage that never mixed the hook in (test doubles, a
-    backend without retention), exactly as it used to call these methods.
+    backend without retention).
 
     Args:
         storage (Any): Provides ``count_retention_target_rows`` and, optionally,
@@ -472,8 +472,9 @@ class RetentionMixin(ABC):
     ) -> int:
         """Apply fixed optimization terminal and staging retention ownership.
 
-        Enterprise SQL backends override the protected hook. OSS backends have
-        no provider/publication staging tables and therefore return zero.
+        Backends override the protected hook: the enterprise SQL backends, and
+        SQLite for the local install's open-world history. A backend that does
+        not reclaims nothing and returns zero.
         """
         if older_than_epoch < 0 or stale_before_epoch < 0:
             raise ValueError("optimization retention cutoffs must be non-negative")

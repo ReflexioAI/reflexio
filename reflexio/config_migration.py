@@ -324,6 +324,52 @@ def normalize_legacy_config_shape(data: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def retained_eligibility_route(
+    previous: object, selected: object, existing: str | None
+) -> str | None:
+    """Keep the last explicit route when the new policy bypasses the gate."""
+    if selected is not False:
+        return None
+    return previous if isinstance(previous, str) and previous else existing
+
+
+def retire_extraction_eligibility_switch(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    """Convert legacy gate policy and return the model needed by older work.
+
+    The storage owner retains the second result as upgrade evidence, outside
+    the writable configuration schema. Validate the legacy spelling before
+    resolving the historical effective gateway model.
+    """
+    if "skip_should_run_check" not in payload:
+        return payload, None
+
+    try:
+        skip = _LEGACY_POLICY_BOOL.validate_python(payload["skip_should_run_check"])
+    except ValidationError:
+        raise StoredConfigurationError(
+            "Invalid historical eligibility switch"
+        ) from None
+
+    raw_llm = payload.get("llm_config")
+    if raw_llm is not None and not isinstance(raw_llm, dict):
+        raise StoredConfigurationError("Invalid historical eligibility model policy")
+    llm = raw_llm or {}
+    model = llm.get("should_run_model_name")
+    if model is not None and not isinstance(model, str):
+        raise StoredConfigurationError("Invalid historical eligibility model policy")
+
+    current = dict(canonicalize_custom_endpoint_policy(payload))
+    del current["skip_should_run_check"]
+    if not skip:
+        return current, None
+    models = current.get("llm_config") or {}
+    historical_model = models.get("should_run_model_name")
+    current["llm_config"] = {**models, "should_run_model_name": False}
+    return current, historical_model or None
+
+
 def canonicalize_custom_endpoint_policy(payload: dict[str, Any]) -> dict[str, Any]:
     """Retain the historical effective text model, not its ignored overrides."""
     keys = payload.get("api_key_config")
@@ -553,6 +599,7 @@ def canonicalize_config_document(payload: dict[str, Any]) -> dict[str, Any]:
     This explicit migration interface does not connect to storage or select a
     new backend. Persist the validated backend tag before dropping historical
     HTTP selectors, whose presence otherwise influences untagged storage.
+    Historical custom routes need a versioned storage owner to retain them.
     """
     from reflexio.extraction_window_migration import (
         EXTRACTION_WINDOW_FIELDS,
@@ -561,7 +608,13 @@ def canonicalize_config_document(payload: dict[str, Any]) -> dict[str, Any]:
     from reflexio.models.config_schema import validate_stored_config
 
     try:
-        converted = canonicalize_stored_config_fields(payload)
+        projected, historical_model = retire_extraction_eligibility_switch(payload)
+        if historical_model is not None:
+            raise ConfigurationMigrationError(
+                "Prepare the versioned configuration to preserve the historical "
+                "extraction eligibility model."
+            )
+        converted = canonicalize_stored_config_fields(projected)
         if EXTRACTION_WINDOW_FIELDS.intersection(converted):
             # Storage owners must reject ignored new names in an older physical
             # generation before reaching this logical canonicalizer. Explicit

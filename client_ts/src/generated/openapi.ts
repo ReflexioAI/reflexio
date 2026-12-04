@@ -2216,19 +2216,7 @@ export interface paths {
         };
         /**
          * My Config Endpoint
-         * @description Return raw storage credentials for the caller's org.
-         *
-         *     Enablement is controlled by two independent opt-ins so the endpoint
-         *     is closed by default on unauthenticated self-host deployments:
-         *
-         *     - ``request.app.state.my_config_enabled`` — set to True by
-         *       :func:`create_app` when the host wires in a Bearer-auth
-         *       ``get_org_id`` dependency, so enterprise callers are always
-         *       authenticated before they reach this route.
-         *     - ``REFLEXIO_ALLOW_MY_CONFIG=true`` — OS self-host escape hatch.
-         *
-         *     If neither is set we return a closed response instead of a 404 so
-         *     the CLI can display an actionable hint.
+         * @description Return storage settings for the authenticated organization.
          */
         get: operations["my_config_endpoint_api_my_config_get"];
         put?: never;
@@ -2505,6 +2493,206 @@ export interface paths {
         put?: never;
         /** Cancel Pending Tool Call */
         post: operations["cancel_pending_tool_call_api_pending_tool_calls__pending_tool_call_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Offline Tuner
+         * @description Start one tuner turn now and run its model calls in background.
+         *
+         *     Args:
+         *         body (OfflineTunerRunRequest): Which tuner to run.
+         *         response (Response): Downgraded to 200 when the queue is empty.
+         *         background_tasks (BackgroundTasks): Carries the paid half.
+         *         started (float): ``time.monotonic()`` when handling began.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         OfflineTunerRunResponse: 202 ``accepted`` (with the playbook and job
+         *         for the playbook tuner), or 200 ``queue_empty`` when every playbook or
+         *         profile already had its turn today.
+         *
+         *     Raises:
+         *         HTTPException: 409 with ``code`` ``offline_tuner_disabled``,
+         *             ``attempt_already_running``, ``needs_embeddings``,
+         *             ``tuner_not_composed``, ``evidence_not_eligible``,
+         *             ``admission_timed_out``, ``learning_held``, or a spending gate's
+         *             ``daily_cap_reached``, ``rate_limit_paused``,
+         *             ``codex_allowance_low`` or ``codex_allowance_unknown``.
+         */
+        post: operations["run_offline_tuner_api_offline_tuner_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Offline Tuner Status
+         * @description Return the switch, any running attempt, today's queue and recent ticks.
+         *
+         *     Args:
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         OfflineTunerStatusResponse: The status read model.
+         */
+        get: operations["get_offline_tuner_status_api_offline_tuner_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Offline Tuner Switch
+         * @description Turn every offline tuner on or off.
+         *
+         *     Turning it off also stops a run already in flight before its next model
+         *     call, because each dispatch re-reads the saved switch.
+         *
+         *     Args:
+         *         body (OfflineTunerConfigRequest): The new switch value.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         OfflineTunerConfigResponse: The switch as saved.
+         *
+         *     Raises:
+         *         HTTPException: 409 ``tuner_not_composed`` when this app's configurator
+         *             has no offline-tuner switch.
+         */
+        put: operations["set_offline_tuner_switch_api_offline_tuner_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Pending Profile Corrections
+         * @description Return one page of pending corrections, oldest first.
+         *
+         *     Args:
+         *         after (int): The previous page's ``next_cursor``; 0 starts the scan.
+         *         limit (int): Most proposals the page scans.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         PendingProfileCorrectionPage: The page and its continuation cursor.
+         *
+         *     Raises:
+         *         HTTPException: 409 ``tuner_not_composed`` when this storage holds no
+         *             profile tuner corrections.
+         */
+        get: operations["list_pending_profile_corrections_api_offline_tuner_profiles_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/profiles/{proposal_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Profile Correction
+         * @description Make a pending correction the profile's canonical successor.
+         *
+         *     Repeating it returns the same successor.
+         *
+         *     Args:
+         *         proposal_id (UUID): The correction's id.
+         *         body (ProfileCorrectionReviewRequest): The proposal's owner.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         ProfileCorrectionReviewResponse: ``confirmed`` and the successor id.
+         *
+         *     Raises:
+         *         HTTPException: 404 ``proposal_not_found``; 409 ``tuner_not_composed``,
+         *             ``offline_tuner_disabled``, ``learning_held``, ``profile_work_busy``,
+         *             ``subject_erasing``,
+         *             ``proposal_closed`` or ``proposal_changed``.
+         */
+        post: operations["confirm_profile_correction_api_offline_tuner_profiles__proposal_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/offline_tuner/profiles/{proposal_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reject Profile Correction
+         * @description Stop serving a pending correction and never propose it again.
+         *
+         *     Args:
+         *         proposal_id (UUID): The correction's id.
+         *         body (ProfileCorrectionReviewRequest): The proposal's owner.
+         *         context (RequestContext): The org's request context.
+         *
+         *     Returns:
+         *         ProfileCorrectionReviewResponse: ``rejected``, also when it already was.
+         *
+         *     Raises:
+         *         HTTPException: 404 ``proposal_not_found``; 409 ``tuner_not_composed``,
+         *             ``subject_erasing``, ``proposal_closed`` or ``proposal_changed``.
+         */
+        post: operations["reject_profile_correction_api_offline_tuner_profiles__proposal_id__reject_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4055,16 +4243,18 @@ export interface components {
          * @description Arrival-range coverage across the request's eligible extractor kinds.
          *
          *     Transient errors stay pending and retry. Historical requests without
-         *     admission metadata return not_tracked. Input-budget or configuration failures,
-         *     and windows that exhausted their retries (reason ``retry_exhausted``), remain
-         *     incomplete and report failed until explicitly recovered.
+         *     admission metadata return not_tracked. Configuration failures, and windows
+         *     that exhausted their retries (reason ``retry_exhausted``), remain incomplete
+         *     and report failed until explicitly recovered. A window too large for the
+         *     input budget is closed without learning so later inputs proceed; its
+         *     requests report skipped (reason ``input_budget_exceeded``), which is final.
          */
         LearningStatusResponse: {
             /**
              * Status
              * @enum {string}
              */
-            status: "pending" | "processing" | "done" | "failed" | "not_tracked";
+            status: "pending" | "processing" | "done" | "skipped" | "failed" | "not_tracked";
             /** Reason */
             reason?: string | null;
         };
@@ -4162,6 +4352,134 @@ export interface components {
             delta: number;
         };
         /**
+         * OfflineTunerConfigRequest
+         * @description The one on/off switch shared by every offline tuner.
+         */
+        OfflineTunerConfigRequest: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /**
+         * OfflineTunerConfigResponse
+         * @description The switch as saved.
+         */
+        OfflineTunerConfigResponse: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /**
+         * OfflineTunerRefusal
+         * @description 409 body of a refused tuner request.
+         */
+        OfflineTunerRefusal: {
+            detail: components["schemas"]["OfflineTunerRefusalDetail"];
+        };
+        /**
+         * OfflineTunerRefusalDetail
+         * @description Why a tuner route refused. Extra keys carry structured context.
+         *
+         *     ``code`` is one of ``offline_tuner_disabled``, ``attempt_already_running``,
+         *     ``needs_embeddings``, ``tuner_not_composed``, ``evidence_not_eligible``,
+         *     ``admission_timed_out``, ``learning_held``, ``daily_cap_reached``,
+         *     ``rate_limit_paused``, ``codex_allowance_low`` or
+         *     ``codex_allowance_unknown``; for a profile correction review,
+         *     ``proposal_not_found`` (404), ``subject_erasing``, ``learning_held``, ``profile_work_busy``, ``proposal_closed`` or
+         *     ``proposal_changed``.
+         */
+        OfflineTunerRefusalDetail: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * OfflineTunerRunRequest
+         * @description Which tuner one run-now request starts.
+         */
+        OfflineTunerRunRequest: {
+            /**
+             * Tuner
+             * @enum {string}
+             */
+            tuner: "playbook" | "profile";
+        };
+        /**
+         * OfflineTunerRunResponse
+         * @description Answer to ``POST /api/offline_tuner/run``.
+         *
+         *     ``accepted`` (202) means the attempt's model calls are running in the
+         *     background; it does not mean anything was tuned. For the playbook tuner
+         *     the evidence is frozen first and the playbook and job are named; the
+         *     profile tuner's turn re-checks every gate and takes the next waiting
+         *     profile itself, so it names neither. ``queue_empty`` (200) means every
+         *     eligible playbook or profile already had its turn today, so nothing
+         *     started.
+         */
+        OfflineTunerRunResponse: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "accepted" | "queue_empty";
+            /**
+             * Tuner
+             * @enum {string}
+             */
+            tuner: "playbook" | "profile";
+            /** User Playbook Id */
+            user_playbook_id?: number | null;
+            /** Job Id */
+            job_id?: number | null;
+        };
+        /**
+         * OfflineTunerRunningAttempt
+         * @description An attempt holding a live lease right now.
+         */
+        OfflineTunerRunningAttempt: {
+            /** Job Id */
+            job_id: number;
+            /** User Playbook Id */
+            user_playbook_id: number;
+            /**
+             * Started At
+             * @description Unix seconds the attempt was frozen.
+             */
+            started_at: number;
+        };
+        /**
+         * OfflineTunerStatusResponse
+         * @description Answer to ``GET /api/offline_tuner/status``.
+         */
+        OfflineTunerStatusResponse: {
+            /** Enabled */
+            enabled: boolean;
+            playbook: components["schemas"]["PlaybookTunerStatus"];
+        };
+        /**
+         * OfflineTunerTick
+         * @description One playbook's most recent turn on one UTC day.
+         */
+        OfflineTunerTick: {
+            /** User Playbook Id */
+            user_playbook_id: number;
+            /**
+             * Progress Day
+             * @description UTC day, YYYY-MM-DD.
+             */
+            progress_day: string;
+            /** Outcome */
+            outcome: string;
+            /** Job Id */
+            job_id?: number | null;
+            /**
+             * Attempted At
+             * @description Unix seconds of the latest record.
+             */
+            attempted_at: number;
+        };
+        /**
          * OperationStatus
          * @enum {string}
          */
@@ -4227,6 +4545,48 @@ export interface components {
              * @default 0
              */
             progress_percentage?: number;
+        };
+        /**
+         * PendingProfileCorrection
+         * @description A provisional profile correction awaiting review.
+         */
+        PendingProfileCorrection: {
+            /** Proposal Id */
+            proposal_id: string;
+            /** User Id */
+            user_id: string;
+            /**
+             * Profile Id
+             * @description The profile the correction replaces.
+             */
+            profile_id: string;
+            /** Current Content */
+            current_content: string;
+            /** Proposed Content */
+            proposed_content: string;
+            /** Evidence */
+            evidence: components["schemas"]["ProfileCorrectionCitation"][];
+            /** Served Model */
+            served_model?: string | null;
+            /**
+             * Reserved At
+             * @description Unix seconds the decision was reserved.
+             */
+            reserved_at: number;
+        };
+        /**
+         * PendingProfileCorrectionPage
+         * @description Answer to ``GET /api/offline_tuner/profiles``.
+         *
+         *     Pass ``next_cursor`` back as ``after`` for the next page; it is null once
+         *     the scan reached the end. A page may hold fewer items than its limit
+         *     while ``next_cursor`` is set.
+         */
+        PendingProfileCorrectionPage: {
+            /** Items */
+            items: components["schemas"]["PendingProfileCorrection"][];
+            /** Next Cursor */
+            next_cursor?: number | null;
         };
         /** PendingToolCallListResponse */
         PendingToolCallListResponse: {
@@ -4459,6 +4819,20 @@ export interface components {
          */
         PlaybookStatus: "pending" | "approved" | "rejected";
         /**
+         * PlaybookTunerStatus
+         * @description The playbook tuner's durable state.
+         */
+        PlaybookTunerStatus: {
+            running?: components["schemas"]["OfflineTunerRunningAttempt"] | null;
+            /**
+             * Remaining Today
+             * @description Playbooks still waiting for today's turn (bounded). Null when the queue could not be read, which is not the same as zero.
+             */
+            remaining_today?: number | null;
+            /** Recent */
+            recent?: components["schemas"]["OfflineTunerTick"][];
+        };
+        /**
          * ProfileChangeLogView
          * @description User-facing ProfileChangeLog — uses ProfileView lists.
          */
@@ -4485,6 +4859,41 @@ export interface components {
             success: boolean;
             /** Profile Change Logs */
             profile_change_logs: components["schemas"]["ProfileChangeLogView"][];
+        };
+        /**
+         * ProfileCorrectionCitation
+         * @description One user message a profile correction cites.
+         */
+        ProfileCorrectionCitation: {
+            /** Interaction Id */
+            interaction_id: number;
+            /** Request Id */
+            request_id: string;
+            /** Quote */
+            quote: string;
+        };
+        /**
+         * ProfileCorrectionReviewRequest
+         * @description The owner of the proposal being confirmed or rejected.
+         */
+        ProfileCorrectionReviewRequest: {
+            /** User Id */
+            user_id: string;
+        };
+        /**
+         * ProfileCorrectionReviewResponse
+         * @description Answer to a confirm or reject. ``profile_id`` names a confirmed successor.
+         */
+        ProfileCorrectionReviewResponse: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "confirmed" | "rejected";
+            /** Proposal Id */
+            proposal_id: string;
+            /** Profile Id */
+            profile_id?: string | null;
         };
         /**
          * ProfileTimeToLive
@@ -9579,6 +9988,266 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PendingToolCallResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_offline_tuner_api_offline_tuner_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OfflineTunerRunRequest"];
+            };
+        };
+        responses: {
+            /** @description queue_empty: every playbook had its turn today. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRunResponse"];
+                };
+            };
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRunResponse"];
+                };
+            };
+            /** @description Refused; nothing ran. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_offline_tuner_status_api_offline_tuner_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerStatusResponse"];
+                };
+            };
+        };
+    };
+    set_offline_tuner_switch_api_offline_tuner_config_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OfflineTunerConfigRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerConfigResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_pending_profile_corrections_api_offline_tuner_profiles_get: {
+        parameters: {
+            query?: {
+                after?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PendingProfileCorrectionPage"];
+                };
+            };
+            /** @description Refused; nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_profile_correction_api_offline_tuner_profiles__proposal_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileCorrectionReviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileCorrectionReviewResponse"];
+                };
+            };
+            /** @description No such proposal. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Refused; nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reject_profile_correction_api_offline_tuner_profiles__proposal_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileCorrectionReviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileCorrectionReviewResponse"];
+                };
+            };
+            /** @description No such proposal. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
+                };
+            };
+            /** @description Refused; nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfflineTunerRefusal"];
                 };
             };
             /** @description Validation Error */

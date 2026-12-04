@@ -154,8 +154,8 @@ When the backend is selected, the launcher also starts the local inference
 service on port 8069 unless `REFLEXIO_EMBEDDING_SERVICE_URL` points to a remote
 service. It serves embeddings and the optional cross-encoder reranker; cloud
 embedding configurations still use it for reranking. The deployment-wide
-`REFLEXIO_RERANK_ENABLED` flag defaults to `true`. Set it to `false` to skip
-reranker model loading/prewarm and disable reranker requests. Automatic
+`REFLEXIO_RERANK_DEVICE` setting defaults to `cpu`. Set it to `off` to skip
+reranker loading and prewarming and disable reranker requests. Automatic
 unified-search relevance flooring (which includes reranking) remains separately
 off by default through `retrieval_floor.enabled`. If the loopback inference
 service is unavailable, automatic reranking is silently skipped and retrieval
@@ -311,6 +311,41 @@ configuration upgrades preserve originals and remove either known selector value
 Rollback uses the previous release and its original configuration, rather than a
 second runtime engine. This standardization does not establish online quality or
 cost improvements; measure those separately.
+
+#### Offline playbook tuning (local server)
+
+A local server can revise a user playbook from the sessions it was served in,
+using the same evidence-driven offline tuner as managed Reflexio. It is off by
+default; turn it on with `PUT /api/offline_tuner/config` and `{"enabled": true}`.
+The switch is saved in `~/.reflexio/configs/offline_tuner_<org>.json`,
+separate from the org config, so clearing learned data does not turn it off.
+When on, `POST /api/offline_tuner/run` with `{"tuner": "playbook"}` tunes the
+next playbook in today's queue: it answers 202 once the evidence is frozen and
+runs the model calls in the background (200 `queue_empty` when every playbook
+already had its turn today; 409 with a `code` when it refuses, for example
+`offline_tuner_disabled`, `attempt_already_running` or `needs_embeddings`).
+Its evidence is what your agent was served: local search results carry an
+`exposure_receipt` on each user playbook, and publishing the turn with that
+receipt in `retrieved_learnings` records the exposure.
+`GET /api/offline_tuner/status` reports the switch, any running attempt, the
+playbooks left today and recent outcomes. Tuning uses the configured generation
+model (an API-key provider or a `local-cli/<host>` route) and needs a working
+embedding provider. Two runs never overlap.
+
+The same switch runs the profile tuner: once a day it reads each user profile
+against the messages that arrived since it was last changed, with one model
+call per profile, and proposes a corrected profile when those messages
+contradict it. `POST /api/offline_tuner/run` with `{"tuner": "profile"}` runs
+the next waiting profile now (202, or 200 `queue_empty`). The scheduler
+alternates the two tuners, starting with the one that has more waiting.
+
+While the switch is on, the server also tunes on its own, within limits that
+protect your model allowance: one model call at a time, at most 10 calls per
+tuner per day on a `local-cli/<host>` subscription login (50 on an API key),
+only after 30 minutes without new sessions, a five-hour pause after the
+provider rate-limits a call, and, on `local-cli/codex`, only while at least a
+quarter of the Codex allowance is left. Run-now follows the same limits except
+the idle wait.
 
 [Read more about agent playbooks →](https://www.reflexio.ai/docs/concepts/agent-playbook)
 
@@ -592,6 +627,15 @@ is charged.
 An operator re-arms it with
 `reflexio.server.services.extraction.input_recovery.plan_input_budget_recovery`
 then `apply_input_budget_recovery`; a re-armed window gets one more attempt.
+A window that can never fit the input budget (`input_budget_exceeded`: the
+prompt, a protected record, output truncation or the provider attempt budget) is
+not parked: the worker skips it at once, without learning from it or billing it,
+and the user's later inputs are learned as usual; the next window does not
+reuse the skipped window's inputs as overlap context. Its requests report
+`learning_status` `skipped` with reason `input_budget_exceeded`, and the worker
+logs one WARNING `event=extraction_window_skipped` with the failure's class and
+source location. Configuration, integrity, replayed-failure and retry-ceiling
+holds still park for an operator.
 A partial window is evaluated after an optional completion hint or six hours of
 session inactivity by default. Both paths retain the usefulness judge; a negative
 judge result covers the input without generating learnings. Normal full windows
@@ -601,7 +645,8 @@ For operational measurement, `storage.learning_completion_report(start, end)`
 reports a mature acceptance cohort of at most 24 hours, using server acceptance
 time through coverage by every required extractor. Each publish counts once;
 queue waits and retries count toward the fixed 60-second target. Empty valid
-results count as coverage. The report includes overdue unfinished work and
+results count as coverage; a request covered by a skipped window counts as
+`skipped`, in the denominator but never on time. The report includes overdue unfinished work and
 unknown historical completion times in its denominator; erased/inapplicable
 inputs are explicit exclusions. It reads only bounded metadata pages, raises
 on incomplete pagination or its row cap, and cannot reconstruct erased or
@@ -724,6 +769,22 @@ the embedding `workload` from admission policy. Without that callback it returns
 inventing a revision. Additional metadata such as device and thread count can
 be returned by the callback.
 
+### Receiver guidance for HTTP embedding batches
+
+Inference workers that can derive a preferred request size may include
+`preferred_embedding_batch_sizes` in `/health` with separate `bulk` and
+`interactive` counts. The SDK reuses the health contract already discovered
+for that endpoint. An explicit legacy client override keeps its configured
+value. The isolated query path still sends one input per request.
+
+Stock colocated encoders derive the recommendation from the number of inputs
+the model scheduler can finish in one turn. A receiver with its own scheduler
+can instead supply its own guidance.
+
+Successful embedding responses also carry `Reflexio-Embedding-Batch-Size`
+when the receiver has guidance for the admitted priority. A proxy can learn
+the receiver's preferred size from its ordinary traffic.
+
 ### Search priority on a shared CPU worker
 
 Explicit query embedding requests always forward `purpose="query"`, including
@@ -741,6 +802,17 @@ ordering; cancellation, request deadlines, vector contents, and rerank policy
 are unchanged. This needs no additional worker or load balancer. Deploy the
 updated worker before the API, and verify full-search latency under competing
 interactive and bulk work before production promotion.
+
+### HTTP embedding size refusals
+
+When the service permanently rejects a multi-input batch with HTTP 413,
+the SDK splits only the refused batch. It also recognizes a FastAPI 422 that
+declares a smaller limit for the whole submitted input list. It reuses that
+limit for later batches in the same call. Other validation errors are returned
+unchanged. The smaller requests retain the
+original priority and share that batch's deadline, including any tighter
+caller deadline. Single-input refusals, a 413 with `Retry-After`, and temporary
+queue failures are returned as errors.
 
 ### Optional reserved search reranking
 
@@ -820,13 +892,12 @@ execution timeout is a run failure, rather than evidence of limiter contention.
 The direct explicit-operation executor also reserves before inspecting its queue,
 so a receipt completed while it waits is not executed from a stale snapshot.
 
-Both `REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT` and
-`REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` retain their current meanings
-and defaults. This architecture prerequisite retires no configuration. Database
-fences protect logical publication; they do not replace ownership of physical
-work that may still be running after a lease expires. Legacy outbox execution and
-synchronous library reruns remain separate follow-up consumers before any
-queue-wait setting can be retired.
+`REFLEXIO_AGGREGATION_CONCURRENCY_LIMIT` bounds physical aggregation work.
+The blocking HTTP endpoint waits for a durable receipt when storage and
+aggregation support it. Inline review and legacy direct execution return busy
+immediately when the physical capacity is full. Remove the retired
+`REFLEXIO_AGGREGATION_CONCURRENCY_TIMEOUT_SECONDS` assignment during upgrade.
+Existing deployments may still start with the old assignment present.
 
 The existing heartbeat stop still uses a five-second bounded join. A blocked
 renewal thread may therefore outlive that stop call; this change holds capacity

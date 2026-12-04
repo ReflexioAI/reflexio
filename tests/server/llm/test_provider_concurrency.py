@@ -3,6 +3,72 @@ import time
 import pytest
 
 import reflexio.server.llm._provider_concurrency as pc
+from reflexio.server._provider_capacity import resolve_provider_capacity_policy
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ("", (8, 8, 8, 8)),
+        ("16,openai=4,zai=2", (4, 2, 16, 16)),
+        ("16", (16, 16, 16, 16)),
+        ("16,default=2", (16, 16, 16, 2)),
+    ],
+)
+def test_provider_capacity_policy(monkeypatch, policy, expected):
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", policy)
+    default, overrides = resolve_provider_capacity_policy()
+    assert (
+        tuple(
+            overrides.get(provider, default)
+            for provider in ("openai", "zai", "anthropic", "default")
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy", "error"),
+    [
+        ("openai=2,default=16", "positive default capacity"),
+        ("0,openai=4", "positive default capacity"),
+        ("8,openai=0", "positive provider capacities"),
+        ("8,openai=private-label", "positive provider capacities"),
+        ("16,default=2,default=4", "unique provider names"),
+        ("16,openai=2,openai=2", "unique provider names"),
+    ],
+)
+def test_provider_capacity_rejects_invalid_values(monkeypatch, policy, error):
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", policy)
+    with pytest.raises(ValueError, match=error) as failure:
+        resolve_provider_capacity_policy()
+    assert "private-label" not in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", "16"),
+        ("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", ""),
+        ("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", "openai=4"),
+        ("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", "openai=private-limit"),
+    ],
+)
+def test_legacy_provider_capacity_cannot_resolve_even_if_policy_matches(
+    monkeypatch, name, value
+):
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", "16,openai=4")
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name) as failure:
+        resolve_provider_capacity_policy()
+    assert "REFLEXIO_LLM_PROVIDER_CAPACITY" in str(failure.value)
+    assert "private-limit" not in str(failure.value)
+
+
+@pytest.mark.parametrize("value", ["", " "])
+def test_shipped_blank_provider_override_selects_no_policy(monkeypatch, value):
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES", value)
+    assert resolve_provider_capacity_policy() == (8, {})
 
 
 def _hold(model, started, release, results, idx):
@@ -15,8 +81,7 @@ def _hold(model, started, release, results, idx):
 def test_caps_concurrent_holders_per_provider(monkeypatch):
     # Patch values rather than reloading: reload changes exception class
     # identity while the generation module still references the original.
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 2)
-    monkeypatch.setattr(pc, "_per_provider_cap", {})
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (2, {}))
     monkeypatch.setattr(pc, "_semaphores", {})
     monkeypatch.setattr(pc, "_ACQUIRE_TIMEOUT_SECONDS", 0.3)
     # Force a deterministic provider key (avoid network/model lookups).
@@ -64,7 +129,7 @@ def test_unknown_provider_not_capped(monkeypatch):
 def test_saturation_is_logged_without_dispatch(monkeypatch, caplog):
     monkeypatch.setattr(pc, "_provider_key", lambda _m: "openai")
     monkeypatch.setattr(pc, "_ACQUIRE_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 1)
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (1, {}))
     monkeypatch.setattr(pc, "_semaphores", {})
     with (
         pc.provider_slot("gpt-x"),
@@ -85,9 +150,8 @@ def _reset_registry():
 @pytest.mark.parametrize("provider", ["openai", "zai"])
 def test_every_resolved_provider_requires_a_permit(monkeypatch, provider):
     _reset_registry()
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 1)
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (1, {}))
     monkeypatch.setattr(pc, "_ACQUIRE_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(pc, "_per_provider_cap", {})
     monkeypatch.setattr(pc, "_provider_key", lambda _m: provider)
     with (
         pc.provider_slot("example"),
@@ -99,8 +163,7 @@ def test_every_resolved_provider_requires_a_permit(monkeypatch, provider):
 
 def test_per_provider_cap_override(monkeypatch):
     _reset_registry()
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 8)
-    monkeypatch.setattr(pc, "_per_provider_cap", {"zai": 2})
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (8, {"zai": 2}))
     assert pc._max_concurrency_for_provider("zai") == 2
     assert pc._max_concurrency_for_provider("openai") == 8
 
@@ -184,7 +247,7 @@ def test_provider_wait_is_bounded_without_a_search_deadline(monkeypatch, scoped)
 
 
 # ---------------------------------------------------------------------------
-# Custom providers must be visible to the cap (claude-smart#162)
+# Custom providers must be visible to the cap
 # ---------------------------------------------------------------------------
 
 
@@ -222,10 +285,10 @@ def test_declared_custom_providers_are_discoverable() -> None:
 def test_registered_custom_provider_is_visible_to_the_cap(monkeypatch) -> None:
     """Every registered custom provider must resolve to a cap key.
 
-    Regression for claude-smart#162: litellm.get_llm_provider RAISES for a
-    custom provider even once it is in custom_provider_map, so _provider_key
-    returned None and provider_slot yielded UNCAPPED. The providers affected are
-    both CLI bridges -- the ones least able to tolerate concurrency.
+    litellm.get_llm_provider RAISES for a custom provider even once it is in
+    custom_provider_map, so a _provider_key that relied on it would return None
+    and provider_slot would yield UNCAPPED. The providers affected are both CLI
+    bridges -- the ones least able to tolerate concurrency.
     """
     import litellm
 
@@ -264,8 +327,7 @@ def test_saturated_primary_advances_real_ladder_without_dispatch(monkeypatch):
 
     from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 1)
-    monkeypatch.setattr(pc, "_per_provider_cap", {})
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (1, {}))
     monkeypatch.setattr(pc, "_semaphores", {})
     monkeypatch.setattr(pc, "_ACQUIRE_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(pc, "_provider_key", lambda model: model.split("/")[0])
@@ -306,8 +368,7 @@ def test_saturated_embedding_never_dispatches_and_preserves_held_permit(monkeypa
         LiteLLMConfig,
     )
 
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 1)
-    monkeypatch.setattr(pc, "_per_provider_cap", {})
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (1, {}))
     monkeypatch.setattr(pc, "_semaphores", {})
     monkeypatch.setattr(pc, "_ACQUIRE_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(pc, "_provider_key", lambda _model: "openai")
@@ -331,8 +392,7 @@ def test_saturated_embedding_never_dispatches_and_preserves_held_permit(monkeypa
 def test_live_holders_keep_capacity_until_their_work_finishes(monkeypatch):
     import threading
 
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 2)
-    monkeypatch.setattr(pc, "_per_provider_cap", {})
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (2, {}))
     monkeypatch.setattr(pc, "_semaphores", {})
     monkeypatch.setattr(pc, "_ACQUIRE_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(pc, "_provider_key", lambda _model: "provider")
@@ -361,17 +421,32 @@ def test_live_holders_keep_capacity_until_their_work_finishes(monkeypatch):
 
 @pytest.mark.parametrize("legacy", ["", "openai", "private-provider-list"])
 def test_direct_provider_policy_rejects_the_retired_selector(monkeypatch, legacy):
-    import runpy
+    from reflexio.server import _provider_capacity
 
+    monkeypatch.setattr(_provider_capacity, "_policy", None)
     monkeypatch.setenv("REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS", legacy)
-    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", "16")
-    with pytest.raises(
-        ValueError, match="REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS"
-    ) as failure:
-        runpy.run_path(pc.__file__)
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", "16")
+    with (
+        pytest.raises(
+            ValueError, match="REFLEXIO_LLM_FAIL_CLOSED_PROVIDERS"
+        ) as failure,
+        pc._provider_slot(None, max_wait=None),
+    ):
+        pytest.fail("Retired input reached standalone provider dispatch")
     assert "every resolved provider" in str(failure.value)
-    assert "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY_OVERRIDES" in str(failure.value)
+    assert "REFLEXIO_LLM_PROVIDER_CAPACITY" in str(failure.value)
     assert "private-provider-list" not in str(failure.value)
+
+
+def test_uncapped_route_keeps_running_with_bound_capacity(monkeypatch):
+    from reflexio.server import _provider_capacity
+
+    monkeypatch.setattr(_provider_capacity, "_policy", None)
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", "16")
+    assert _provider_capacity.provider_capacity_policy() == (16, {})
+    monkeypatch.setenv("REFLEXIO_LLM_PROVIDER_CAPACITY", "invalid")
+    with pc._provider_slot(None, max_wait=None):
+        assert _provider_capacity.provider_capacity_policy() == (16, {})
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -489,8 +564,7 @@ def test_contended_provider_records_queue_before_execution(monkeypatch):
 
 
 def test_named_http_transport_shares_provider_capacity(monkeypatch):
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 1)
-    monkeypatch.setattr(pc, "_per_provider_cap", {})
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (1, {}))
     monkeypatch.setattr(pc, "_semaphores", {})
     monkeypatch.setattr(pc, "_provider_key", lambda _: "typesafe")
     with (
@@ -509,8 +583,7 @@ def test_named_http_transport_shares_provider_capacity(monkeypatch):
 
 
 def test_named_transport_retains_capacity_until_work_retires(monkeypatch):
-    monkeypatch.setattr(pc, "REFLEXIO_LLM_PROVIDER_MAX_CONCURRENCY", 1)
-    monkeypatch.setattr(pc, "_per_provider_cap", {})
+    monkeypatch.setattr(pc, "_provider_capacity_policy", lambda: (1, {}))
     monkeypatch.setattr(pc, "_semaphores", {})
     with pc.named_provider_slot("typesafe"):
         release = pc.retain_current_provider_slot()

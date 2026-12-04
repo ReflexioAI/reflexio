@@ -1,0 +1,268 @@
+"""A profile chunk child writes its profiles in bounded batches under its own cap.
+
+Production shape (org 133, 2026-11-27): one session supported more profiles than
+fit in one 8,192-token reply. Every reply was cut off, the unchanged request was
+resent, and each resend spent one of the child's eight steps until the window
+was held as ``input_budget_exceeded``. These tests drive the real publish ->
+durable worker -> SQLite path with a model stub that is cut off at its output
+cap whenever it is asked for more profiles than fit.
+"""
+
+import json
+import re
+from collections import Counter
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from reflexio.server.llm.litellm_client import LiteLLMClient
+from reflexio.server.services.extraction import profile_write_batches
+from reflexio.server.services.extraction.profile_write_batches import (
+    PROFILE_WRITE_BATCH_SIZE,
+    PROFILE_WRITE_MAX_TOKENS,
+)
+from tests.server.services.test_durable_window_pipeline import payload
+from tests.server.services.test_durable_window_pipeline import pipeline as pipeline
+from tests.server.services.test_overflow_output_truncation_integration import (
+    _extraction_request,
+    _select_minimax_m3,
+)
+from tests.server.services.test_overflow_policy_revalidation import _make_due, _state
+
+# The payload's ten User turns each support one distinct profile.
+_POOL = [
+    {
+        "content": f"The user wants answers at detail level {i}.",
+        "explicit_storage_deadline": None,
+        "source_span": f"I prefer concise answers with details {i}",
+        "notes": "Stated directly by the user. " * 40,
+    }
+    for i in range(10)
+]
+# Replies of more profiles than this are cut off at the request's output cap.
+_FITS = 4
+_SIZE = re.compile(r"Return at most (\d+) profiles")
+
+
+def _response(content: str, finish_reason: str, completion_tokens: int):
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=content, tool_calls=None, refusal=None),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=SimpleNamespace(
+            prompt_tokens=100,
+            completion_tokens=completion_tokens,
+            total_tokens=100 + completion_tokens,
+            cache_read_input_tokens=0,
+            cache_creation_input_tokens=0,
+        ),
+        model="minimax/MiniMax-M3",
+        _hidden_params={"custom_llm_provider": "minimax"},
+    )
+
+
+def _requested_size(params) -> int | None:
+    sizes = [
+        int(match)
+        for message in params["messages"]
+        for match in _SIZE.findall(str(message.get("content", "")))
+    ]
+    return sizes[-1] if sizes else None
+
+
+def _model(params, _hard_timeout):
+    """Answer like a model whose reply is cut off when it holds too many profiles."""
+    if not _extraction_request(params):
+        ids = sorted(
+            set(re.findall(r"NEW-\d+", json.dumps(params["messages"], default=str)))
+        )
+        body = {"duplicate_groups": [], "unique_ids": ids, "deletions": []}
+        return _response(json.dumps(body), "stop", 20)
+    size = _requested_size(params)
+    last = str(params["messages"][-1].get("content", ""))
+    remaining = [profile for profile in _POOL if profile["content"] not in last]
+    if size is None:
+        # Unbatched request: the whole answer at once.
+        size = len(remaining)
+    batch = remaining[:size]
+    if len(batch) > _FITS:
+        cap = params.get("max_tokens") or 8192
+        return _response('{"profiles": [{"content": "The user', "length", cap)
+    return _response(json.dumps({"profiles": batch}), "stop", 600 * len(batch))
+
+
+def _run(pipeline, monkeypatch, respond, *, turns=8):
+    # MiniMax carries the 8,192-token provider default this step replaces.
+    _select_minimax_m3(pipeline, monkeypatch)
+    engine, worker, client = pipeline
+    storage = engine.get_storage()
+    monkeypatch.setenv("MOCK_LLM_RESPONSE", "false")
+    monkeypatch.setenv(
+        "REFLEXIO_LLM_CONTEXT_LIMITS_JSON",
+        '{"minimax/MiniMax-M3":1000000,"gpt-4o":65536}',
+    )
+    monkeypatch.setattr(
+        "reflexio.server.llm.input_budget.litellm.token_counter", lambda **_: 100
+    )
+    dispatch = Mock(side_effect=respond)
+    monkeypatch.setattr(LiteLLMClient, "_completion_with_hard_timeout", dispatch)
+    assert client.post(
+        "/api/publish_interaction", json=payload("batched", force=True)
+    ).json()["success"]
+    worker.drain_org(storage.org_id, 1, 300)
+    for _ in range(turns):
+        _make_due(storage)
+        worker.drain_org(storage.org_id, 1, 300)
+    with storage._stream_sql(read_only=True) as db:
+        window_id = db.query(
+            "SELECT window_id FROM extraction_cursors WHERE user_id='u' AND kind='profile'"
+        )[0]["window_id"]
+    return storage, window_id, dispatch
+
+
+def _extraction_params(dispatch) -> list[dict]:
+    return [
+        call.args[0]
+        for call in dispatch.call_args_list
+        if _extraction_request(call.args[0])
+    ]
+
+
+def _identity(params) -> str:
+    return json.dumps(
+        [params.get("model"), params.get("messages"), params.get("max_tokens")],
+        sort_keys=True,
+        default=str,
+    )
+
+
+def _published(storage) -> list[str]:
+    return sorted(profile.content for profile in storage.get_user_profile("u"))
+
+
+def test_batched_write_completes_and_publishes_each_profile_once(pipeline, monkeypatch):
+    storage, _window_id, dispatch = _run(pipeline, monkeypatch, _model)
+    sent = _extraction_params(dispatch)
+    assert storage.extraction_status("u", "batched")["status"] == "done"
+    assert _published(storage) == sorted(profile["content"] for profile in _POOL)
+    # The write step carries its own cap; the dedup call keeps the provider
+    # default.
+    assert {params.get("max_tokens") for params in sent} == {PROFILE_WRITE_MAX_TOKENS}
+    others = [
+        call.args[0]
+        for call in dispatch.call_args_list
+        if not _extraction_request(call.args[0])
+    ]
+    assert others
+    assert {params.get("max_tokens") for params in others} == {8192}
+    # A cut-off reply was followed by a smaller request, never by itself.
+    first = [_requested_size(params) for params in sent]
+    assert first[0] == PROFILE_WRITE_BATCH_SIZE
+    assert _FITS in first
+    assert all(count == 1 for count in Counter(map(_identity, sent)).values())
+    with storage._stream_sql(read_only=True) as db:
+        run_ids = [
+            row["id"]
+            for row in db.query("SELECT id FROM _agent_runs WHERE id LIKE 'window:%'")
+        ]
+    assert len(run_ids) == 1
+    run = storage.get_agent_run(run_ids[0])
+    checkpoint = run.generation_request_snapshot["overflow"]["checkpoint"]
+    assert "active_child" not in checkpoint
+    assert checkpoint["stage"] == "extracted"
+    receipts = [
+        receipt["output"]
+        for receipt in checkpoint["completed_steps"].values()
+        if isinstance(receipt.get("output"), dict)
+        and isinstance(receipt["output"].get("output"), dict)
+        and "profiles" in receipt["output"]["output"]
+    ]
+    assert [len(receipt["output"]["profiles"]) for receipt in receipts] == [len(_POOL)]
+    # Each profile carries the model of the batch that wrote it.
+    assert len(receipts[0]["candidate_models"]) == len(_POOL)
+    assert len(checkpoint["candidate_models"]) == len(_POOL)
+
+
+def test_unbatched_reply_reproduces_the_production_failure(monkeypatch):
+    """The stub cuts off a ten-profile reply, as the 8,192-token default did."""
+    params = {
+        "messages": [{"role": "user", "content": "Extract user preferences"}],
+        "response_format": "StructuredProfilesOutput",
+        "max_tokens": 8192,
+    }
+    reply = _model(params, 0)
+    assert reply.choices[0].finish_reason == "length"
+    assert reply.usage.completion_tokens == 8192
+
+
+def test_crash_after_a_batch_resumes_without_resending_it(pipeline, monkeypatch):
+    original = profile_write_batches.ProfileWriteBatches.request_suffix
+    crashed: list[int] = []
+
+    def crash_after_first_batch(self):
+        if self.batches == 1 and not crashed:
+            crashed.append(len(self.profiles))
+            raise RuntimeError("injected worker crash between batches")
+        return original(self)
+
+    monkeypatch.setattr(
+        profile_write_batches.ProfileWriteBatches,
+        "request_suffix",
+        crash_after_first_batch,
+    )
+    storage, _window_id, dispatch = _run(pipeline, monkeypatch, _model)
+    assert crashed == [_FITS]
+    assert storage.extraction_status("u", "batched")["status"] == "done"
+    assert _published(storage) == sorted(profile["content"] for profile in _POOL)
+    sent = _extraction_params(dispatch)
+    # The accepted first batch was saved before the crash: its request (no
+    # "already returned" list) was answered once and never sent again.
+    accepted_first = [
+        params
+        for params in sent
+        if _requested_size(params) == _FITS
+        and "Earlier replies" not in str(params["messages"][-1]["content"])
+    ]
+    assert len(accepted_first) == 1
+    assert all(count == 1 for count in Counter(map(_identity, sent)).values())
+
+
+def test_reply_that_never_fits_fails_fast(pipeline, monkeypatch):
+    def always_cut_off(params, hard_timeout):
+        if not _extraction_request(params):
+            return _model(params, hard_timeout)
+        cap = params.get("max_tokens") or 8192
+        return _response('{"profiles": [{"content": "The user', "length", cap)
+
+    storage, window_id, dispatch = _run(pipeline, monkeypatch, always_cut_off, turns=0)
+    cursor, _run_row, checkpoint = _state(storage, window_id)
+    sizes = [_requested_size(params) for params in _extraction_params(dispatch)]
+    # One worker turn: every cut-off reply halves the batch, and a single
+    # profile that does not fit fails the turn instead of spending steps. That
+    # first cut-off may be transient, so it is an ordinary retry, not a skip.
+    halvings = []
+    for size in sizes:
+        if not halvings or halvings[-1] != size:
+            halvings.append(size)
+    assert halvings == [8, 4, 2, 1]
+    assert cursor["window_id"] == window_id and cursor["attempts"] == 1
+    assert cursor["retry_at"] != float("inf")
+    assert not str(cursor["last_error"]).startswith("input_budget")
+    assert storage.count_all_profiles() == 0
+    # Steps were not burnt on identical resends: four halvings, four steps.
+    assert checkpoint["active_child"]["max_steps_remaining"] == 8 - 3
+    assert checkpoint["active_child"]["profile_batches"]["size"] == 1
+    # The retry resends the same single-profile request; it is never a skip.
+    # (It stays bounded by the window attempt ceiling, which parks it.)
+    _make_due(storage)
+    pipeline[1].drain_org(storage.org_id, 1, 300)
+    single = Counter(
+        _identity(params)
+        for params in _extraction_params(dispatch)
+        if _requested_size(params) == 1
+    )
+    assert max(single.values()) >= 2
+    assert storage.extraction_status("u", "batched")["status"] == "pending"
+    assert _state(storage, window_id)[0]["window_id"] == window_id

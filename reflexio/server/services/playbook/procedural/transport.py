@@ -6,26 +6,40 @@ import json
 import time
 from collections.abc import Callable
 from copy import deepcopy
+from enum import Enum
 from functools import reduce
 from hashlib import sha256
 from operator import or_
 from typing import Annotated, Any, Literal, cast
 
+import yaml
 from pydantic import BaseModel, Field, JsonValue, ValidationError, create_model
 
 from reflexio.server.llm._litellm_text_generation import _uses_native_transport
 from reflexio.server.llm._litellm_types import (
+    ExtractionInputIntegrityError,
     ModelProvenance,
     ProviderRequestGuardError,
+    RetainedMethodFailureError,
     completion_metadata,
 )
-from reflexio.server.llm._model_compat import ANTHROPIC_MODELS, qualified_model_id
+from reflexio.server.llm._model_compat import (
+    ANTHROPIC_MODELS,
+    qualified_model_id,
+    reasoning_exhausted_retry_extra_body,
+)
+from reflexio.server.llm.input_budget import (
+    InputBudgetExceededError,
+    OutputTruncatedRequestError,
+)
 from reflexio.server.llm.litellm_client import LiteLLMClient, ToolCallingChatResponse
+from reflexio.server.llm.token_accounting import recordable_reasoning_tokens
 from reflexio.server.llm.tools import (
     ToolLoopTrace,
     ToolLoopTurn,
 )
 
+from . import review
 from .models import ContractError, Finish, Model, Text
 
 MAX_CALLS = 6
@@ -47,8 +61,107 @@ def _request_contract_digest(contract: dict[str, Any]) -> str:
     return sha256(payload.encode()).hexdigest()
 
 
+class _EvidenceDumper(yaml.SafeDumper):
+    """Preserve source strings without JSON escaping or line folding."""
+
+
+def _evidence_string(dumper: yaml.SafeDumper, value: str) -> yaml.ScalarNode:
+    return dumper.represent_scalar(
+        "tag:yaml.org,2002:str",
+        value,
+        style='"' if "\x85" in value else "|" if "\n" in value else None,
+    )
+
+
+_EvidenceDumper.add_representer(str, _evidence_string)
+
+
+def _input_instructions(stage: str) -> str:
+    contract = ""
+    if stage != "source":
+        contract += (
+            "\nThe user payload is YAML data; block scalars retain verbatim text. "
+            "YAML anchors and aliases denote the same supplied value, not new evidence. "
+            "Returned function arguments remain JSON."
+        )
+    if stage == "review":
+        contract += (
+            "\nA resulting source_span.verbatim_concatenation denotes the exact ordered "
+            "concatenation of its parts: incumbent_source_span=P refers only to "
+            "source.existing[P].source_span; literal is exact additional text. "
+            "Read all referenced evidence as part of the full resulting provenance. "
+            "This representation does not change the resulting instruction or add evidence."
+        )
+    return contract
+
+
+def _input_content(stage: str, body: dict[str, Any]) -> str:
+    if stage == "source":
+        return json.dumps(body, ensure_ascii=False)
+    view = review.input_view(body) if stage == "review" else body
+    rendered = yaml.dump(
+        view,
+        Dumper=_EvidenceDumper,
+        allow_unicode=True,
+        sort_keys=False,
+        width=1_000_000,
+    )
+    if yaml.safe_load(rendered) != view:
+        raise ExtractionInputIntegrityError(
+            "Procedural input encoding changed supplied evidence"
+        )
+    return rendered
+
+
 class IncompleteBatchError(ContractError):
     """A valid adverse declaration: never a structural-repair opportunity."""
+
+
+# Raised for a reply that ended without a complete tool call for any reason other
+# than the output limit. Releases before the output limit was classified stored
+# every such reply under ``UNCLASSIFIED_DELIVERY`` instead; see native.py.
+INCOMPLETE_DELIVERY = (
+    "Procedural delivery ended without a complete terminal tool-call response"
+)
+UNCLASSIFIED_DELIVERY = (
+    "Procedural delivery requires a complete terminal tool-call response"
+)
+
+
+class RetainedContractError(ContractError, RetainedMethodFailureError):
+    """A saved invalid-declaration outcome, replayed without a model call."""
+
+
+class RetainedIncompleteBatchError(IncompleteBatchError, RetainedMethodFailureError):
+    """A saved explicit incomplete batch, replayed without a model call."""
+
+
+def retained_failure(error_type: str, reason: str) -> ContractError:
+    """Rebuild a saved stage failure for replay, keeping its original type."""
+    failure = (
+        RetainedIncompleteBatchError
+        if error_type == "IncompleteBatchError"
+        else RetainedContractError
+    )
+    return failure("Retained procedural method failure: " + reason)
+
+
+class ProceduralAllowanceExhaustedError(InputBudgetExceededError):
+    """The operation's physical dispatch allowance is already spent.
+
+    A capacity overrun, not a model answer: held for an operator like any
+    other, never retained as a method outcome. A guard error, so the inline
+    continuation re-raises it to the window owner as before.
+    """
+
+
+class ProceduralOutputTruncatedError(OutputTruncatedRequestError):
+    """Every admissible form of a stage request was cut off by its output limit.
+
+    Not a method outcome: the model never finished its answer, so callers do
+    not retain it as a failed step. Like any output truncation it holds the
+    window for an operator, because resending the same request repeats it.
+    """
 
 
 def _return_call(raw: Any) -> dict[str, Any]:
@@ -121,6 +234,17 @@ def _single_call_schema(
 ) -> type[_ProceduralBatch]:
     """Carry the same typed declarations through a provider's one-tool turn."""
     members = []
+    # A shared enum becomes one $defs entry instead of repeating every offered
+    # source address in each declaration. Original models still validate output.
+    witness = (
+        Enum(
+            "OriginalSourceWitness",
+            {f"W{i}": choice for i, choice in enumerate(evidence_choices)},
+            type=str,
+        )
+        if evidence_choices
+        else None
+    )
     for name, original in {**models, "finish_batch": Finish}.items():
         arguments = original
         if evidence_choices is not None and "evidence" in original.model_fields:
@@ -129,7 +253,9 @@ def _single_call_schema(
             arguments = create_model(
                 "Bound" + original.__name__,
                 __base__=original,
-                evidence=(Text, Field(json_schema_extra=extra)),
+                evidence=(cast(Any, witness), ...)
+                if witness is not None
+                else (Text, Field(json_schema_extra=extra)),
             )
         members.append(
             create_model(
@@ -249,6 +375,12 @@ class StageClient:
         }
         self.single_call: dict[str, bool] = {}
         self.tool_choices: dict[str, str] = {}
+        # Rungs that document a thinking-off request, for a stage whose primary
+        # route is the provider's own endpoint and does; a gateway serving the
+        # same model name is not that provider's documented contract. MiniMax-M3 reasons up to whatever output cap it is given
+        # (``REASONING_EXHAUSTED_RETRY_MODELS``); its thinking-off form is the
+        # one request change that frees that budget on the same model.
+        self.thinking_off_ladders: dict[str, list[str] | None] = {}
         self.request_contracts: dict[str, dict[str, Any]] = {}
         for stage, options in self.profiles.items():
             primary = client.get_completion_request_contract(**options)
@@ -264,7 +396,24 @@ class StageClient:
                 (primary["model"], primary.get("custom_llm_provider")),
                 *[(model, None) for model in self.model_ladders[stage][1:]],
             ]
-            self.single_call[stage] = any(
+            thinking_off = [
+                rung
+                for rung in self.model_ladders[stage]
+                if reasoning_exhausted_retry_extra_body({"model": rung}) is not None
+            ]
+            self.thinking_off_ladders[stage] = (
+                thinking_off
+                if all(
+                    primary.get(field) is None
+                    for field in ("custom_llm_provider", "api_base", "base_url")
+                )
+                and reasoning_exhausted_retry_extra_body(options) is not None
+                and thinking_off[:1] == self.model_ladders[stage][:1]
+                else None
+            )
+            self.single_call[stage] = (
+                stage == "maintain" and compiler == "minimax/MiniMax-M3.1-Flash"
+            ) or any(
                 _uses_native_transport(model, provider, kind)
                 for model, provider in routes
                 for kind in ("local-cli", "openclaw")
@@ -318,12 +467,26 @@ class StageClient:
         validate: Callable[[T], Any],
         *,
         evidence_choices: list[str] | None = None,
+        thinking_disabled: bool = False,
+        on_reasoning_exhausted: Callable[[], None] | None = None,
     ) -> T:
+        """Return one validated stage result within the operation's call allowance.
+
+        A reply cut off by its output limit is resent once with thinking
+        disabled where the stage's route documents that form; the caller's
+        ``on_reasoning_exhausted`` records it first, so a later turn passes
+        ``thinking_disabled`` and does not resend the request that already
+        reasoned its budget away. A cut-off with no such form left raises
+        :class:`ProceduralOutputTruncatedError`.
+        """
         if stage not in self.profiles:
             raise ContractError("Unknown procedural stage")
-        remaining = MAX_CALLS - self.calls
-        if remaining < 1:
-            raise ContractError("Procedural allowance exhausted before review")
+        if max(self.calls, self.physical_calls) >= MAX_CALLS:
+            # Spent dispatches, not a model answer: held as a capacity overrun
+            # rather than retained and replayed as a method outcome.
+            raise ProceduralAllowanceExhaustedError(
+                "Procedural allowance exhausted before review"
+            )
         tools = [
             {
                 "type": "function",
@@ -374,44 +537,36 @@ class StageClient:
                 "with finish_batch(status=complete), including for NOOP. If unable to finish, "
                 "end with finish_batch(status=incomplete). The wrapper executes nothing."
             )
+        contract += _input_instructions(stage)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": prompt + "\n" + contract},
-            {"role": "user", "content": json.dumps(body, ensure_ascii=False)},
+            {
+                "role": "user",
+                "content": _input_content(stage, body),
+            },
         ]
-        for attempt in range(min(1, remaining - 1) + 1):
-            self.calls += 1
-            started = time.monotonic()
-            response = self.client.generate_chat_response_with_provenance(
-                messages=deepcopy(messages),
-                tools=tools,
-                tool_choice=self.tool_choices[stage],
-                fallback_models=list(self.model_ladders[stage][1:]),
-                provider_request_guard=self._dispatch_guard,
-                **self.profiles[stage],
+        thinking_off = (
+            thinking_disabled and self.thinking_off_ladders[stage] is not None
+        )
+        repaired = False
+        while True:
+            value = self._complete(
+                stage, messages, tools, repaired=repaired, thinking_off=thinking_off
             )
-            self.latest_provenance = response.provenance
-            value = response.value
-            usage = response.usage
-
-            self.trace.turns.append(
-                ToolLoopTurn(
-                    tool_name="procedural_" + stage,
-                    args={},
-                    result={"structural_repair": bool(attempt)},
-                    latency_ms=round((time.monotonic() - started) * 1000),
-                    model=response.provenance.model_name,
-                    prompt_tokens=_used(usage, "prompt_tokens"),
-                    completion_tokens=_used(usage, "completion_tokens"),
-                    total_tokens=_used(usage, "total_tokens"),
+            if (
+                isinstance(value, ToolCallingChatResponse)
+                and value.finish_reason == "length"
+            ):
+                self._require_thinking_off_resend(
+                    stage, thinking_off, on_reasoning_exhausted
                 )
-            )
+                thinking_off = True
+                continue
             if (
                 not isinstance(value, ToolCallingChatResponse)
                 or value.finish_reason != "tool_calls"
             ):
-                raise ContractError(
-                    "Procedural delivery requires a complete terminal tool-call response"
-                )
+                raise ContractError(INCOMPLETE_DELIVERY)
             calls = [_return_call(call) for call in (value.tool_calls or [])]
             # A valid terminal incomplete wins over malformed prior declarations.
             if calls and calls[-1].get("type") == "function":
@@ -447,7 +602,7 @@ class StageClient:
             except IncompleteBatchError:
                 raise
             except (ValidationError, ContractError, json.JSONDecodeError) as error:
-                if attempt or remaining == 1:
+                if repaired or self.calls >= MAX_CALLS:
                     if isinstance(error, json.JSONDecodeError):
                         raise ContractError(
                             "Malformed procedural batch JSON after bounded structural repair"
@@ -476,6 +631,85 @@ class StageClient:
                     }
                     for identity in identities
                 )
+                repaired = True
                 continue
             return result
-        raise ContractError("No complete batch within bounded structural repair")
+
+    def _require_thinking_off_resend(
+        self,
+        stage: str,
+        thinking_off: bool,
+        on_reasoning_exhausted: Callable[[], None] | None,
+    ) -> None:
+        """Admit the one thinking-off resend after an output-limit cut-off.
+
+        Raises :class:`ProceduralOutputTruncatedError` when the cut-off reply
+        was already thinking-off, the route has no such form, or no call is
+        left. The exhaustion is recorded before the allowance check, so a
+        re-armed window starts from the thinking-off form.
+        """
+        if thinking_off or self.thinking_off_ladders[stage] is None:
+            raise ProceduralOutputTruncatedError(
+                "Procedural stage output was cut off by its output limit"
+            )
+        if on_reasoning_exhausted is not None:
+            on_reasoning_exhausted()
+        # One walk can spend several physical dispatches (fallback rungs), so
+        # the physical count decides whether the resend can still dispatch.
+        if max(self.calls, self.physical_calls) >= MAX_CALLS:
+            raise ProceduralOutputTruncatedError(
+                "Procedural stage output was cut off by its output limit "
+                "and no call remains for its thinking-off form"
+            )
+
+    def _complete(
+        self,
+        stage: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        repaired: bool,
+        thinking_off: bool,
+    ) -> Any:
+        """Dispatch one stage turn and trace it; return the response value."""
+        options = dict(self.profiles[stage])
+        fallbacks = list(self.model_ladders[stage][1:])
+        if thinking_off:
+            ladder = self.thinking_off_ladders[stage]
+            retry_body = reasoning_exhausted_retry_extra_body(options)
+            if ladder is None or retry_body is None:
+                # A code invariant, not a model outcome: never retained.
+                raise ExtractionInputIntegrityError(
+                    "Procedural stage has no thinking-off form"
+                )
+            options["extra_body"] = retry_body
+            fallbacks = list(ladder[1:])
+        self.calls += 1
+        started = time.monotonic()
+        response = self.client.generate_chat_response_with_provenance(
+            messages=deepcopy(messages),
+            tools=tools,
+            tool_choice=self.tool_choices[stage],
+            fallback_models=fallbacks,
+            provider_request_guard=self._dispatch_guard,
+            **options,
+        )
+        self.latest_provenance = response.provenance
+        usage = response.usage
+        self.trace.turns.append(
+            ToolLoopTurn(
+                tool_name="procedural_" + stage,
+                args={},
+                result={
+                    "structural_repair": repaired,
+                    **({"thinking": "disabled"} if thinking_off else {}),
+                },
+                latency_ms=round((time.monotonic() - started) * 1000),
+                model=response.provenance.model_name,
+                prompt_tokens=_used(usage, "prompt_tokens"),
+                completion_tokens=_used(usage, "completion_tokens"),
+                total_tokens=_used(usage, "total_tokens"),
+                reasoning_tokens=recordable_reasoning_tokens(usage),
+            )
+        )
+        return response.value

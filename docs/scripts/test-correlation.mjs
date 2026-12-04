@@ -355,10 +355,43 @@ for (const evaluationModel of [undefined, null, " "]) {
 		...gatewayConfig,
 		llm_config: { ...gatewayConfig.llm_config, evaluation_model_name: evaluationModel },
 	});
-	assert.equal("evaluation_model_name" in inherited.llm_config, false);
+	assert.equal("evaluation_model_name" in inherited.llm_config, evaluationModel !== undefined);
+	if (evaluationModel !== undefined) assert.equal(inherited.llm_config.evaluation_model_name, null);
 }
+const evaluatorOnly = configSchema.hydrateConfig({
+	llm_config: { should_run_model_name: null, evaluation_model_name: "openai/judge" },
+});
+evaluatorOnly.llm_config.evaluation_model_name = null;
+assert.equal(configSchema.serializeConfig(evaluatorOnly).llm_config.evaluation_model_name, null);
 assert.equal(gatewaySaved.llm_config.should_run_model_name, "openai/check");
+for (const eligibility of [false, "off", null]) {
+	const selected = configSchema.hydrateConfig({
+		...gatewayConfig,
+		llm_config: { ...gatewayConfig.llm_config, should_run_model_name: eligibility },
+	});
+	const saved = configSchema.serializeConfig(selected);
+	assert.equal(saved.llm_config.should_run_model_name, eligibility);
+	assert.equal(saved.llm_config.generation_model_name, "openai/chosen");
+}
+for (const value of ["", " "]) {
+	const savedDefault = configSchema.hydrateConfig({ llm_config: { should_run_model_name: value } });
+	assert.equal(savedDefault.llm_config.should_run_model_name, null);
+}
+const bypassOnly = configSchema.hydrateConfig({ llm_config: { should_run_model_name: false } });
+assert.equal(configSchema.serializeConfig(bypassOnly).llm_config.should_run_model_name, false);
+bypassOnly.llm_config.should_run_model_name = null;
+const reset = JSON.parse(JSON.stringify(configSchema.serializeConfig(bypassOnly)));
+assert.equal(reset.llm_config.should_run_model_name, null);
+const legacyPartial = configSchema.hydrateConfig({
+	llm_config: { generation_model_name: "model" },
+});
+const savedPartial = JSON.parse(JSON.stringify(configSchema.serializeConfig(legacyPartial)));
+assert.equal("should_run_model_name" in savedPartial.llm_config, false);
 assert.deepEqual(gatewaySaved.opaque, { keep: true });
+assert.throws(
+	() => configSchema.hydrateConfig({ ...gatewayConfig, skip_should_run_check: true }),
+	/retired extraction settings/,
+);
 assert.throws(
 	() =>
 		configSchema.hydrateConfig({

@@ -255,6 +255,7 @@ def _config_restore_patch(config: dict[str, Any]) -> dict[str, Any]:
             "user_playbook_extractor_config",
             "pending_tool_call_config",
             "skip_should_run_check",
+            "llm_config",
             "window_size",
             "stride_size",
             "extraction_backend",
@@ -317,7 +318,7 @@ def _live_resumable_config(marker: str) -> tuple[dict[str, Any], str, str]:
                     }
                 },
             },
-            "skip_should_run_check": True,
+            "llm_config": {"should_run_model_name": False},
             "window_size": 4,
             "stride_size": 4,
         },
@@ -466,6 +467,10 @@ def test_live_resumable_question_resolve_and_edit_roundtrip():
 
     original_config = _api_request("GET", base_url, "/api/get_config", headers)
     restore_patch = _config_restore_patch(original_config)
+    config_patch["llm_config"] = {
+        **(original_config.get("llm_config") or {}),
+        **config_patch["llm_config"],
+    }
 
     try:
         _apply_live_config_patch(

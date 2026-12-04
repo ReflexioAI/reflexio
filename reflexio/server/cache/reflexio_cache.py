@@ -1,32 +1,40 @@
 """Reflexio instance cache with explicit invalidation and version-based auto-eviction."""
 
+import gc
 import logging
+import sys
 import threading
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from math import inf
+from time import monotonic
+from typing import Any, Literal
+from weakref import ReferenceType, ref
 
-from cachetools import TTLCache
+from cachetools import Cache, TLRUCache
+from pydantic import BaseModel, SecretStr
 
 from reflexio.lib.reflexio_lib import Reflexio
 from reflexio.server.api_endpoints.request_context import RequestContext
-from reflexio.server.llm.llm_utils import positive_int_env
+from reflexio.server.operation_limiter import (
+    available_file_descriptors,
+    available_memory_for_optional_work,
+)
 from reflexio.server.services.configurator.config_storage import (
     CONFIG_VERSION_PROBE_FAILED as _PROBE_FAILED,
 )
 from reflexio.server.services.configurator.config_storage import ConfigVersionProbe
+from reflexio.server.services.storage.sqlite_storage import SQLiteStorage
+from reflexio.server.services.storage.sqlite_storage._open_admission import (
+    SQLITE_WAL_FILE_COUNT,
+    register_idle_sqlite_release,
+)
 from reflexio.server.tracing import profile_step
 
 logger = logging.getLogger(__name__)
 
-# Cache configuration.
-# The default must exceed the combined working set of the background
-# schedulers that page through the whole fleet (two independent 100-org
-# pages) plus request-path headroom — at 100, scheduler sweeps on a
-# 100+-org fleet would continuously evict warm request-path entries.
-REFLEXIO_CACHE_MAX_SIZE = positive_int_env("REFLEXIO_CACHE_MAX_SIZE", 512, logger)
 # Instances also capture process/file-backed model and prompt defaults that do
 # not yet carry a shared revision. Retain their existing turnover bound; this
 # clock never certifies a failed or unsupported organization revision.
@@ -69,11 +77,42 @@ class _CacheEntry:
 
     reflexio: Reflexio
     cached_version: tuple[str, Any] | None
+    expires_at: float = field(
+        default_factory=lambda: monotonic() + REFLEXIO_CACHE_TTL_SECONDS
+    )
+    retained_bytes: int = 0
+    file_backed_sqlite: bool = False
 
 
-# Module-level cache and lock
-_reflexio_cache: TTLCache = TTLCache(
-    maxsize=REFLEXIO_CACHE_MAX_SIZE, ttl=REFLEXIO_CACHE_TTL_SECONDS
+def _configuration_bytes(configs: tuple[BaseModel, ...]) -> int:
+    """Measure the Python graph retained by saved configuration snapshots."""
+    pending: list[Any] = list(configs)
+    seen: set[int] = set()
+    size = 0
+    while pending:
+        value = pending.pop()
+        identifier = id(value)
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        size += sys.getsizeof(value)
+        if isinstance(value, BaseModel):
+            pending.extend((vars(value), value.model_fields_set, value.model_extra))
+        elif isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, (tuple, list, set, frozenset)):
+            pending.extend(value)
+        elif isinstance(value, SecretStr):
+            pending.append(value.get_secret_value())
+    return size
+
+
+# Time is absolute for each context, including after a change in retained bytes.
+_reflexio_cache: TLRUCache[CacheKey, _CacheEntry] = TLRUCache(
+    maxsize=inf,
+    ttu=lambda _key, entry, _now: entry.expires_at,
+    getsizeof=lambda entry: entry.retained_bytes,
 )
 _reflexio_cache_lock = threading.Lock()
 _REFLEXIO_CONSTRUCTION_LOCK_STRIPES = 64
@@ -176,6 +215,111 @@ def _entry_is_fresh(entry: _CacheEntry) -> bool:
     return current_version == entry.cached_version
 
 
+def _entry_weight(
+    cache_key: CacheKey, entry: _CacheEntry, snapshots: tuple[BaseModel, ...]
+) -> int:
+    return (
+        _configuration_bytes(snapshots)
+        + sys.getsizeof(entry)
+        + sys.getsizeof(entry.reflexio)
+        + sys.getsizeof(entry.reflexio.request_context)
+        + sum(sys.getsizeof(value) for value in cache_key)
+    )
+
+
+_SqliteRetentionSlots = int | None | Literal["unavailable"]
+
+
+def _sqlite_retention_slots(entry: _CacheEntry) -> _SqliteRetentionSlots:
+    if not entry.file_backed_sqlite:
+        return None
+    free_fds = available_file_descriptors()
+    # A SQLite WAL context can hold the database, WAL and shared-memory file.
+    return free_fds // SQLITE_WAL_FILE_COUNT if isinstance(free_fds, int) else free_fds
+
+
+def _collect_released_sqlite_connections(sqlite_slots: _SqliteRetentionSlots) -> None:
+    if isinstance(sqlite_slots, int) and sqlite_slots <= 2:
+        # SQLite connections can outlive their dropped cache entry due to
+        # reference cycles. Reclaim unreachable holders before the next cold
+        # open when descriptor room is down to two WAL file families.
+        gc.collect()
+
+
+def _cached_sqlite_files() -> list[tuple[float, CacheKey]]:
+    """Inspect cached files without promoting entries in the LRU order."""
+    return [
+        (item.expires_at, key)
+        for key in _reflexio_cache
+        if (item := Cache.__getitem__(_reflexio_cache, key)).file_backed_sqlite
+    ]
+
+
+def _release_idle_sqlite_cache() -> None:
+    with _reflexio_cache_lock, _reflexio_cache.timer:
+        _reflexio_cache.expire()
+        for _, key in _cached_sqlite_files():
+            del _reflexio_cache[key]
+    # Cyclic connection holders may still retain descriptors after removal.
+    gc.collect()
+
+
+register_idle_sqlite_release(_release_idle_sqlite_cache)
+
+
+def _retain_entry(
+    cache_key: CacheKey,
+    entry: _CacheEntry,
+    budget: int,
+    sqlite_slots: _SqliteRetentionSlots,
+) -> bool:
+    """Retain optional configuration within observed headroom, with the cache locked."""
+    with _reflexio_cache.timer as now:
+        while _reflexio_cache.currsize > budget:
+            _reflexio_cache.popitem()
+        if sqlite_slots is not None:
+            slots = 0 if sqlite_slots == "unavailable" else sqlite_slots
+            file_entries = _cached_sqlite_files()
+            excess = len(file_entries) + 1 - slots
+            if excess > 0:
+                for _, key in sorted(file_entries, key=lambda pair: pair[0])[:excess]:
+                    del _reflexio_cache[key]
+            if slots == 0:
+                return False
+        if entry.retained_bytes > budget or now >= entry.expires_at:
+            return False
+        while _reflexio_cache.currsize + entry.retained_bytes > budget:
+            _reflexio_cache.popitem()
+        _reflexio_cache[cache_key] = entry
+        return True
+
+
+def _refresh_entry_retention(
+    cache_key: CacheKey, entry_ref: ReferenceType[_CacheEntry]
+) -> None:
+    """Account for changes without extending lifetime or reviving an old holder."""
+    entry = entry_ref()
+    if entry is None:
+        return
+
+    configurator = entry.reflexio.request_context.configurator
+    snapshots = configurator.retained_configurations()
+    size = _entry_weight(cache_key, entry, snapshots)
+    budget = available_memory_for_optional_work() or 0
+    sqlite_slots = _sqlite_retention_slots(entry)
+    with _reflexio_cache_lock, _reflexio_cache.timer:
+        if _reflexio_cache.get(cache_key) is not entry:
+            return
+        current = configurator.retained_configurations()
+        if tuple(map(id, current)) != tuple(map(id, snapshots)):
+            # The newer publication has its own notification.
+            return
+        del _reflexio_cache[cache_key]
+        entry.retained_bytes = size
+        _retain_entry(cache_key, entry, budget, sqlite_slots)
+    _collect_released_sqlite_connections(sqlite_slots)
+
+
 def get_reflexio(org_id: str, storage_base_dir: str | None = None) -> Reflexio:
     """Get or create a cached Reflexio instance.
 
@@ -215,7 +359,7 @@ def get_reflexio(org_id: str, storage_base_dir: str | None = None) -> Reflexio:
         # pools would cause spurious mid-request failures; correct
         # cleanup would need refcounting, for no demonstrated leak.
         with profile_step("reflexio.cache.evict_stale") as span:
-            with _reflexio_cache_lock:
+            with _reflexio_cache_lock, _reflexio_cache.timer:
                 existing = _reflexio_cache.get(cache_key)
                 evicted = existing is entry
                 if evicted:
@@ -262,20 +406,30 @@ def get_reflexio(org_id: str, storage_base_dir: str | None = None) -> Reflexio:
                 )
             return reflexio
 
+        storage = reflexio.request_context.storage
         new_entry = _CacheEntry(
             reflexio=reflexio,
             cached_version=new_version,
+            file_backed_sqlite=isinstance(storage, SQLiteStorage)
+            and storage.db_path != ":memory:",
         )
 
         with profile_step("reflexio.cache.store") as span:
-            with _reflexio_cache_lock:
-                _reflexio_cache[cache_key] = new_entry
-            span.set_data("stored", True)
-            logger.info(
-                "Stored Reflexio instance for org %s storage_base_dir=%s",
-                org_id,
-                storage_base_dir,
+            configurator = reflexio.request_context.configurator
+            new_entry.retained_bytes = _entry_weight(
+                cache_key, new_entry, configurator.retained_configurations()
             )
+            budget = available_memory_for_optional_work() or 0
+            sqlite_slots = _sqlite_retention_slots(new_entry)
+            with _reflexio_cache_lock:
+                stored = _retain_entry(cache_key, new_entry, budget, sqlite_slots)
+                if stored:
+                    entry_ref = ref(new_entry)
+                    configurator.set_retention_listener(
+                        lambda: _refresh_entry_retention(cache_key, entry_ref)
+                    )
+            _collect_released_sqlite_connections(sqlite_slots)
+            span.set_data("stored", stored)
             return reflexio
 
 
@@ -317,7 +471,7 @@ def invalidate_reflexio_cache(org_id: str, storage_base_dir: str | None = None) 
         bool: True if entry was removed, False if not found
     """
     cache_key: CacheKey = (org_id, storage_base_dir)
-    with _get_construction_lock(cache_key), _reflexio_cache_lock:
+    with _get_construction_lock(cache_key), _reflexio_cache_lock, _reflexio_cache.timer:
         if cache_key in _reflexio_cache:
             del _reflexio_cache[cache_key]
             return True
@@ -337,11 +491,11 @@ def get_cache_stats() -> dict:
     """Get cache statistics for monitoring.
 
     Returns:
-        dict: Current size, capacity, and the independent instance turnover bound.
+        dict: Entry count, estimated retained bytes, and the turnover bound.
     """
     with _reflexio_cache_lock:
         return {
             "current_size": len(_reflexio_cache),
-            "max_size": REFLEXIO_CACHE_MAX_SIZE,
+            "retained_bytes": _reflexio_cache.currsize,
             "ttl_seconds": REFLEXIO_CACHE_TTL_SECONDS,
         }

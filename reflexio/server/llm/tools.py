@@ -28,6 +28,7 @@ from reflexio.server.llm.llm_utils import (
     make_strict_json_schema,
 )
 from reflexio.server.llm.model_defaults import ModelRole
+from reflexio.server.llm.token_accounting import recordable_reasoning_tokens
 from reflexio.server.services.storage.error import execution_input_is_busy
 
 if TYPE_CHECKING:
@@ -177,6 +178,14 @@ class ToolLoopTurn(BaseModel):
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    # The provider-reported reasoning share of ``completion_tokens``. Omitted
+    # from the dump when unreported, so traces from providers that do not
+    # report it, and traces saved before it was recorded, keep their exact
+    # serialized form (procedural checkpoints compare retained turns by value).
+    # Only set from a response while ``PERSIST_REASONING_TOKENS`` allows it.
+    reasoning_tokens: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     cost_usd: float | None = None
 
 
@@ -459,6 +468,7 @@ def _run_multi_stage_fallback(
     log_label: str | None,
     trace: ToolLoopTrace,
     pending_tool_call_ids: list[str],
+    output_options: dict[str, Any],
 ) -> ToolLoopResult:
     """Drive a multi-turn tool loop using one structured-output call per turn.
 
@@ -509,6 +519,7 @@ def _run_multi_stage_fallback(
             messages=messages,
             response_format=multi_stage_schema,
             model_role=model_role,
+            **output_options,
         )
         record_compute_result()
         parsed = completion.value
@@ -647,6 +658,7 @@ def run_tool_loop(
     structured_output_validator: Callable[[BaseModel], Sequence[str]] | None = None,
     tool_choice: str | dict[str, Any] = "auto",
     log_label: str | None = None,
+    provider_default_max_tokens: int | None = None,
 ) -> ToolLoopResult:
     """Drive an LLM through a tool-calling loop until ``finish_tool_name`` or ``max_steps``.
 
@@ -707,6 +719,11 @@ def run_tool_loop(
             ``(multi-stage turn N)``). Matches classic per-call logging
             parity. Leave unset (default) to suppress file-level logging
             for tool-loop callers like unit tests.
+        provider_default_max_tokens (int | None): Raises the provider-level
+            default output cap (e.g. MiniMax's) for every model call in the
+            loop. A configured or explicit cap, a custom endpoint and an
+            advertised model maximum are unaffected. ``None`` (default) keeps
+            the provider default.
 
     Returns:
         ToolLoopResult: ``ctx``, trace, and the terminator reason.
@@ -716,6 +733,11 @@ def run_tool_loop(
             (multi-stage or single-shot) is provided.
     """
     model = client.get_completion_model_ladder(model_role=model_role)[0]
+    output_options: dict[str, Any] = (
+        {}
+        if provider_default_max_tokens is None
+        else {"provider_default_max_tokens": provider_default_max_tokens}
+    )
     trace = ToolLoopTrace()
     pending_tool_call_ids: list[str] = []
 
@@ -742,6 +764,7 @@ def run_tool_loop(
                 log_label=log_label,
                 trace=trace,
                 pending_tool_call_ids=pending_tool_call_ids,
+                output_options=output_options,
             )
         if fallback_schema is None or fallback_tool_name is None:
             raise RuntimeError(
@@ -753,6 +776,7 @@ def run_tool_loop(
             messages=messages,
             response_format=fallback_schema,
             model_role=model_role,
+            **output_options,
         )
         record_compute_result()
         parsed = completion.value
@@ -818,6 +842,7 @@ def run_tool_loop(
                 model_role=model_role,
                 response_format=response_format,
                 structured_output_validator=structured_output_validator,
+                **output_options,
             )
             record_compute_result()
             resp = completion.value
@@ -837,6 +862,7 @@ def run_tool_loop(
             turn_total_tokens = (
                 getattr(turn_usage, "total_tokens", None) if turn_usage else None
             )
+            turn_reasoning_tokens = recordable_reasoning_tokens(turn_usage)
             turn_cost_usd = getattr(resp, "cost_usd", None)
 
             tool_calls = getattr(resp, "tool_calls", None)
@@ -922,6 +948,7 @@ def run_tool_loop(
                         prompt_tokens=turn_prompt_tokens,
                         completion_tokens=turn_completion_tokens,
                         total_tokens=turn_total_tokens,
+                        reasoning_tokens=turn_reasoning_tokens,
                         cost_usd=turn_cost_usd,
                     )
                 )

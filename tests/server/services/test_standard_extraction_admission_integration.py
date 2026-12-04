@@ -1,5 +1,7 @@
 """The completed rollout is standard execution, not a deployment-mode choice."""
 
+import json
+
 import litellm
 import pytest
 
@@ -8,6 +10,42 @@ from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 from reflexio.server.services.durable_learning.window_executor import WindowExecutor
 from tests.server.services.test_durable_window_pipeline import payload
 from tests.server.services.test_durable_window_pipeline import pipeline as pipeline
+
+
+def _rejected_or_empty_window(params, kind, *, input_tokens):
+    message = {"role": "assistant", "content": "false"}
+    finish_reason = "stop"
+    if kind == "playbook":
+        names = {tool["function"]["name"] for tool in params.get("tools", [])}
+        name = "finish_batch"
+        arguments = {"status": "complete", "reason": "No supported changes."}
+        if "return_procedural_batch" in names:
+            arguments = {
+                "calls": [{"id": "finish", "name": name, "arguments": arguments}]
+            }
+            name = "return_procedural_batch"
+        assert name in names
+        message = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "terminal-noop",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }
+            ],
+        }
+        finish_reason = "tool_calls"
+    return litellm.ModelResponse(
+        model=params["model"],
+        choices=[{"message": message, "finish_reason": finish_reason}],
+        usage={
+            "prompt_tokens": input_tokens,
+            "completion_tokens": 1,
+            "total_tokens": input_tokens + 1,
+        },
+    )
 
 
 @pytest.mark.parametrize("mode", ["platform", "self_host"])
@@ -42,16 +80,7 @@ def test_new_text_uses_saved_protocol_regardless_of_obsolete_rollout_assignment(
 
     def respond(_client, params, _timeout):
         calls.append(params)
-        return litellm.ModelResponse(
-            model=params["model"],
-            choices=[
-                {
-                    "message": {"role": "assistant", "content": "false"},
-                    "finish_reason": "stop",
-                }
-            ],
-            usage={"prompt_tokens": 100, "completion_tokens": 1, "total_tokens": 101},
-        )
+        return _rejected_or_empty_window(params, kind, input_tokens=100)
 
     monkeypatch.setattr(LiteLLMClient, "_completion_with_hard_timeout", respond)
     assert http.post("/api/publish_interaction", json=payload("standard-text")).json()[
@@ -71,7 +100,10 @@ def test_new_text_uses_saved_protocol_regardless_of_obsolete_rollout_assignment(
     assert parent is not None
     manifest = parent.generation_request_snapshot["overflow"]
     assert manifest["version"] == 1
-    assert manifest["checkpoint"]["stage"] == "gated_false"
+    if kind == "playbook":
+        assert manifest["checkpoint"]["procedural_playbook_v1"]["output"] is not None
+    else:
+        assert manifest["checkpoint"]["stage"] == "gated_false"
     assert len(manifest["attempts"]) == len(calls) == 1
     assert storage.extraction_status("u", "standard-text") == {
         "status": "done",
@@ -112,16 +144,7 @@ def test_opaque_cli_provider_retains_its_existing_extraction_adapter(
 
     def respond(_client, params, _timeout):
         calls.append(params)
-        return litellm.ModelResponse(
-            model=params["model"],
-            choices=[
-                {
-                    "message": {"role": "assistant", "content": "false"},
-                    "finish_reason": "stop",
-                }
-            ],
-            usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-        )
+        return _rejected_or_empty_window(params, kind, input_tokens=0)
 
     monkeypatch.setattr(LiteLLMClient, "_completion_with_hard_timeout", respond)
     assert http.post(
@@ -136,7 +159,12 @@ def test_opaque_cli_provider_retains_its_existing_extraction_adapter(
     WindowExecutor(engine.request_context, client).execute(window, token)
     assert len(calls) == 1 and calls[0]["model"] == model
     parent = storage.get_agent_run(f"window:{window.window_id}")
-    assert parent is None or "overflow" not in parent.generation_request_snapshot
+    if kind == "playbook":
+        assert parent is not None
+        saved = parent.generation_request_snapshot["overflow"]["checkpoint"]
+        assert saved["procedural_playbook_v1"]["adapter"] == "inline"
+    else:
+        assert parent is None or "overflow" not in parent.generation_request_snapshot
     assert storage.extraction_status("u", "cli-compatibility") == {
         "status": "done",
         "reason": "covered",
@@ -149,7 +177,7 @@ def test_opaque_cli_provider_retains_its_existing_extraction_adapter(
     "provider,model",
     [
         ("xai", "xai/grok-4.3"),
-        ("moonshot", "moonshot/moonshot-v1-8k"),
+        ("moonshot", "moonshot/kimi-k3.1-pro"),
         ("zai", "zai/glm-5.2"),
     ],
 )
