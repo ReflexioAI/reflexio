@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from reflexio.server.api import create_app
 from reflexio.server.extensions import CapabilityRegistry
+from reflexio.server.route_inventory import api_route_contexts
 from reflexio.server.routes.offline_tuner import get_local_tuner_context
 from reflexio.test_support.learning_transition import qualify_empty_learning_scope
 from tests.server.services.local_offline_tuner.support import host_cli, local_context
@@ -201,10 +202,12 @@ def test_malformed_requests_are_422(setup, path: str, body: dict) -> None:
 
 
 def test_routes_are_mounted_only_on_a_local_app() -> None:
-    local = {getattr(route, "path", "") for route in create_app().routes}
+    local = {route.path for route in api_route_contexts(create_app())}
     composed = {
-        getattr(route, "path", "")
-        for route in create_app(capabilities=CapabilityRegistry(capabilities=[])).routes
+        route.path
+        for route in api_route_contexts(
+            create_app(capabilities=CapabilityRegistry(capabilities=[]))
+        )
     }
     review_paths = {
         BASE,
