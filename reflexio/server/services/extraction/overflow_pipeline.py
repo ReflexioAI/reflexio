@@ -12,6 +12,7 @@ from reflexio.server.llm._litellm_types import (
     ModelProvenance,
     ProviderRequestGuardError,
 )
+from reflexio.server.llm.failure import output_was_truncated
 from reflexio.server.llm.input_budget import (
     ExtractionInputIntegrityError,
     SavedOutputIncompatibleError,
@@ -31,6 +32,10 @@ from reflexio.server.services.extraction.overflow_presentation import (
     protected_quote_view,
     protected_source_origins,
 )
+from reflexio.server.services.extraction.profile_write_batches import (
+    PROFILE_WRITE_MAX_TOKENS,
+    ProfileWriteBatches,
+)
 from reflexio.server.services.extraction.protected_record import ProtectedRecord
 from reflexio.server.services.extraction.resumable_agent import (
     AgentRunResult,
@@ -42,6 +47,9 @@ from reflexio.server.services.playbook.playbook_evidence import (
 )
 from reflexio.server.services.profile.committed_output import (
     read_saved_structured_output,
+)
+from reflexio.server.services.profile.profile_generation_service_utils import (
+    StructuredProfilesOutput,
 )
 from reflexio.server.services.storage.storage_base import AgentRunStatus
 
@@ -523,26 +531,16 @@ def extract_overflow_window(
             },
         ]
         key = coordinator.step_key(
-            "reconcile-v1", {"messages": messages, "schema": schema.model_json_schema()}
+            "reconcile-paged-v1"
+            if schema is StructuredProfilesOutput
+            else "reconcile-v1",
+            {"messages": messages, "schema": schema.model_json_schema()},
         )
         saved = coordinator.completed_step(key)
         if saved is None:
-            coordinator.require_remaining_work(1)
-            response = client.generate_chat_response_with_provenance(
-                messages=messages,
-                model_role=ModelRole.EXTRACTION_AGENT,
-                response_format=schema,
-                structured_output_validator=validate_final,
+            output, provenance = _request_reconciliation(
+                coordinator, client, key, messages, schema, validate_final
             )
-            if not isinstance(response.value, schema):
-                raise ProviderRequestGuardError(
-                    "Reconciliation lacks structured output"
-                )
-            output, provenance = response.value, response.provenance
-            if validate_final(output):
-                raise ProviderRequestGuardError(
-                    "Reconciled candidates exceed their carried evidence"
-                )
             coordinator.complete_step(key, output.model_dump(mode="json"), provenance)
         else:
             output = read_saved_structured_output(schema, saved["output"])
@@ -560,6 +558,7 @@ def extract_overflow_window(
         coordinator.candidate_key(chunk.text) for chunk in prepared.chunks
     ]
     checkpoint["stage"] = "extracted"
+    checkpoint.pop("reconcile_batches", None)
     coordinator.save_checkpoint(checkpoint)
     run_id = f"window:{coordinator.window.window_id}"
     envelope = encode_committed_output(output, provenance)
@@ -596,6 +595,116 @@ def extract_overflow_window(
         model_provenance=observed,
         execution_run=stored,
     )
+
+
+def _request_reconciliation(
+    coordinator: OverflowCoordinator,
+    client: LiteLLMClient,
+    key: str,
+    messages: list[dict[str, Any]],
+    schema: type[BaseModel],
+    validate_final: Callable[[BaseModel], Sequence[str]],
+) -> tuple[BaseModel, ModelProvenance]:
+    """Ask for the reconciled set; profiles are written in bounded pages."""
+    if schema is StructuredProfilesOutput:
+        # Attributed as one step, as before, so a replay of the saved step
+        # attributes its profiles exactly as the fresh run did.
+        return _reconcile_profile_pages(
+            coordinator, client, key, messages, validate_final
+        )
+    coordinator.require_remaining_work(1)
+    response = client.generate_chat_response_with_provenance(
+        messages=messages,
+        model_role=ModelRole.EXTRACTION_AGENT,
+        response_format=schema,
+        structured_output_validator=validate_final,
+    )
+    if not isinstance(response.value, schema):
+        raise ProviderRequestGuardError("Reconciliation lacks structured output")
+    if validate_final(response.value):
+        raise ProviderRequestGuardError(
+            "Reconciled candidates exceed their carried evidence"
+        )
+    return response.value, response.provenance
+
+
+def _reconcile_profile_pages(
+    coordinator: OverflowCoordinator,
+    client: LiteLLMClient,
+    key: str,
+    messages: list[dict[str, Any]],
+    validate_final: Callable[[BaseModel], Sequence[str]],
+) -> tuple[BaseModel, ModelProvenance]:
+    """Write the reconciled profiles in bounded pages (``profile_write_batches``).
+
+    One reply grows with the reconciled set, and a reply cut off by its output
+    limit parses as only the profiles that fit, so a single request silently
+    drops the rest (#1271). Each page carries the unchanged reconciliation
+    request plus the chunk children's paging instruction. The page state is
+    saved under ``reconcile_batches`` after every accepted page or shrink, so a
+    retried window resumes it and never re-requests a page it holds.
+    """
+    saved = coordinator.checkpoint.get("reconcile_batches")
+    # State of another request (the candidates or prompt changed) does not apply.
+    batches = ProfileWriteBatches.restore(
+        saved["state"] if isinstance(saved, dict) and saved.get("key") == key else None
+    )
+    provenance: ModelProvenance | None = None
+    while True:
+        coordinator.require_remaining_work(1)
+        try:
+            response = client.generate_chat_response_with_provenance(
+                messages=[*messages, *batches.request_suffix()],
+                model_role=ModelRole.EXTRACTION_AGENT,
+                response_format=StructuredProfilesOutput,
+                structured_output_validator=validate_final,
+                # Replaces only the provider default (MiniMax: 8,192); an
+                # operator-configured cap still wins.
+                provider_default_max_tokens=PROFILE_WRITE_MAX_TOKENS,
+            )
+        except Exception as error:
+            # A page cut off with nothing salvaged asks for fewer profiles. At a
+            # single profile the error is the window's ordinary retry, which the
+            # coordinator's truncated-request guard bounds.
+            if batches.size == 1 or not output_was_truncated(error):
+                raise
+            batches.shrink()
+            _save_reconcile_batches(coordinator, key, batches)
+            continue
+        if not isinstance(response.value, StructuredProfilesOutput):
+            raise ProviderRequestGuardError("Reconciliation lacks structured output")
+        if validate_final(response.value):
+            raise ProviderRequestGuardError(
+                "Reconciled candidates exceed their carried evidence"
+            )
+        provenance = response.provenance
+        cut_off = response.finish_reason == "length"
+        finished = batches.accept(response.value, provenance, cut_off=cut_off)
+        if cut_off:
+            batches.shrink()
+        _ops_logger.info(
+            "event=reconcile_profile_batch window_id=%s batch=%d returned=%d "
+            "cut_off=%s total=%d next_size=%d finished=%s",
+            coordinator.window.window_id,
+            batches.batches,
+            batches.last_returned,
+            cut_off,
+            len(batches.profiles),
+            batches.size,
+            finished,
+        )
+        if finished:
+            output, provenance, _ = batches.completion(validate_final, provenance)
+            return output, provenance
+        _save_reconcile_batches(coordinator, key, batches)
+
+
+def _save_reconcile_batches(
+    coordinator: OverflowCoordinator, key: str, batches: ProfileWriteBatches
+) -> None:
+    checkpoint = coordinator.checkpoint
+    checkpoint["reconcile_batches"] = {"key": key, "state": batches.snapshot()}
+    coordinator.save_checkpoint(checkpoint)
 
 
 def _extraction_policy(

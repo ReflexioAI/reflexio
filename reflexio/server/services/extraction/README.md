@@ -241,6 +241,16 @@ has left, and a child already out of steps stays held. The admitted package
 protocol (`profile_package_*`) freezes its native request contract and keeps its
 single-reply form.
 
+Multi-chunk profile reconciliation in `overflow_pipeline.py` writes its reply in
+the same pages: each request is the unchanged reconciliation request plus the
+paging instruction, under the same output cap and the same completion,
+correction, shrink and allowance rules. A single reply would otherwise keep only
+the profiles that fit and silently drop the rest. The page state is saved as
+`reconcile_batches` (bound to the step key) after every page, so a retried
+window resumes it; the validated union completes the `reconcile-paged-v1` step
+once, and the commit clears the page state. Playbook reconciliation keeps its
+single-reply form.
+
 The fingerprint includes the request's thinking mode when it sets one, so the
 client's thinking-disabled resend of a reasoning-exhausted reply is a separate
 request with its own count. When a reply is classified `reasoning_exhausted`,
