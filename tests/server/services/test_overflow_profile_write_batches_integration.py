@@ -16,6 +16,9 @@ from unittest.mock import Mock
 
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.services.extraction import profile_write_batches
+from reflexio.server.services.extraction.overflow_coordinator import (
+    MAX_TRUNCATED_REQUEST_DISPATCHES,
+)
 from reflexio.server.services.extraction.profile_write_batches import (
     PROFILE_WRITE_BATCH_SIZE,
     PROFILE_WRITE_MAX_TOKENS,
@@ -25,8 +28,9 @@ from tests.server.services.test_durable_window_pipeline import pipeline as pipel
 from tests.server.services.test_overflow_output_truncation_integration import (
     _extraction_request,
     _select_minimax_m3,
+    _thinking_disabled,
 )
-from tests.server.services.test_overflow_policy_revalidation import _make_due, _state
+from tests.server.services.test_overflow_policy_revalidation import _make_due
 
 # The payload's ten User turns each support one distinct profile.
 _POOL = [
@@ -138,6 +142,13 @@ def _identity(params) -> str:
     )
 
 
+def _is_repair(params) -> bool:
+    """The client's structured-output repair turn, a separate request."""
+    return str(params["messages"][-1].get("content", "")).startswith(
+        "Your previous response failed validation"
+    )
+
+
 def _published(storage) -> list[str]:
     return sorted(profile.content for profile in storage.get_user_profile("u"))
 
@@ -229,7 +240,74 @@ def test_crash_after_a_batch_resumes_without_resending_it(pipeline, monkeypatch)
     assert all(count == 1 for count in Counter(map(_identity, sent)).values())
 
 
-def test_reply_that_never_fits_fails_fast(pipeline, monkeypatch):
+def test_duplicate_only_reply_does_not_end_the_write(pipeline, monkeypatch):
+    """#1264 item 1: a page that only repeats accepted profiles is not "done".
+
+    Before the fix the repeat (``added == 0``) completed the child and the
+    window published the first page only.
+    """
+    repeated: list[int] = []
+
+    def repeats_once(params, hard_timeout):
+        last = str(params["messages"][-1].get("content", "")) if params else ""
+        if (
+            _extraction_request(params)
+            and "Earlier replies" in last
+            and "added no profile that is not already listed" not in last
+            and not repeated
+        ):
+            repeated.append(1)
+            return _response(json.dumps({"profiles": _POOL[:2]}), "stop", 1200)
+        return _model(params, hard_timeout)
+
+    storage, _window_id, dispatch = _run(pipeline, monkeypatch, repeats_once, turns=0)
+    assert repeated == [1]
+    assert storage.extraction_status("u", "batched")["status"] == "done"
+    # No profile was lost: every supported profile is published, once.
+    assert _published(storage) == sorted(profile["content"] for profile in _POOL)
+    corrections = [
+        params
+        for params in _extraction_params(dispatch)
+        if "added no profile that is not already listed"
+        in str(params["messages"][-1]["content"])
+    ]
+    assert len(corrections) == 1
+
+
+def test_transient_single_profile_cut_off_is_retried_in_the_turn(
+    pipeline, monkeypatch, caplog
+):
+    """#1264 item 2: one cut-off single profile no longer fails the window turn.
+
+    The first single-profile step is cut off in full (its request and the
+    client's repair turn), as a reasoning model does at random. Before the fix
+    that raised at once and failed the turn.
+    """
+    cut: list[int] = []
+
+    def cut_off_once_at_one(params, hard_timeout):
+        if _extraction_request(params):
+            size = _requested_size(params)
+            if size is not None and (size > 1 or len(cut) < 2):
+                if size == 1:
+                    cut.append(1)
+                cap = params.get("max_tokens") or 8192
+                return _response('{"profiles": [{"content": "The user', "length", cap)
+        return _model(params, hard_timeout)
+
+    storage, _window_id, dispatch = _run(
+        pipeline, monkeypatch, cut_off_once_at_one, turns=0
+    )
+    assert cut == [1, 1]
+    assert storage.extraction_status("u", "batched")["status"] == "done"
+    assert _published(storage) == sorted(profile["content"] for profile in _POOL)
+    assert "ProfileWriteTruncatedError" not in caplog.text
+    assert "event=extraction_window_skipped" not in caplog.text
+
+
+def test_reply_that_never_fits_is_bounded_by_the_truncation_guard(
+    pipeline, monkeypatch, caplog
+):
     def always_cut_off(params, hard_timeout):
         if not _extraction_request(params):
             return _model(params, hard_timeout)
@@ -237,32 +315,58 @@ def test_reply_that_never_fits_fails_fast(pipeline, monkeypatch):
         return _response('{"profiles": [{"content": "The user', "length", cap)
 
     storage, window_id, dispatch = _run(pipeline, monkeypatch, always_cut_off, turns=0)
-    cursor, _run_row, checkpoint = _state(storage, window_id)
     sizes = [_requested_size(params) for params in _extraction_params(dispatch)]
-    # One worker turn: every cut-off reply halves the batch, and a single
-    # profile that does not fit fails the turn instead of spending steps. That
-    # first cut-off may be transient, so it is an ordinary retry, not a skip.
+    # One worker turn: every cut-off reply halves the batch, then the single
+    # profile request is resent within the turn.
     halvings = []
     for size in sizes:
         if not halvings or halvings[-1] != size:
             halvings.append(size)
     assert halvings == [8, 4, 2, 1]
-    assert cursor["window_id"] == window_id and cursor["attempts"] == 1
-    assert cursor["retry_at"] != float("inf")
-    assert not str(cursor["last_error"]).startswith("input_budget")
-    assert storage.count_all_profiles() == 0
-    # Steps were not burnt on identical resends: four halvings, four steps.
-    assert checkpoint["active_child"]["max_steps_remaining"] == 8 - 3
-    assert checkpoint["active_child"]["profile_batches"]["size"] == 1
-    # The retry resends the same single-profile request; it is never a skip.
-    # (It stays bounded by the window attempt ceiling, which parks it.)
-    _make_due(storage)
-    pipeline[1].drain_org(storage.org_id, 1, 300)
+    # Bounded as every truncated request is: never past
+    # MAX_TRUNCATED_REQUEST_DISPATCHES per thinking mode (the coordinator
+    # refuses the next one), nor past the child's step budget, which on this
+    # MiniMax route runs out first. Either bound is the capacity skip.
+    # (test_truncated_request_is_skipped_after_bounded_dispatches reaches the
+    # coordinator's refusal on a route without a thinking mode.)
     single = Counter(
-        _identity(params)
+        json.dumps([_identity(params), _thinking_disabled(params)])
         for params in _extraction_params(dispatch)
-        if _requested_size(params) == 1
+        if _requested_size(params) == 1 and not _is_repair(params)
     )
-    assert max(single.values()) >= 2
-    assert storage.extraction_status("u", "batched")["status"] == "pending"
-    assert _state(storage, window_id)[0]["window_id"] == window_id
+    assert max(single.values()) <= MAX_TRUNCATED_REQUEST_DISPATCHES
+    assert sum(single.values()) > 1
+    assert "event=extraction_window_skipped" in caplog.text
+    assert storage.extraction_status("u", "batched") == {
+        "status": "skipped",
+        "reason": "input_budget_exceeded",
+    }
+    assert storage.count_all_profiles() == 0
+    assert "ProfileWriteTruncatedError" not in caplog.text
+
+
+def test_salvaged_cut_off_page_does_not_end_the_write(pipeline, monkeypatch):
+    """A cut-off reply whose complete profiles the client salvaged is not "done".
+
+    The salvaged page is shorter than asked, which read as the model's last
+    page and published only what fit before the cut.
+    """
+    salvaged: list[int] = []
+
+    def cut_mid_list(params, hard_timeout):
+        size = _requested_size(params)
+        if _extraction_request(params) and size is not None and size > 2:
+            last = str(params["messages"][-1].get("content", ""))
+            remaining = [p for p in _POOL if p["content"] not in last]
+            if len(remaining) > 2:
+                salvaged.append(1)
+                complete = json.dumps({"profiles": remaining[:2]})[:-2]
+                body = complete + ', {"content": "The user'
+                cap = params.get("max_tokens") or 8192
+                return _response(body, "length", cap)
+        return _model(params, hard_timeout)
+
+    storage, _window_id, _dispatch = _run(pipeline, monkeypatch, cut_mid_list, turns=0)
+    assert salvaged
+    assert storage.extraction_status("u", "batched")["status"] == "done"
+    assert _published(storage) == sorted(profile["content"] for profile in _POOL)

@@ -211,16 +211,27 @@ place of the provider default (MiniMax: 8,192), never above the model's
 advertised output maximum (an operator-configured cap, a custom endpoint and an
 advertised model maximum are unchanged), and one
 trailing instruction: at most
-`PROFILE_WRITE_BATCH_SIZE` (8) profiles, none of those already returned. A reply
-with fewer profiles than asked, or none new, completes the child; exact repeats
-are kept once, and each profile keeps the model of the batch that wrote it. A reply cut
-off by its output limit halves the batch, so the retry is a different request;
-one cut off at a single profile raises `ProfileWriteTruncatedError` instead of
-spending further steps. That is an ordinary charged window retry, not a capacity
-skip, because such a cut-off is often transient: the retry resends the
-single-profile request, and one that never fits parks at the 12-attempt window
-ceiling for an operator. Accepted batches make progress and
-spend no child step; `PROFILE_WRITE_MAX_BATCHES` (16) bounds them. The batch
+`PROFILE_WRITE_BATCH_SIZE` (8) profiles, none of those already returned. An
+empty reply, or a reply with fewer profiles than asked all of which are new,
+completes the child. A reply that only repeats returned profiles never
+does: the next request carries a correction, and after
+`PROFILE_WRITE_MAX_REPEATED_REPLIES` (2) such replies in a row the next one
+fails the turn (`ProfileWriteRepeatedError`), an ordinary charged retry that
+resends the saved correction request and parks at the window ceiling rather
+than publishing an incomplete set. A reply with more new profiles than asked
+keeps them all, is charged one page per batch size of them against the
+allowance, and never completes the child; nor does a reply cut off by its
+output limit whose complete profiles the client salvaged (they are kept and
+the batch halves). Exact repeats are kept once, and each profile keeps the
+model of the batch that wrote it. A reply cut off by its output limit halves
+the batch, so the retry is a different request. At a single profile the
+identical request is resent within the turn, as for any truncated request:
+the coordinator refuses it after `MAX_TRUNCATED_REQUEST_DISPATCHES` (per
+thinking mode) and every truncated turn spends a child step, and either bound
+skips the window as `input_budget_exceeded`. Pages that add profiles make
+progress and spend no child step; `PROFILE_WRITE_MAX_BATCHES` (16) bounds them,
+and one more request after the last of them receives the empty reply that ends
+the write (a reply that still adds a profile exceeds the allowance). The batch
 state (`active_child.profile_batches`) is saved after each accepted batch, so a
 resumed child never re-requests a batch it holds; the child still completes once
 with the validated union, and only the window commit publishes. The child's step
