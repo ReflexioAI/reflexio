@@ -1,9 +1,11 @@
-"""Expected search degradations log at WARNING; real faults stay at ERROR.
+"""Expected search degradations log their cause at INFO; real faults stay ERROR.
 
 A search request's own deadline and a tenant whose vector index is not yet
 qualified are handled outcomes -- search degrades to FTS or to its deadline
-answer -- so they must not reach error tracking as ERROR events. Anything else
-still must.
+answer -- so they must not reach error tracking as ERROR events. The one
+WARNING for such a request is ``search_degraded_to_fts`` (it feeds the
+search-degraded alarm); the cause line is INFO so each degraded request is
+counted once. Anything else still must be an ERROR.
 """
 
 from __future__ import annotations
@@ -51,17 +53,17 @@ def _run_phase_a(storage: MagicMock) -> tuple[object, list[float] | None, bool]:
     ],
     ids=["search-deadline", "vector-readiness"],
 )
-def test_expected_embedding_unavailability_is_a_warning(
+def test_expected_embedding_unavailability_is_info(
     error: BaseException, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.WARNING, logger=_LOGGER)
+    caplog.set_level(logging.INFO, logger=_LOGGER)
 
     _, embedding, embedding_failed = _run_phase_a(_storage_raising(error))
 
     assert embedding is None
     assert embedding_failed is True
     records = [r for r in caplog.records if r.name == _LOGGER]
-    assert [r.levelno for r in records] == [logging.WARNING]
+    assert [r.levelno for r in records] == [logging.INFO]
     assert "event=search_query_embedding_unavailable" in records[0].getMessage()
     assert type(error).__name__ in records[0].getMessage()
 

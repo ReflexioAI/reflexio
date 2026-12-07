@@ -897,11 +897,13 @@ def _run_phase_a(
                 # Expected, handled outcomes: the request's own deadline ran
                 # out, or the tenant's vector index is not qualified yet. Search
                 # degrades to FTS (or to the deadline answer), so these are not
-                # application faults. Keep a stable event name so the rate
-                # stays countable; anything else below remains an ERROR.
+                # application faults. The WARNING for this request is the
+                # single ``search_degraded_to_fts`` line in Phase B (it feeds
+                # the search-degraded alarm), so this cause line is INFO with a
+                # stable event name; anything else below remains an ERROR.
                 span.set_data("embedding_generated", False)
                 embedding_failed = True
-                logger.warning(
+                logger.info(
                     "event=search_query_embedding_unavailable error_type=%s",
                     type(e).__name__,
                 )
