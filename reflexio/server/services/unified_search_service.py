@@ -54,6 +54,7 @@ from reflexio.server.llm.embedding_policy import is_multilingual_e5_model
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.llm.rerank.common import reranker_enabled
 from reflexio.server.operation_limiter import available_memory_for_optional_work
+from reflexio.server.ops_log import get_ops_logger
 from reflexio.server.prompt.prompt_manager import PromptManager
 from reflexio.server.services.embedding_text import resolve_retrieval_threshold
 from reflexio.server.services.offline_tuner.profile.records import (
@@ -101,6 +102,7 @@ if TYPE_CHECKING:
     from reflexio.server.api_endpoints.request_context import RequestContext
 
 logger = logging.getLogger(__name__)
+_ops_logger = get_ops_logger("search")
 _DEFAULT_ENTITY_TYPES = frozenset({"profiles", "agent_playbooks", "user_playbooks"})
 _SOURCE_USER_PLAYBOOK_IDS_KEY = "_source_user_playbook_ids"
 # Statuses returned for agent_playbooks when the caller does not pass an
@@ -899,11 +901,12 @@ def _run_phase_a(
                 # degrades to FTS (or to the deadline answer), so these are not
                 # application faults. The WARNING for this request is the
                 # single ``search_degraded_to_fts`` line in Phase B (it feeds
-                # the search-degraded alarm), so this cause line is INFO with a
-                # stable event name; anything else below remains an ERROR.
+                # the search-degraded alarm), so this cause line goes to the
+                # ops channel at INFO -- still emitted in production, with a
+                # stable event name. Anything else below remains an ERROR.
                 span.set_data("embedding_generated", False)
                 embedding_failed = True
-                logger.info(
+                _ops_logger.info(
                     "event=search_query_embedding_unavailable error_type=%s",
                     type(e).__name__,
                 )

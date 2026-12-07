@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from reflexio.server import search_runtime
+from reflexio.server.ops_log import OPS_LOGGER_NAME
 from reflexio.server.services import unified_search_service as service
 from reflexio.server.services.storage.error import (
     ReadinessUnavailableError,
@@ -56,13 +57,18 @@ def _run_phase_a(storage: MagicMock) -> tuple[object, list[float] | None, bool]:
 def test_expected_embedding_unavailability_is_info(
     error: BaseException, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.INFO, logger=_LOGGER)
+    caplog.set_level(logging.INFO)
 
     _, embedding, embedding_failed = _run_phase_a(_storage_raising(error))
 
     assert embedding is None
     assert embedding_failed is True
-    records = [r for r in caplog.records if r.name == _LOGGER]
+    # Nothing at WARNING or above on the service logger: the degraded request's
+    # one WARNING is search_degraded_to_fts in Phase B.
+    assert not [
+        r for r in caplog.records if r.name == _LOGGER and r.levelno >= logging.WARNING
+    ]
+    records = [r for r in caplog.records if r.name == f"{OPS_LOGGER_NAME}.search"]
     assert [r.levelno for r in records] == [logging.INFO]
     assert "event=search_query_embedding_unavailable" in records[0].getMessage()
     assert type(error).__name__ in records[0].getMessage()
