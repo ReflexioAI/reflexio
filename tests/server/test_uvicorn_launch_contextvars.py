@@ -27,7 +27,9 @@ def _launches() -> list[tuple[str, ast.AST]]:
                 and node.func.value.id == "uvicorn"
                 and node.func.attr in {"run", "Config"}
             ):
-                found.append((f"{path.relative_to(PACKAGE)}:{node.lineno}", node))
+                found.append(
+                    (f"{path.relative_to(PACKAGE).as_posix()}:{node.lineno}", node)
+                )
             elif isinstance(node, ast.List):
                 values = [
                     item.value
@@ -38,7 +40,9 @@ def _launches() -> list[tuple[str, ast.AST]]:
                     a == "-m" and b == "uvicorn"
                     for a, b in zip(values, values[1:], strict=False)
                 ):
-                    found.append((f"{path.relative_to(PACKAGE)}:{node.lineno}", node))
+                    found.append(
+                        (f"{path.relative_to(PACKAGE).as_posix()}:{node.lineno}", node)
+                    )
     return found
 
 

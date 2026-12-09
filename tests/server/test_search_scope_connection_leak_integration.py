@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
 import time
 from collections.abc import Iterator
@@ -50,7 +51,10 @@ async def _inner(scope, receive, send) -> None:
         {
             "type": "http.response.start",
             "status": 200,
-            "headers": [(b"content-type", b"application/json")],
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ],
         }
     )
     await send({"type": "http.response.body", "body": body})
@@ -109,7 +113,8 @@ def live(request: pytest.FixtureRequest) -> Iterator[Live]:
 
 # uvicorn pauses reading once a request's buffered body passes 64 KiB, and the
 # middleware's receive call resumes it. A search carrying a long
-# ``conversation_history`` crosses that line; a small body does not pause.
+# ``conversation_history`` can cross that line; whether it does depends on how
+# TCP chunks the body, so only the reset run asserts on ingress for it.
 LARGE_BODY = json.dumps({"query": "q", "padding": "x" * 200_000}).encode()
 
 
@@ -122,15 +127,62 @@ def _post(
     return json.loads(response.read())
 
 
+def _pipelined(port: int, *paths: str) -> list[dict]:
+    """Send every request in one write, then read the responses in order.
+
+    Bytes buffered behind a complete request always pause uvicorn's reading,
+    and it starts the next request from inside the previous response's send,
+    so without a context reset the leak happens on every run.
+    """
+    wire = b"".join(
+        f"POST {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n"
+        f"Content-Length: 2\r\n\r\n{{}}".encode()
+        for path in paths
+    )
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(wire)
+        stream = sock.makefile("rb")
+        bodies = []
+        for _ in paths:
+            status = stream.readline().split()[1]
+            assert status == b"200"
+            length = 0
+            while (line := stream.readline()) not in (b"\r\n", b""):
+                name, _, value = line.partition(b":")
+                if name.strip().lower() == b"content-length":
+                    length = int(value)
+            bodies.append(json.loads(stream.read(length)))
+        return bodies
+
+
+def test_pipelined_search_gets_a_fresh_scope(live: Live) -> None:
+    first, second = _pipelined(live.port, "/api/search", "/api/search")
+    assert second["scope_id"] is not None
+    assert second["timing_id"] != first["timing_id"]
+    assert not second["expired"]
+    assert live.ingress[0] is None
+    # The leak reaches ingress exactly when uvicorn does not reset the context.
+    assert (live.ingress[1] is not None) is not live.reset_contextvars
+
+
+def test_pipelined_non_search_route_does_not_inherit_the_search_scope(
+    live: Live,
+) -> None:
+    _, other = _pipelined(live.port, "/api/search", "/api/publish_interaction")
+    assert other["scope_id"] is None
+    assert not other["expired"]
+    assert (live.ingress[1] is not None) is not live.reset_contextvars
+
+
 @pytest.mark.parametrize("first_body", [b"{}", LARGE_BODY], ids=["small", "large"])
-def test_second_search_on_same_connection_gets_a_fresh_scope(
+def test_search_after_the_old_deadline_gets_a_fresh_scope(
     live: Live, first_body: bytes
 ) -> None:
+    """The production shape: a later search after the earlier budget expired."""
     conn = http.client.HTTPConnection("127.0.0.1", live.port, timeout=10)
     try:
         first = _post(conn, body=first_body)
         assert first["scope_id"] is not None and not first["expired"]
-        # Outlive the first request's whole search budget.
         time.sleep(SEARCH_TIMEOUT * 2)
         second = _post(conn)
     finally:
@@ -138,22 +190,5 @@ def test_second_search_on_same_connection_gets_a_fresh_scope(
     assert second["scope_id"] is not None
     assert second["timing_id"] != first["timing_id"]
     assert not second["expired"]
-    # The leak is real at ingress exactly when uvicorn paused reading and did
-    # not reset the context; a reset run must never see it there.
-    leaked = first_body == LARGE_BODY and not live.reset_contextvars
-    assert live.ingress[0] is None
-    assert (live.ingress[1] is not None) is leaked
-
-
-def test_non_search_route_does_not_inherit_an_earlier_search_scope(
-    live: Live,
-) -> None:
-    conn = http.client.HTTPConnection("127.0.0.1", live.port, timeout=10)
-    try:
-        _post(conn, body=LARGE_BODY)
-        other = _post(conn, "/api/publish_interaction")
-    finally:
-        conn.close()
-    assert other["scope_id"] is None
-    assert not other["expired"]
-    assert (live.ingress[1] is not None) is not live.reset_contextvars
+    if live.reset_contextvars:
+        assert live.ingress == [None, None]
