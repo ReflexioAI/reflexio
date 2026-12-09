@@ -364,8 +364,30 @@ def _pin_extraction_policy(
 ) -> None:
     """Restart context-only work; never relabel old receipts or refund quota.
 
-    A missing legacy instruction witness cannot prove a context-only change.
-    Active continuations keep their original tool/input binding and remain held.
+    A missing legacy instruction witness cannot prove a context-only change,
+    and changed instructions stay held. A context-only change abandons an open
+    ``active_child`` along with the child mapping, so its chunk reruns under
+    the current context:
+
+    - The child's key hashes its seed messages, context included, so the open
+      child cannot be continued under the current call, and finishing it under
+      its old binding would leave one child pinned to a stale policy, which
+      ``_saved_raw_candidates`` refuses on every later replay.
+    - Nothing is published before the window commit. Profile batches held in
+      ``active_child`` are dropped with it, and only the rerun child's output
+      is written, so no profile is written twice.
+    - Attempts already spent stay in the manifest, completed receipts stay
+      immutable, and ``require_remaining_work`` charges the rerun against the
+      same attempt budget. Only the abandoned child's own step allowance
+      starts over, as it does for any rerun chunk.
+
+    A continuation that involves human answers stays held: a ``waiting_child``,
+    any ``answer_witnesses``/``answer_dependencies`` on the window, or any
+    tool dependency of the parent run. A pending question is a
+    ``_run_tool_dependencies`` row of the parent run that window finalization
+    would still wait on, and answers are recorded per window, not per child,
+    so the answers only the abandoned child used cannot be told apart from the
+    ones the rerun relies on at publication.
     """
     checkpoint = coordinator.checkpoint
     previous = checkpoint.get("extraction_policy")
@@ -380,8 +402,33 @@ def _pin_extraction_policy(
                 "Extraction policy changed after checkpoint"
             )
         if checkpoint.get("active_child") or checkpoint.get("waiting_child"):
-            raise ExtractionInputIntegrityError(
-                "Extraction context changed during an active continuation"
+            # The parent's tool dependency is committed before the child saves
+            # ``waiting_child``, so a question asked just before an interrupted
+            # turn shows only in storage.
+            if (
+                checkpoint.get("waiting_child")
+                or checkpoint.get("answer_witnesses")
+                or checkpoint.get("answer_dependencies")
+                or coordinator.saved_run is None
+                or coordinator.storage.list_run_tool_dependencies(
+                    coordinator.saved_run.id
+                )
+            ):
+                raise ExtractionInputIntegrityError(
+                    "Extraction context changed during a continuation with "
+                    "human answers"
+                )
+            active: dict[str, Any] = checkpoint.pop("active_child")
+            batches = active.get("profile_batches") or {}
+            _ops_logger.warning(
+                "event=extraction_continuation_abandoned window_id=%s kind=%s "
+                "steps_remaining=%s batch_profiles=%d old_policy=%s new_policy=%s",
+                coordinator.window.window_id,
+                coordinator.window.kind,
+                active.get("max_steps_remaining"),
+                len(batches.get("profiles") or []),
+                (previous or "")[:12],
+                policy[:12],
             )
         # Old outputs stay immutable and content-addressed in completed_steps.
         # Removing only the active mapping makes every affected chunk runnable;
