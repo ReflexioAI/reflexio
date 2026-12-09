@@ -30,7 +30,11 @@ dependencies = [
     # #45961). The floor is the latest stable release the suite was qualified
     # against (1.109.1); 1.108.4 is the first stable release carrying that fix.
     "litellm>=1.109.1,<2",
-    "cryptography>=50.0.1",
+    # 51.0.0 is excluded: it rejected Fernet keys/tokens whose base64 has
+    # non-zero trailing bits or whitespace, and MultiFernet stopped accepting a
+    # generator; 51.0.1 fixed both (cryptography changelog). Credential
+    # decryption is Fernet-based. Drop the exclusion once the floor passes 51.0.0.
+    "cryptography>=50.0.1,!=51.0.0",
     "tenacity>=9.0.0",
     "bcrypt>=4.2.1",
     "hdbscan>=0.8.40",
