@@ -917,7 +917,7 @@ class TestGetEmbedding:
 
     @patch("reflexio.server.llm.litellm_client.litellm.embedding")
     def test_with_dimensions(self, mock_embedding):
-        mock_embedding.return_value = _make_embedding_response([0.1, 0.2])
+        mock_embedding.return_value = _make_embedding_response([0.1] * 256)
         client = _build_client()
 
         client.get_embedding("text", dimensions=256)
@@ -1013,6 +1013,90 @@ class TestGetEmbeddings:
         assert result[0] == [0.1, 0.2]
         assert result[1] == [0.3, 0.4]
 
+    @pytest.mark.parametrize(
+        ("data", "reason"),
+        [
+            # Short response: the provider answered for two of three inputs.
+            (
+                [
+                    {"embedding": [0.1, 0.2], "index": 0},
+                    {"embedding": [0.3, 0.4], "index": 1},
+                ],
+                "cardinality mismatch",
+            ),
+            # Missing middle index: sorting alone would shift index 2's vector
+            # onto the second input.
+            (
+                [
+                    {"embedding": [0.1, 0.2], "index": 0},
+                    {"embedding": [0.5, 0.6], "index": 2},
+                    {"embedding": [0.7, 0.8], "index": 3},
+                ],
+                "indices mismatch",
+            ),
+            # Empty vector for one input.
+            (
+                [
+                    {"embedding": [0.1, 0.2], "index": 0},
+                    {"embedding": [], "index": 1},
+                    {"embedding": [0.5, 0.6], "index": 2},
+                ],
+                "empty vector at index 1",
+            ),
+        ],
+        ids=["short", "missing-middle-index", "empty-vector"],
+    )
+    @patch("reflexio.server.llm.litellm_client.litellm.embedding")
+    def test_incomplete_response_raises_provider_error(
+        self, mock_embedding, data, reason
+    ):
+        """A partial provider response fails as a provider error, never as
+        vectorless or misaligned inputs (the 2026-12-09 DashScope outage)."""
+        resp = MagicMock()
+        resp.data = data
+        mock_embedding.return_value = resp
+        client = _build_client()
+
+        with pytest.raises(
+            LiteLLMClientError, match=f"Batch embedding generation failed: .*{reason}"
+        ):
+            client.get_embeddings(["first", "second", "third"])
+
+    @patch("reflexio.server.llm.litellm_client.litellm.embedding")
+    def test_single_empty_vector_raises_provider_error(self, mock_embedding):
+        resp = MagicMock()
+        resp.data = [{"embedding": [], "index": 0}]
+        mock_embedding.return_value = resp
+        client = _build_client()
+
+        with pytest.raises(LiteLLMClientError, match="Embedding generation failed"):
+            client.get_embedding("text")
+
+    @patch("reflexio.server.llm.litellm_client.litellm.embedding")
+    def test_wrong_dimensions_raise_provider_error(self, mock_embedding):
+        mock_embedding.return_value = _make_batch_embedding_response(
+            [[0.1, 0.2], [0.3, 0.4]]
+        )
+        client = _build_client()
+
+        with pytest.raises(LiteLLMClientError, match="expected 3"):
+            client.get_embeddings(["first", "second"], dimensions=3)
+
+    @patch("reflexio.server.llm.litellm_client.litellm.embedding")
+    def test_attribute_style_response_items_are_accepted(self, mock_embedding):
+        """LiteLLM may return ``Embedding`` objects instead of dicts."""
+        from litellm.types.utils import Embedding
+
+        resp = MagicMock()
+        resp.data = [
+            Embedding(embedding=[0.3, 0.4], index=1, object="embedding"),
+            Embedding(embedding=[0.1, 0.2], index=0, object="embedding"),
+        ]
+        mock_embedding.return_value = resp
+        client = _build_client()
+
+        assert client.get_embeddings(["first", "second"]) == [[0.1, 0.2], [0.3, 0.4]]
+
 
 # ===================================================================
 # Single/batch parity + error-mode tagging
@@ -1095,7 +1179,9 @@ class TestEmbeddingDefaultResolution:
 
         client = _build_client()
         with patch("reflexio.server.llm.litellm_client.litellm.embedding") as mock_emb:
-            mock_emb.return_value = _make_embedding_response([0.1, 0.2])
+            mock_emb.side_effect = lambda **kwargs: _make_batch_embedding_response(
+                [[0.1, 0.2] for _ in kwargs["input"]]
+            )
             client.get_embedding("a")
             client.get_embedding("b")
             client.get_embeddings(["c", "d"])

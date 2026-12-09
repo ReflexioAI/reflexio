@@ -461,6 +461,9 @@ def test_litellm_local_model_uses_http_provider(monkeypatch) -> None:
         [{"index": 0, "embedding": [1.0]}, {"index": 0, "embedding": [2.0]}],
         [{"index": "0", "embedding": [1.0]}],
         [{"index": 0, "embedding": "bad"}],
+        [{"index": 0, "embedding": []}],
+        [],
+        [{"index": 1, "embedding": [1.0]}],
     ],
 )
 def test_malformed_embedding_response_fails_closed(monkeypatch, data: Any) -> None:
@@ -904,3 +907,15 @@ def test_count_refusal_limits_later_batches_without_changing_their_priority(
         (2, "bulk"),
         (2, "bulk"),
     ]
+
+
+def test_embedding_response_with_wrong_dimensions_fails_closed(monkeypatch) -> None:
+    class _Client:
+        def post(self, *_args, **_kwargs) -> _Response:
+            return _Response({"data": [{"index": 0, "embedding": [1.0, 2.0]}]})
+
+    monkeypatch.setenv("REFLEXIO_EMBEDDING_PROVIDER", "local_service")
+    monkeypatch.setattr(provider, "_http_client", lambda: _Client())
+
+    with pytest.raises(EmbeddingUnavailableError, match="expected 3"):
+        get_service_embeddings(["text"], model="local/minilm-l6-v2", dimensions=3)
