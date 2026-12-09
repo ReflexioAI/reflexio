@@ -53,4 +53,5 @@ def serve(
         host=host,
         port=resolved_port,
         log_level="info",
+        reset_contextvars=True,
     )

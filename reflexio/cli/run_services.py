@@ -295,6 +295,7 @@ def build_embedding_service(
             "127.0.0.1",
             "--port",
             str(ports["embedding"]),
+            "--reset-contextvars",
         ],
         env=local_worker_env()
         if app_module == "reflexio.server.llm.embedding_service:app"

@@ -904,6 +904,30 @@ def _search_timeout(override: float | None) -> float:
     return timeout
 
 
+# The ASGI ``state`` key naming the scope that owns this HTTP request.
+_OWNER_STATE_KEY = "search_scope"
+
+
+def inherited_from_another_request(
+    state: SearchScope | None, asgi_scope: Scope
+) -> bool:
+    """Whether a scope seen at HTTP ingress was left by an earlier request.
+
+    uvicorn can start a request in the context of an earlier one on the same
+    connection (cpython #140947). The scope recorded as this request's owner is
+    honoured, as is a live in-process parent. Any other HTTP-owned scope, and
+    any cancelled or expired one, belongs to a request that has ended.
+    """
+    if state is None or asgi_scope.get("state", {}).get(_OWNER_STATE_KEY) is state:
+        return False
+    with state.lock:
+        return (
+            state.http_owned
+            or state.cancelled
+            or (state.deadline is not None and state.deadline <= time.monotonic())
+        )
+
+
 class SearchRuntimeMiddleware:
     """Buffer the small search JSON response; enforce one ingress deadline.
 
@@ -926,6 +950,22 @@ class SearchRuntimeMiddleware:
             task.exception()  # retrieve errors from work finishing after the response
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not inherited_from_another_request(
+            current(), scope
+        ):
+            await self._handle(scope, receive, send)
+            return
+        # A scope from an earlier request on this connection (cpython #140947)
+        # would make a search skip its own setup and fail on the old deadline,
+        # and would swallow any route's accepted-response callbacks.
+        record_health("search.inherited_scope_discarded")
+        token = _scope.set(None)
+        try:
+            await self._handle(scope, receive, send)
+        finally:
+            _scope.reset(token)
+
+    async def _handle(self, scope: Scope, receive: Receive, send: Send) -> None:
         from reflexio.server.middleware import (
             _RequestBodyTooLargeError,
             backstop_for,
@@ -943,6 +983,7 @@ class SearchRuntimeMiddleware:
         from reflexio.server.correlation import correlation_id_var
 
         state = SearchScope(http_owned=True)
+        scope.setdefault("state", {})[_OWNER_STATE_KEY] = state
         state.timing_id = correlation_id_var.get() or state.timing_id
         wait_for_response = (
             QueryParams(scope.get("query_string", b""))
@@ -1103,7 +1144,12 @@ class SearchRuntimeMiddleware:
                 status if response_started or state.outcome != "disconnected" else None
             )
             _emit(state, response_at, emitted_status)
-            scope.setdefault("state", {})["search_outcome"] = state.outcome
+            asgi_state = scope.setdefault("state", {})
+            asgi_state["search_outcome"] = state.outcome
+            # Only the owning layer gets here. Mark ownership only while handling:
+            # an idle keep-alive connection keeps its last ASGI scope, and must
+            # not keep this request's state alive.
+            asgi_state.pop(_OWNER_STATE_KEY, None)
             _scope.reset(token)
 
 

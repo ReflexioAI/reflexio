@@ -407,13 +407,18 @@ class CorrelationIdMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        from reflexio.server.search_runtime import current
+        from reflexio.server.search_runtime import (
+            current,
+            inherited_from_another_request,
+        )
 
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
         search_scope = current()
+        if inherited_from_another_request(search_scope, scope):
+            search_scope = None
         cid = search_scope.timing_id if search_scope else generate_correlation_id()
         correlation_id_var.set(cid)
         state = scope.setdefault("state", {})
