@@ -22,6 +22,7 @@ import pytest
 import uvicorn
 
 from reflexio.server import search_runtime as runtime
+from reflexio.server.middleware import CorrelationIdMiddleware
 
 SEARCH_TIMEOUT = 0.3
 
@@ -100,7 +101,10 @@ def live(request: pytest.FixtureRequest) -> Iterator[Live]:
     # reset_contextvars, as every OSS launch passes, nothing leaks at all; the
     # ingress probe checks that without the middleware's help.
     ingress: list[runtime.SearchScope | None] = []
-    middleware = runtime.SearchRuntimeMiddleware(_inner, timeout=SEARCH_TIMEOUT)
+    # create_app's order: correlation runs outside the search middleware.
+    middleware = CorrelationIdMiddleware(
+        runtime.SearchRuntimeMiddleware(_inner, timeout=SEARCH_TIMEOUT)
+    )
 
     async def app(scope, receive, send) -> None:
         if scope["type"] == "http":
@@ -146,12 +150,12 @@ def _pipelined(port: int, *paths: str) -> list[dict]:
         for _ in paths:
             status = stream.readline().split()[1]
             assert status == b"200"
-            length = 0
+            headers = {}
             while (line := stream.readline()) not in (b"\r\n", b""):
                 name, _, value = line.partition(b":")
-                if name.strip().lower() == b"content-length":
-                    length = int(value)
-            bodies.append(json.loads(stream.read(length)))
+                headers[name.strip().lower()] = value.strip().decode()
+            body = json.loads(stream.read(int(headers[b"content-length"])))
+            bodies.append({**body, "correlation_id": headers[b"x-correlation-id"]})
         return bodies
 
 
@@ -159,6 +163,8 @@ def test_pipelined_search_gets_a_fresh_scope(live: Live) -> None:
     first, second = _pipelined(live.port, "/api/search", "/api/search")
     assert second["scope_id"] is not None
     assert second["timing_id"] != first["timing_id"]
+    assert second["correlation_id"] != first["correlation_id"]
+    assert second["correlation_id"] == second["timing_id"]
     assert not second["expired"]
     assert live.ingress[0] is None
     # The leak reaches ingress exactly when uvicorn does not reset the context.
@@ -168,8 +174,9 @@ def test_pipelined_search_gets_a_fresh_scope(live: Live) -> None:
 def test_pipelined_non_search_route_does_not_inherit_the_search_scope(
     live: Live,
 ) -> None:
-    _, other = _pipelined(live.port, "/api/search", "/api/publish_interaction")
+    first, other = _pipelined(live.port, "/api/search", "/api/publish_interaction")
     assert other["scope_id"] is None
+    assert other["correlation_id"] != first["correlation_id"]
     assert not other["expired"]
     assert (live.ingress[1] is not None) is not live.reset_contextvars
 

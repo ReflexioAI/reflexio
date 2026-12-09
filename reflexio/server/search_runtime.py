@@ -904,15 +904,21 @@ def _search_timeout(override: float | None) -> float:
     return timeout
 
 
-def _ended_before(state: SearchScope | None) -> bool:
-    """Whether a scope seen at HTTP ingress cannot belong to this request.
+# The ASGI ``state`` key naming the scope that owns this HTTP request.
+_OWNER_STATE_KEY = "search_scope"
 
-    An HTTP-owned scope belongs to the one request whose middleware created it,
-    so a new request can only see it through a leaked context. A cancelled or
-    expired scope is finished whoever owns it. A live in-process parent scope is
-    still honoured, and the new request runs under it.
+
+def inherited_from_another_request(
+    state: SearchScope | None, asgi_scope: Scope
+) -> bool:
+    """Whether a scope seen at HTTP ingress was left by an earlier request.
+
+    uvicorn can start a request in the context of an earlier one on the same
+    connection (cpython #140947). The scope recorded as this request's owner is
+    honoured, as is a live in-process parent. Any other HTTP-owned scope, and
+    any cancelled or expired one, belongs to a request that has ended.
     """
-    if state is None:
+    if state is None or asgi_scope.get("state", {}).get(_OWNER_STATE_KEY) is state:
         return False
     with state.lock:
         return (
@@ -944,8 +950,9 @@ class SearchRuntimeMiddleware:
             task.exception()  # retrieve errors from work finishing after the response
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        inherited = current()
-        if scope["type"] != "http" or not _ended_before(inherited):
+        if scope["type"] != "http" or not inherited_from_another_request(
+            current(), scope
+        ):
             await self._handle(scope, receive, send)
             return
         # A scope from an earlier request on this connection (cpython #140947)
@@ -976,6 +983,7 @@ class SearchRuntimeMiddleware:
         from reflexio.server.correlation import correlation_id_var
 
         state = SearchScope(http_owned=True)
+        scope.setdefault("state", {})[_OWNER_STATE_KEY] = state
         state.timing_id = correlation_id_var.get() or state.timing_id
         wait_for_response = (
             QueryParams(scope.get("query_string", b""))

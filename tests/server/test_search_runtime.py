@@ -22,6 +22,7 @@ async def call(
     messages=None,
     path="/api/search",
     method="POST",
+    state=None,
 ):
     messages = [] if messages is None else messages
     delivered = False
@@ -51,6 +52,7 @@ async def call(
             "server": ("test", 80),
             "client": ("test", 1),
             "http_version": "1.1",
+            "state": {} if state is None else state,
         },
         receive_input or receive,
         send,
@@ -1789,3 +1791,56 @@ async def test_other_routes_drop_a_scope_left_by_an_earlier_search():
     assert messages[0]["status"] == 200
     # No scope: the deadline check passes and the callback runs at once.
     assert seen == [None, "accepted"]
+
+
+@pytest.mark.asyncio
+async def test_inner_layer_keeps_the_scope_its_own_request_owns():
+    """A second middleware layer on one request joins the outer scope."""
+    seen = []
+    outer = _inherited(http_owned=True)
+    token = runtime._scope.set(outer)
+    try:
+        await call(
+            runtime.SearchRuntimeMiddleware(_scope_probe(seen)),
+            state={"search_scope": outer},
+        )
+    finally:
+        runtime._scope.reset(token)
+    assert seen[0] is outer
+
+
+@pytest.mark.asyncio
+async def test_correlation_id_is_not_taken_from_an_earlier_request():
+    from reflexio.server.middleware import CorrelationIdMiddleware
+
+    seen = []
+    app = CorrelationIdMiddleware(runtime.SearchRuntimeMiddleware(_scope_probe(seen)))
+    leaked = _inherited(http_owned=True)
+    token = runtime._scope.set(leaked)
+    try:
+        messages = await call(app)
+        owned = await call(app, state={"search_scope": leaked})
+    finally:
+        runtime._scope.reset(token)
+
+    def correlation_id(sent):
+        return dict(sent[0]["headers"])[b"x-correlation-id"].decode()
+
+    assert correlation_id(messages) not in {"", leaked.timing_id}
+    assert seen[0].timing_id == correlation_id(messages)
+    # The request that owns the scope keeps its identifier.
+    assert correlation_id(owned) == leaked.timing_id
+
+
+@pytest.mark.asyncio
+async def test_stacked_middleware_layers_share_one_request_scope(monkeypatch):
+    emitted = []
+    monkeypatch.setattr(runtime, "_emit", lambda state, *_: emitted.append(state))
+    seen = []
+    app = runtime.SearchRuntimeMiddleware(
+        runtime.SearchRuntimeMiddleware(_scope_probe(seen))
+    )
+    messages = await call(app)
+    assert messages[0]["status"] == 200
+    assert emitted == [seen[0]]
+    assert seen[1:] == ["accepted"]
