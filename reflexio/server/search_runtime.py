@@ -904,6 +904,24 @@ def _search_timeout(override: float | None) -> float:
     return timeout
 
 
+def _ended_before(state: SearchScope | None) -> bool:
+    """Whether a scope seen at HTTP ingress cannot belong to this request.
+
+    An HTTP-owned scope belongs to the one request whose middleware created it,
+    so a new request can only see it through a leaked context. A cancelled or
+    expired scope is finished whoever owns it. A live in-process parent scope is
+    still honoured, and the new request runs under it.
+    """
+    if state is None:
+        return False
+    with state.lock:
+        return (
+            state.http_owned
+            or state.cancelled
+            or (state.deadline is not None and state.deadline <= time.monotonic())
+        )
+
+
 class SearchRuntimeMiddleware:
     """Buffer the small search JSON response; enforce one ingress deadline.
 
@@ -926,6 +944,21 @@ class SearchRuntimeMiddleware:
             task.exception()  # retrieve errors from work finishing after the response
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        inherited = current()
+        if scope["type"] != "http" or not _ended_before(inherited):
+            await self._handle(scope, receive, send)
+            return
+        # A scope from an earlier request on this connection (cpython #140947)
+        # would make a search skip its own setup and fail on the old deadline,
+        # and would swallow any route's accepted-response callbacks.
+        record_health("search.inherited_scope_discarded")
+        token = _scope.set(None)
+        try:
+            await self._handle(scope, receive, send)
+        finally:
+            _scope.reset(token)
+
+    async def _handle(self, scope: Scope, receive: Receive, send: Send) -> None:
         from reflexio.server.middleware import (
             _RequestBodyTooLargeError,
             backstop_for,

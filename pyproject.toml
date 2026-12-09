@@ -15,7 +15,7 @@ dependencies = [
     "fastapi>=0.111.1",
     # Explicit security floor for FastAPI's parser.
     "starlette>=1.3.1",
-    "uvicorn>=0.34.0",
+    "uvicorn>=0.45.0",
     # Imported directly for worker-thread limits and offloading.
     "anyio>=4.12.1",
     "openai>=2.8.0",

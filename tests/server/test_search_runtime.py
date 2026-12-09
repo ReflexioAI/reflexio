@@ -1702,3 +1702,90 @@ async def test_child_descendant_drain_retains_admission_and_response_timings(
         last_release.set()
         await asyncio.gather(*middleware.tasks, return_exceptions=True)
         executor.shutdown()
+
+
+def _scope_probe(seen):
+    async def app(scope, receive, send):
+        await receive()
+        state = runtime.current()
+        seen.append(state)
+        runtime.checkpoint()
+        runtime.on_response_accepted("probe", lambda: seen.append("accepted"))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    return app
+
+
+def _inherited(**fields):
+    return runtime.SearchScope(deadline=time.monotonic() + 30, **fields)
+
+
+def _expired(**fields):
+    return runtime.SearchScope(deadline=time.monotonic() - 1, **fields)
+
+
+def _cancelled(**fields):
+    state = _inherited(**fields)
+    state.cancel("timeout")
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: _inherited(http_owned=True),
+        lambda: _expired(http_owned=True),
+        _expired,
+        _cancelled,
+    ],
+    ids=["http_owned", "http_owned_expired", "expired", "cancelled"],
+)
+async def test_search_replaces_a_scope_left_by_an_earlier_request(make):
+    """A leaked scope must not stand in for this request's own (#140947)."""
+    seen = []
+    leaked = make()
+    token = runtime._scope.set(leaked)
+    try:
+        messages = await call(runtime.SearchRuntimeMiddleware(_scope_probe(seen)))
+        assert runtime.current() is leaked
+    finally:
+        runtime._scope.reset(token)
+    assert messages[0]["status"] == 200
+    state = seen[0]
+    assert state is not leaked and state.http_owned
+    # The fresh scope owns this request's accepted-response work.
+    assert seen[1:] == ["accepted"]
+    assert not leaked.success_callbacks
+
+
+@pytest.mark.asyncio
+async def test_search_still_runs_under_a_live_in_process_parent_scope():
+    seen = []
+    parent = _inherited()
+    token = runtime._scope.set(parent)
+    try:
+        messages = await call(runtime.SearchRuntimeMiddleware(_scope_probe(seen)))
+    finally:
+        runtime._scope.reset(token)
+    assert messages[0]["status"] == 200
+    assert seen[0] is parent
+    assert len(parent.success_callbacks) == 1
+
+
+@pytest.mark.asyncio
+async def test_other_routes_drop_a_scope_left_by_an_earlier_search():
+    seen = []
+    leaked = _expired(http_owned=True)
+    token = runtime._scope.set(leaked)
+    try:
+        messages = await call(
+            runtime.SearchRuntimeMiddleware(_scope_probe(seen)),
+            path="/api/publish_interaction",
+        )
+    finally:
+        runtime._scope.reset(token)
+    assert messages[0]["status"] == 200
+    # No scope: the deadline check passes and the callback runs at once.
+    assert seen == [None, "accepted"]

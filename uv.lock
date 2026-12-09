@@ -3974,7 +3974,7 @@ requires-dist = [
     { name = "transformers", specifier = ">=5.6.2" },
     { name = "typer", specifier = ">=0.15.0" },
     { name = "urllib3", specifier = ">=2.7.0" },
-    { name = "uvicorn", specifier = ">=0.34.0" },
+    { name = "uvicorn", specifier = ">=0.45.0" },
 ]
 provides-extras = ["notebooks", "mem0"]
 
