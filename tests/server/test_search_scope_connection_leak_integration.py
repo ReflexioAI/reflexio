@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import http.client
 import json
-import socket
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 
 import pytest
 import uvicorn
@@ -56,10 +56,12 @@ async def _inner(scope, receive, send) -> None:
     await send({"type": "http.response.body", "body": body})
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+@dataclass
+class Live:
+    port: int
+    reset_contextvars: bool
+    # The scope each request saw before SearchRuntimeMiddleware ran.
+    ingress: list[runtime.SearchScope | None] = field(default_factory=list)
 
 
 def _serve(app, **config) -> Iterator[int]:
@@ -67,7 +69,7 @@ def _serve(app, **config) -> Iterator[int]:
         uvicorn.Config(
             app,
             host="127.0.0.1",
-            port=_free_port(),
+            port=0,
             lifespan="off",
             log_level="warning",
             http="h11",
@@ -89,13 +91,20 @@ def _serve(app, **config) -> Iterator[int]:
 
 
 @pytest.fixture(params=[False, True], ids=["uvicorn_default", "reset_contextvars"])
-def port(request: pytest.FixtureRequest) -> Iterator[int]:
+def live(request: pytest.FixtureRequest) -> Iterator[Live]:
     # Default config: the middleware alone must discard the leaked scope. With
-    # reset_contextvars, as every OSS launch passes, nothing leaks at all.
-    yield from _serve(
-        runtime.SearchRuntimeMiddleware(_inner, timeout=SEARCH_TIMEOUT),
-        reset_contextvars=request.param,
-    )
+    # reset_contextvars, as every OSS launch passes, nothing leaks at all; the
+    # ingress probe checks that without the middleware's help.
+    ingress: list[runtime.SearchScope | None] = []
+    middleware = runtime.SearchRuntimeMiddleware(_inner, timeout=SEARCH_TIMEOUT)
+
+    async def app(scope, receive, send) -> None:
+        if scope["type"] == "http":
+            ingress.append(runtime.current())
+        await middleware(scope, receive, send)
+
+    for port in _serve(app, reset_contextvars=request.param):
+        yield Live(port=port, reset_contextvars=request.param, ingress=ingress)
 
 
 # uvicorn pauses reading once a request's buffered body passes 64 KiB, and the
@@ -115,9 +124,9 @@ def _post(
 
 @pytest.mark.parametrize("first_body", [b"{}", LARGE_BODY], ids=["small", "large"])
 def test_second_search_on_same_connection_gets_a_fresh_scope(
-    port: int, first_body: bytes
+    live: Live, first_body: bytes
 ) -> None:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", live.port, timeout=10)
     try:
         first = _post(conn, body=first_body)
         assert first["scope_id"] is not None and not first["expired"]
@@ -129,12 +138,17 @@ def test_second_search_on_same_connection_gets_a_fresh_scope(
     assert second["scope_id"] is not None
     assert second["timing_id"] != first["timing_id"]
     assert not second["expired"]
+    # The leak is real at ingress exactly when uvicorn paused reading and did
+    # not reset the context; a reset run must never see it there.
+    leaked = first_body == LARGE_BODY and not live.reset_contextvars
+    assert live.ingress[0] is None
+    assert (live.ingress[1] is not None) is leaked
 
 
 def test_non_search_route_does_not_inherit_an_earlier_search_scope(
-    port: int,
+    live: Live,
 ) -> None:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", live.port, timeout=10)
     try:
         _post(conn, body=LARGE_BODY)
         other = _post(conn, "/api/publish_interaction")
@@ -142,3 +156,4 @@ def test_non_search_route_does_not_inherit_an_earlier_search_scope(
         conn.close()
     assert other["scope_id"] is None
     assert not other["expired"]
+    assert (live.ingress[1] is not None) is not live.reset_contextvars
