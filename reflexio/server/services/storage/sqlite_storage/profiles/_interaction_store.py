@@ -263,7 +263,7 @@ class InteractionStoreMixin:
                         exc,
                     )
                     embeddings = [[] for _ in texts]
-                for interaction, embedding in zip(to_embed, embeddings, strict=False):
+                for interaction, embedding in zip(to_embed, embeddings, strict=True):
                     interaction.embedding = embedding
         for interaction in interactions:
             self._insert_interaction(interaction)
@@ -303,7 +303,7 @@ class InteractionStoreMixin:
                 exc,
             )
             embeddings = [[] for _ in texts]
-        for interaction, embedding in zip(to_embed, embeddings, strict=False):
+        for interaction, embedding in zip(to_embed, embeddings, strict=True):
             interaction.embedding = embedding
 
     # ------------------------------------------------------------------
@@ -393,7 +393,7 @@ class InteractionStoreMixin:
             )
             return 0
         backfilled = 0
-        for (iid, _text), embedding in zip(pairs, embeddings, strict=False):
+        for (iid, _text), embedding in zip(pairs, embeddings, strict=True):
             if not embedding:
                 # Embedder returned empty for this row — leave it for next tick.
                 continue
