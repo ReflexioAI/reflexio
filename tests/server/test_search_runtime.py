@@ -1840,7 +1840,10 @@ async def test_stacked_middleware_layers_share_one_request_scope(monkeypatch):
     app = runtime.SearchRuntimeMiddleware(
         runtime.SearchRuntimeMiddleware(_scope_probe(seen))
     )
-    messages = await call(app)
+    asgi_state = {}
+    messages = await call(app, state=asgi_state)
     assert messages[0]["status"] == 200
+    # The owner marker is released with the request.
+    assert "search_scope" not in asgi_state
     assert emitted == [seen[0]]
     assert seen[1:] == ["accepted"]

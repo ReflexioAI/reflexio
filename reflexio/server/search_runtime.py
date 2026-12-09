@@ -1144,7 +1144,12 @@ class SearchRuntimeMiddleware:
                 status if response_started or state.outcome != "disconnected" else None
             )
             _emit(state, response_at, emitted_status)
-            scope.setdefault("state", {})["search_outcome"] = state.outcome
+            asgi_state = scope.setdefault("state", {})
+            asgi_state["search_outcome"] = state.outcome
+            # Only the owning layer gets here. Mark ownership only while handling:
+            # an idle keep-alive connection keeps its last ASGI scope, and must
+            # not keep this request's state alive.
+            asgi_state.pop(_OWNER_STATE_KEY, None)
             _scope.reset(token)
 
 
