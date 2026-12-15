@@ -179,8 +179,16 @@ def test_luna_sampling_uses_effective_extra_body_effort(
 ):
     requests, responses = transport
     model = "gpt-6-luna"
+    # This test is about sampling, not routing. LiteLLM decides whether function
+    # tools go to the Responses API or Chat Completions, and that rule depends on
+    # its version (1.113 keeps tools with effort "none" on Chat Completions), so
+    # answer on whichever route the request took.
     responses.append(
-        _provider_response(model) if tools else _chat_response(model, "done")
+        lambda request: (
+            _provider_response(model)
+            if request.url.path.endswith("/responses")
+            else _chat_response(model, '{"answer":"done"}' if tools else "done")
+        )
     )
     extra = {"temperature": 0.2, "top_p": 0.5, "top_k": 2, **extra_effort}
     client = LiteLLMClient(LiteLLMConfig(model=model))
@@ -347,6 +355,9 @@ def transport(monkeypatch):
         requests.append((str(request.url), json.loads(request.content)))
         assert responses, f"Unexpected extra provider request: {request.url}"
         payload = responses.pop(0)
+        if callable(payload):
+            # Answers in the shape of the route LiteLLM chose for this request.
+            payload = payload(request)
         status, payload = payload if isinstance(payload, tuple) else (200, payload)
         return httpx.Response(status, json=payload, request=request)
 
