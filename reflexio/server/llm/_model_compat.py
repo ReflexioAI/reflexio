@@ -28,7 +28,7 @@ from reflexio.server.llm._litellm_types import LiteLLMClientError
 
 OPENAI_MODELS = frozenset({"gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"})
 ANTHROPIC_MODELS = frozenset(
-    {"claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"}
+    {"claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"}
 )
 MINIMAX_PREVIEW_MODEL = "minimax/MiniMax-M3.1-Flash-Preview"
 MINIMAX_FLASH_MODEL = "minimax/MiniMax-M3.1-Flash"
