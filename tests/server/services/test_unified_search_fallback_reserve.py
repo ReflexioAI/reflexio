@@ -148,13 +148,30 @@ def test_hanging_query_embedder_leaves_time_for_fts(monkeypatch) -> None:
 
 
 def test_hanging_reformulator_leaves_time_for_fts(monkeypatch) -> None:
-    monkeypatch.setattr(_litellm_embedding.litellm, "embedding", _hanging_embedding)
-    monkeypatch.setattr(LiteLLMClient, "_run_completion", _hanging_completion)
+    completions: list[float] = []
+    embeddings: list[dict[str, Any]] = []
+
+    def hanging_completion(
+        client: LiteLLMClient, params: dict[str, Any], deadline: float
+    ) -> Any:
+        completions.append(deadline)
+        return _hanging_completion(client, params, deadline)
+
+    def embedding(**kwargs: Any) -> Any:
+        embeddings.append(kwargs)
+        return _healthy_embedding(**kwargs)
+
+    monkeypatch.setattr(_litellm_embedding.litellm, "embedding", embedding)
+    monkeypatch.setattr(LiteLLMClient, "_run_completion", hanging_completion)
 
     response, phase_b, elapsed = _search(monkeypatch, enable_reformulation=True)
 
     _assert_degraded_fts_within_deadline(response, phase_b, elapsed)
-    # Reformulation failed open to the original query.
+    # The reformulator was dispatched and hung through Phase A's whole budget,
+    # so the (healthy) embedder was never called and search fell back to FTS
+    # with the original query.
+    assert len(completions) == 1
+    assert embeddings == []
     assert phase_b["query"] == "what did we decide"
 
 
