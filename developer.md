@@ -1228,6 +1228,15 @@ Admission and connection ownership remain
 held until actual workers and cleanup finish. These are cooperative deadlines,
 not forced Python-thread termination. Embedded calls retain no request scope.
 
+Unified search's query reformulation and query embedding share one provider
+sub-budget that ends `SEARCH_FALLBACK_RESERVE_SECONDS` (1 second, in
+`unified_search_service.py`) before the search deadline. Both fail open, and
+a failing or hanging provider still leaves that reserve for the fallback: the
+original query, and FTS when the embedding failed. The search then answers
+(degraded to FTS when the embedding failed) instead of returning a 504. With
+less than the reserve left when Phase A starts, it makes no provider call and
+goes straight to the fallback.
+
 `REFLEXIO_SEARCH_DEADLINE_ENABLED` is retired and rejected, including blank
 assignments and assignments alongside the new setting. Preserve former `true`
 with `REFLEXIO_SEARCH_TIMEOUT_SECONDS=5`, or former `false` with `0`, then remove

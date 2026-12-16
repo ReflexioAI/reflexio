@@ -15,9 +15,10 @@ import os
 import threading
 import time
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -50,6 +51,10 @@ from reflexio.models.config_schema import (
     SearchOptions,
 )
 from reflexio.server import search_runtime
+from reflexio.server.llm.call_deadline import (
+    CallDeadlineExceededError,
+    model_deadline,
+)
 from reflexio.server.llm.embedding_policy import is_multilingual_e5_model
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.llm.rerank.common import reranker_enabled
@@ -104,6 +109,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _ops_logger = get_ops_logger("search")
 _DEFAULT_ENTITY_TYPES = frozenset({"profiles", "agent_playbooks", "user_playbooks"})
+# Phase A's provider calls (query reformulation, query embedding) must stop this
+# many seconds before the request's search deadline, so a hanging provider still
+# leaves Phase B time to serve its fail-open answer (the original query, or FTS
+# when the embedding failed) instead of a 504. FTS answers in ~150 ms in
+# production; the rest is headroom for the remaining Phase B work. When less than
+# this is left on arrival, Phase A makes no provider call and search goes straight
+# to the fallback. This is the only Phase A sub-budget; see ``_phase_a_model_budget``.
+SEARCH_FALLBACK_RESERVE_SECONDS = 1.0
 _SOURCE_USER_PLAYBOOK_IDS_KEY = "_source_user_playbook_ids"
 # Statuses returned for agent_playbooks when the caller does not pass an
 # explicit ``agent_playbook_status_filter``. Excludes REJECTED so that a
@@ -829,6 +842,10 @@ def _run_phase_a(
 ) -> tuple[ReformulationResult, list[float] | None, bool]:
     """Run query reformulation and embedding generation sequentially.
 
+    Their provider calls share one sub-budget that ends
+    ``SEARCH_FALLBACK_RESERVE_SECONDS`` before the request's search deadline,
+    so a failing or hanging provider leaves Phase B time to answer.
+
     Args:
         query (str): The original search query
         storage (BaseStorage): Storage instance
@@ -853,6 +870,54 @@ def _run_phase_a(
             callers can distinguish a real failure from a mode that never
             needed an embedding.
     """
+    with _phase_a_model_budget():
+        return _run_phase_a_calls(
+            query,
+            storage,
+            llm_client,
+            prompt_manager,
+            supports_embedding=supports_embedding,
+            conversation_history=conversation_history,
+            enable_reformulation=enable_reformulation,
+            pre_retrieval_model_name=pre_retrieval_model_name,
+            search_mode=search_mode,
+        )
+
+
+@contextmanager
+def _phase_a_model_budget() -> Iterator[None]:
+    """Bound Phase A's model calls to the search deadline minus the fallback reserve.
+
+    Reuses the shared model-call deadline (``call_deadline.model_deadline``) that
+    LLM ladder walks, provider admission, cloud embedding and the inference
+    service already honor, so every provider call in Phase A gives up by
+    ``deadline - SEARCH_FALLBACK_RESERVE_SECONDS``. Without a request deadline
+    (embedded library calls) the calls keep their own timeouts.
+
+    Yields:
+        None
+    """
+    scope = search_runtime.current()
+    if scope is None or scope.deadline is None:
+        yield
+        return
+    with model_deadline(scope.deadline - SEARCH_FALLBACK_RESERVE_SECONDS):
+        yield
+
+
+def _run_phase_a_calls(
+    query: str,
+    storage: BaseStorage,
+    llm_client: LiteLLMClient,
+    prompt_manager: PromptManager,
+    *,
+    supports_embedding: bool,
+    conversation_history: list[ConversationTurn] | None,
+    enable_reformulation: bool,
+    pre_retrieval_model_name: str | None,
+    search_mode: SearchMode,
+) -> tuple[ReformulationResult, list[float] | None, bool]:
+    """Run Phase A's reformulation and embedding; see ``_run_phase_a``."""
     # Query reformulation (rewrite() handles all exceptions internally)
     with profile_step(
         "search.reformulate",
@@ -894,12 +959,13 @@ def _run_phase_a(
                 span.set_data("embedding_generated", embedding is not None)
             except (
                 search_runtime.SearchDeadlineError,
+                CallDeadlineExceededError,
                 ReadinessUnavailableError,
             ) as e:
-                # Expected, handled outcomes: the request's own deadline ran
-                # out, or the tenant's vector index is not qualified yet. Search
-                # degrades to FTS (or to the deadline answer), so these are not
-                # application faults. The WARNING for this request is the
+                # Expected, handled outcomes: the request's own deadline (or
+                # Phase A's share of it) ran out, or the tenant's vector index
+                # is not qualified yet. Search degrades to FTS (or to the
+                # deadline answer), so these are not application faults. The WARNING for this request is the
                 # single ``search_degraded_to_fts`` line in Phase B (it feeds
                 # the search-degraded alarm), so this cause line goes to the
                 # ops channel at INFO -- still emitted in production, with a

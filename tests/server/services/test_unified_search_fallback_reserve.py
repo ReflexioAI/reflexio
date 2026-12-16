@@ -1,0 +1,169 @@
+"""A hanging query provider still leaves the FTS fallback time to answer.
+
+Phase A's provider calls (query reformulation, query embedding) fail open: a
+failed reformulation keeps the original query, a failed embedding degrades the
+search to FTS. That only helps if the provider gives up while the request still
+has time for the fallback. These tests hang each provider at the real client
+boundary -- the provider call blocks for the whole timeout the client hands it
+-- and require a degraded FTS answer before the search deadline, not a 504.
+"""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+from typing import Any, Literal, cast
+
+import pytest
+from litellm.exceptions import Timeout as ProviderTimeout
+
+from reflexio.models.api_schema.retriever_schema import (
+    UnifiedSearchRequest,
+    UnifiedSearchResponse,
+)
+from reflexio.models.api_schema.service_schemas import AgentPlaybook
+from reflexio.models.config_schema import SearchMode
+from reflexio.server import search_runtime
+from reflexio.server.llm import _litellm_embedding
+from reflexio.server.llm._litellm_types import LLMHardTimeoutError
+from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
+from reflexio.server.prompt.prompt_manager import PromptManager
+from reflexio.server.services import unified_search_service as uss
+from reflexio.server.services.storage.storage_base import BaseStorage
+
+# Short enough to keep the suite fast, long enough that the fallback reserve
+# leaves Phase A a real (non-zero) provider budget.
+_SEARCH_BUDGET_SECONDS = 2.0
+_CLOUD_EMBEDDING_MODEL = "openai/text-embedding-3-small"
+# The suite-wide autouse fixture stubs this seam with deterministic vectors.
+# These tests hang the provider beneath it, so they need the real dispatch.
+_REAL_EMBED_TEXTS = LiteLLMClient._embed_texts
+
+
+class _CloudEmbeddingStorage:
+    """The storage surface Phase A uses, embedding through the real client."""
+
+    supports_embedding = True
+    embedding_model_name = _CLOUD_EMBEDDING_MODEL
+    embedding_dimensions = 0
+
+    def __init__(self, client: LiteLLMClient) -> None:
+        self._client = client
+        self._query_embedding_cache_identity = object()
+
+    def _get_embedding(
+        self, text: str, purpose: Literal["document", "query"] = "document"
+    ) -> list[float]:
+        return self._client.get_embedding(
+            text, self.embedding_model_name, purpose=purpose
+        )
+
+
+def _hanging_embedding(**kwargs: Any) -> Any:
+    """A provider that never answers: block for the whole client timeout."""
+    time.sleep(float(kwargs["timeout"]))
+    raise ProviderTimeout(
+        message="synthetic embedding hang",
+        model=kwargs["model"],
+        llm_provider="openai",
+    )
+
+
+def _hanging_completion(
+    _client: LiteLLMClient, _params: dict[str, Any], deadline: float
+) -> Any:
+    """A completion that never answers: the hard-timeout kill fires at ``deadline``."""
+    time.sleep(max(0.0, deadline - time.monotonic()))
+    raise LLMHardTimeoutError("synthetic completion hang")
+
+
+def _healthy_embedding(**kwargs: Any) -> Any:
+    return SimpleNamespace(data=[{"index": 0, "embedding": [0.1, 0.2, 0.3]}])
+
+
+def _search(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enable_reformulation: bool,
+) -> tuple[UnifiedSearchResponse, dict[str, Any], float]:
+    """Run unified search under a request deadline; Phase B is a fast FTS read."""
+    phase_b: dict[str, Any] = {}
+
+    def fast_phase_b(**kwargs: Any) -> tuple[list, list, list]:
+        # A real storage read checks the request deadline before it runs.
+        phase_b["remaining"] = search_runtime.remaining()
+        phase_b["search_mode"] = kwargs["search_mode"]
+        phase_b["query"] = kwargs["query"]
+        return (
+            [],
+            [AgentPlaybook(agent_version="v1", content="fts hit")],
+            [],
+        )
+
+    monkeypatch.setattr(uss, "_run_phase_b", fast_phase_b)
+    monkeypatch.setattr(LiteLLMClient, "_embed_texts", _REAL_EMBED_TEXTS)
+    monkeypatch.setattr(uss, "_EMBEDDING_CACHE_TTL_SECONDS", 0)
+    client = LiteLLMClient(LiteLLMConfig(model="gpt-4o"))
+    storage = _CloudEmbeddingStorage(client)
+    request = UnifiedSearchRequest(
+        query="what did we decide",
+        entity_types=["agent_playbooks"],
+        search_mode=SearchMode.HYBRID,
+        enable_reformulation=enable_reformulation,
+    )
+    scope = search_runtime.SearchScope()
+    scope.deadline = scope.started + _SEARCH_BUDGET_SECONDS
+    token = search_runtime._scope.set(scope)
+    try:
+        response = uss.run_unified_search(
+            request=request,
+            org_id="org-fallback-reserve",
+            storage=cast(BaseStorage, storage),
+            llm_client=client,
+            prompt_manager=PromptManager(),
+        )
+    finally:
+        search_runtime._scope.reset(token)
+    return response, phase_b, time.monotonic() - scope.started
+
+
+def _assert_degraded_fts_within_deadline(
+    response: UnifiedSearchResponse, phase_b: dict[str, Any], elapsed: float
+) -> None:
+    assert response.success is True
+    assert response.search_mode_effective == SearchMode.FTS.value
+    assert [p.content for p in response.agent_playbooks] == ["fts hit"]
+    assert phase_b["search_mode"] == SearchMode.FTS
+    # The fallback got its whole reserve, and the request finished in budget.
+    assert phase_b["remaining"] >= uss.SEARCH_FALLBACK_RESERVE_SECONDS * 0.9
+    assert elapsed < _SEARCH_BUDGET_SECONDS
+
+
+def test_hanging_query_embedder_leaves_time_for_fts(monkeypatch) -> None:
+    monkeypatch.setattr(_litellm_embedding.litellm, "embedding", _hanging_embedding)
+
+    response, phase_b, elapsed = _search(monkeypatch, enable_reformulation=False)
+
+    _assert_degraded_fts_within_deadline(response, phase_b, elapsed)
+
+
+def test_hanging_reformulator_leaves_time_for_fts(monkeypatch) -> None:
+    monkeypatch.setattr(_litellm_embedding.litellm, "embedding", _hanging_embedding)
+    monkeypatch.setattr(LiteLLMClient, "_run_completion", _hanging_completion)
+
+    response, phase_b, elapsed = _search(monkeypatch, enable_reformulation=True)
+
+    _assert_degraded_fts_within_deadline(response, phase_b, elapsed)
+    # Reformulation failed open to the original query.
+    assert phase_b["query"] == "what did we decide"
+
+
+def test_healthy_providers_keep_hybrid_search(monkeypatch) -> None:
+    """The reserve bounds slow providers only; a healthy embedding is used."""
+    monkeypatch.setattr(_litellm_embedding.litellm, "embedding", _healthy_embedding)
+
+    response, phase_b, _ = _search(monkeypatch, enable_reformulation=False)
+
+    assert response.success is True
+    assert response.search_mode_effective is None
+    assert phase_b["search_mode"] == SearchMode.HYBRID
