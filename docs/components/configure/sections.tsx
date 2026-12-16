@@ -207,14 +207,7 @@ export function WindowingSection({
 }
 
 type SimpleProvider =
-	| "anthropic"
-	| "openrouter"
-	| "gemini"
-	| "minimax"
-	| "deepseek"
-	| "zai"
-	| "moonshot"
-	| "xai";
+	"anthropic" | "openrouter" | "gemini" | "minimax" | "deepseek" | "zai" | "moonshot" | "xai";
 
 const SIMPLE_PROVIDERS: { key: SimpleProvider; label: string }[] = [
 	{ key: "anthropic", label: "Anthropic" },
