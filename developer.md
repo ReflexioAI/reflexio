@@ -721,8 +721,8 @@ proxy-only `mcp` package for every completion that passes `tools`, so tool calls
 fail on a base install
 ([upstream issue](https://github.com/BerriAI/litellm/issues/46045)); 1.108.4 is
 the first stable release carrying the fix. Explicit model overrides support OpenAI `gpt-6-astra`, `gpt-6.1-sol`,
-`gpt-6-luna`, and Anthropic `claude-fable-5-1`, `claude-opus-5-5`,
-`claude-sonnet-5-5`, plus the existing Haiku 4.5 model.
+`gpt-6-luna`, and Anthropic `claude-fable-5-1`, `claude-fable-5-2`,
+`claude-opus-5-5`, `claude-sonnet-5-5`, plus the existing Haiku 4.5 model.
 Direct `openai/` and `anthropic/` prefixes are supported; provider defaults
 remain unchanged.
 
