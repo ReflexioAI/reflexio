@@ -1235,7 +1235,12 @@ a failing or hanging provider still leaves that reserve for the fallback: the
 original query, and FTS when the embedding failed. The search then answers
 (degraded to FTS when the embedding failed) instead of returning a 504. With
 less than the reserve left when Phase A starts, it makes no provider call and
-goes straight to the fallback.
+goes straight to the fallback. Because HTTP clients bound connect and read
+separately, the query-embedding call runs on the search worker pool and the
+request stops waiting for it at the sub-budget; a provider still running then
+stays owned by the request, which keeps its admission until it exits.
+Reformulation's completion is already killed at the deadline in its child
+process.
 
 `REFLEXIO_SEARCH_DEADLINE_ENABLED` is retired and rejected, including blank
 assignments and assignments alongside the new setting. Preserve former `true`

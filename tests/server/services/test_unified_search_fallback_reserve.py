@@ -10,6 +10,7 @@ boundary -- the provider call blocks for the whole timeout the client hands it
 
 from __future__ import annotations
 
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -85,6 +86,7 @@ def _search(
     monkeypatch: pytest.MonkeyPatch,
     *,
     enable_reformulation: bool,
+    budget: float = _SEARCH_BUDGET_SECONDS,
 ) -> tuple[UnifiedSearchResponse, dict[str, Any], float]:
     """Run unified search under a request deadline; Phase B is a fast FTS read."""
     phase_b: dict[str, Any] = {}
@@ -112,7 +114,7 @@ def _search(
         enable_reformulation=enable_reformulation,
     )
     scope = search_runtime.SearchScope()
-    scope.deadline = scope.started + _SEARCH_BUDGET_SECONDS
+    scope.deadline = scope.started + budget
     token = search_runtime._scope.set(scope)
     try:
         response = uss.run_unified_search(
@@ -128,7 +130,10 @@ def _search(
 
 
 def _assert_degraded_fts_within_deadline(
-    response: UnifiedSearchResponse, phase_b: dict[str, Any], elapsed: float
+    response: UnifiedSearchResponse,
+    phase_b: dict[str, Any],
+    elapsed: float,
+    budget: float = _SEARCH_BUDGET_SECONDS,
 ) -> None:
     assert response.success is True
     assert response.search_mode_effective == SearchMode.FTS.value
@@ -136,7 +141,7 @@ def _assert_degraded_fts_within_deadline(
     assert phase_b["search_mode"] == SearchMode.FTS
     # The fallback got its whole reserve, and the request finished in budget.
     assert phase_b["remaining"] >= uss.SEARCH_FALLBACK_RESERVE_SECONDS * 0.9
-    assert elapsed < _SEARCH_BUDGET_SECONDS
+    assert elapsed < budget
 
 
 def test_hanging_query_embedder_leaves_time_for_fts(monkeypatch) -> None:
@@ -145,6 +150,47 @@ def test_hanging_query_embedder_leaves_time_for_fts(monkeypatch) -> None:
     response, phase_b, elapsed = _search(monkeypatch, enable_reformulation=False)
 
     _assert_degraded_fts_within_deadline(response, phase_b, elapsed)
+
+
+def test_embedder_overrunning_its_per_phase_timeouts_leaves_time_for_fts(
+    monkeypatch,
+) -> None:
+    """A slow connect then a stalled read outlasts the timeout given to each.
+
+    HTTP clients bound connect and read separately, so a provider handed the
+    whole Phase A budget can still take nearly twice that. The search must stop
+    waiting at the budget, not when the provider's transport gives up.
+    """
+    # Phase A's budget must exceed the reserve so connect + read (about twice
+    # the budget) runs past the search deadline itself.
+    budget = 3.0
+    released = threading.Event()
+    timeouts: list[float] = []
+
+    def slow_connect_then_stalled_read(**kwargs: Any) -> Any:
+        timeout = float(kwargs["timeout"])
+        timeouts.append(timeout)
+        released.wait(timeout * 0.9)  # connect: just inside its own limit
+        released.wait(timeout)  # read: stalls to its own limit
+        raise ProviderTimeout(
+            message="synthetic read stall",
+            model=kwargs["model"],
+            llm_provider="openai",
+        )
+
+    monkeypatch.setattr(
+        _litellm_embedding.litellm, "embedding", slow_connect_then_stalled_read
+    )
+    try:
+        response, phase_b, elapsed = _search(
+            monkeypatch, enable_reformulation=False, budget=budget
+        )
+    finally:
+        released.set()  # let an abandoned provider call finish promptly
+
+    assert len(timeouts) == 1
+    assert timeouts[0] > uss.SEARCH_FALLBACK_RESERVE_SECONDS
+    _assert_degraded_fts_within_deadline(response, phase_b, elapsed, budget)
 
 
 def test_hanging_reformulator_leaves_time_for_fts(monkeypatch) -> None:

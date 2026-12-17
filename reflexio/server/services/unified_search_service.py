@@ -54,6 +54,7 @@ from reflexio.server import search_runtime
 from reflexio.server.llm.call_deadline import (
     CallDeadlineExceededError,
     model_deadline,
+    remaining_call_time,
 )
 from reflexio.server.llm.embedding_policy import is_multilingual_e5_model
 from reflexio.server.llm.litellm_client import LiteLLMClient
@@ -1725,6 +1726,49 @@ def _schedule_query_cache_pressure_check() -> None:
         )
 
 
+def _embed_query_within_budget(storage: BaseStorage, query: str) -> list[float]:
+    """Embed a search query, waiting no longer than Phase A's budget allows.
+
+    The provider's own timeouts are per transport phase (an HTTP client bounds
+    connect and read separately), so a slow connect followed by a stalled read
+    can outlast the budget they were each given. Under a search deadline the
+    call therefore runs on the search worker pool and the request waits for it
+    only until the model-call deadline (``_phase_a_model_budget``). A worker
+    that has not answered by then is left running but stays tracked by the
+    request scope, which keeps admission until it exits; the search proceeds to
+    the FTS fallback. Query reformulation needs no such wrapper: its completion
+    already runs in a child process killed at the same deadline.
+
+    Args:
+        query (str): The (possibly reformulated) query text to embed.
+        storage (BaseStorage): Storage whose embedder produces the vector.
+
+    Returns:
+        list[float]: The query embedding.
+
+    Raises:
+        CallDeadlineExceededError: The embedding did not answer within the budget.
+    """
+    embed = partial(storage._get_embedding, query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
+    scope = search_runtime.current()
+    if scope is None or scope.deadline is None:
+        return embed()
+    future = _submit_with_current_context(_SEARCH_FANOUT_EXECUTOR.submit, embed)
+    try:
+        return cast(
+            "list[float]",
+            future.result(timeout=remaining_call_time(search_runtime.remaining())),
+        )
+    except FuturesTimeoutError:
+        # ``concurrent.futures.TimeoutError`` is the builtin ``TimeoutError``:
+        # re-raise a timeout the embedder itself raised unchanged.
+        if future.done():
+            raise
+        raise CallDeadlineExceededError(
+            "Query embedding did not answer within the Phase A budget"
+        ) from None
+
+
 def _get_cached_query_embedding(
     storage: BaseStorage,
     query: str,
@@ -1733,7 +1777,7 @@ def _get_cached_query_embedding(
     global _embedding_cache_next_pressure_check
 
     if _EMBEDDING_CACHE_TTL_SECONDS == 0:
-        return storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
+        return _embed_query_within_budget(storage, query)
 
     input_digest = hashlib.sha256(
         query.encode("utf-8", errors="surrogatepass")
@@ -1756,7 +1800,7 @@ def _get_cached_query_embedding(
             _schedule_query_cache_pressure_check()
         return list(memoryview(cached.payload).cast("d"))
 
-    embedding = storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
+    embedding = _embed_query_within_budget(storage, query)
     if not embedding:
         _schedule_query_cache_pressure_check()
         return embedding
