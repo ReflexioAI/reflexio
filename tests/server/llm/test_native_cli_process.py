@@ -145,13 +145,16 @@ def test_timeout_kills_cli_and_reports_the_requested_timeout(tmp_path):
 
 
 def test_owner_deadline_caps_the_request_deadline(tmp_path):
-    _write_request(tmp_path, 1, _python("import time; time.sleep(60)"), text=True)
+    # Finishes well inside the request's 30s deadline, but not the owner's.
+    _write_request(tmp_path, 1, _python("import time; time.sleep(3)"), text=True)
 
+    started = time.monotonic()
     owner.native_cli_main(str(tmp_path), 1, time.monotonic() + 0.5)
 
     _, status, error = _receipt(tmp_path, 1)
     assert status == "error"
     assert isinstance(error, subprocess.TimeoutExpired)
+    assert time.monotonic() - started < 2.5
 
 
 def test_helper_left_running_by_the_cli_is_retired_with_it(tmp_path):
@@ -464,15 +467,26 @@ def test_bind_watches_the_parent_sentinel_once(monkeypatch):
 def test_run_bound_to_parent_imports_a_named_target_after_binding(
     tmp_path, monkeypatch
 ):
+    import importlib
+
     order = []
-    monkeypatch.setattr(
-        owner, "bind_worker_to_parent", lambda launcher: order.append(launcher)
-    )
+    real_import = importlib.import_module
     target = tmp_path / "made"
+
+    def bind(launcher):
+        assert not target.exists()
+        order.append(("bind", launcher))
+
+    def import_module(name, *args):
+        order.append(("import", name))
+        return real_import(name, *args)
+
+    monkeypatch.setattr(owner, "bind_worker_to_parent", bind)
+    monkeypatch.setattr(importlib, "import_module", import_module)
 
     owner.run_bound_to_parent(7, "os:makedirs", str(target))
 
-    assert order == [7]
+    assert order == [("bind", 7), ("import", "os")]
     assert target.is_dir()
 
 
@@ -588,7 +602,8 @@ def test_generation_with_a_foreign_owner_record_is_retained(tmp_path, monkeypatc
 def test_missing_generation_is_retained_and_public_one_retried(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     public = tmp_path / "public"
-    public.mkdir(mode=0o755)
+    public.mkdir()
+    public.chmod(0o755)  # Independent of the test process umask.
 
     assert owner._retire_current_generation(tmp_path / "gone") == owner._REAP_RETAINED
     assert owner._retire_current_generation(public) == owner._REAP_RETRY
