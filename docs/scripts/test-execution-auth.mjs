@@ -1,17 +1,13 @@
 // Exercise the real executor: credentials belong in headers, never payloads,
 // and clearing a key must not reuse an earlier Authorization header.
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import ts from "typescript";
+import { transpile } from "./transpile.mjs";
 
-const source = fs.readFileSync(
-	new URL("../lib/execution/api-executor.ts", import.meta.url),
-	"utf8",
+const outputText = transpile(
+	fileURLToPath(new URL("../lib/execution/api-executor.ts", import.meta.url)),
 );
-const { outputText } = ts.transpileModule(source, {
-	compilerOptions: { module: ts.ModuleKind.CommonJS },
-});
 const exports = {};
 const requests = [];
 vm.runInNewContext(outputText, {

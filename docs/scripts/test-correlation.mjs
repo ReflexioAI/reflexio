@@ -9,28 +9,21 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-
-const ts = createRequire(import.meta.url)("typescript");
+import { transpile } from "./transpile.mjs";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 
 const nativeRequire = createRequire(import.meta.url);
 
 function load(relative, imports = {}) {
-	const source = fs.readFileSync(path.join(scriptDirectory, "../lib", relative), "utf8");
-	const { outputText, diagnostics } = ts.transpileModule(source, {
-		fileName: relative,
-		reportDiagnostics: true,
-		compilerOptions: {
-			module: ts.ModuleKind.CommonJS,
-			jsx: ts.JsxEmit.ReactJSX,
-		},
-	});
-	assert.equal(diagnostics?.length ?? 0, 0, "Explorer source must transpile cleanly");
+	const outputText = transpile(path.join(scriptDirectory, "../lib", relative));
 	const exports = {};
 	vm.runInNewContext(outputText, {
 		exports,
-		require: (name) => imports[name] ?? nativeRequire(name),
+		// TypeScript 7 always emits esModuleInterop helpers, so a stub stands in for
+		// an ES module only when it says so; otherwise `default` would wrap the stub.
+		require: (name) =>
+			name in imports ? { __esModule: true, ...imports[name] } : nativeRequire(name),
 	});
 	return exports;
 }
