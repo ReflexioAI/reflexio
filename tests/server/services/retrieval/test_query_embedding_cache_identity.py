@@ -6,7 +6,7 @@ from typing import cast
 
 import pytest
 
-from reflexio.server.services import unified_search_service as search
+from reflexio.server.services.retrieval import query_embedding as search
 from reflexio.server.services.storage.storage_base import BaseStorage
 from reflexio.server.services.storage.storage_base._base import BaseStorageCore
 
@@ -26,7 +26,11 @@ class RecordingStorage(BaseStorageCore):
 
 
 def embed(storage, query):
-    return search._get_cached_query_embedding(cast(BaseStorage, storage), query)
+    return search.embed_query(cast(BaseStorage, storage), query, admit=_no_pool)
+
+
+def _no_pool(_embed):
+    pytest.fail("Without a search deadline the embedding runs inline")
 
 
 @pytest.fixture(autouse=True)
@@ -375,9 +379,12 @@ def test_sqlite_adapters_use_their_own_embedding_client(tmp_path, monkeypatch):
         assert embed(stores[0], "query")[:2] == [0.0, 1.0]
         from reflexio.models.api_schema.retriever_schema import UnifiedSearchRequest
         from reflexio.models.config_schema import SearchMode
+        from reflexio.server.services.unified_search_service import (
+            run_unified_search,
+        )
 
         for storage in stores:
-            result = search.run_unified_search(
+            result = run_unified_search(
                 request=UnifiedSearchRequest(
                     query="query",
                     entity_types=["profiles"],

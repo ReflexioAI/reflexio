@@ -19,6 +19,7 @@ from reflexio.models.config_schema import SearchMode
 from reflexio.server import search_runtime
 from reflexio.server.extensions import register_service
 from reflexio.server.services import unified_search_service as service
+from reflexio.server.services.retrieval import query_embedding
 from reflexio.server.services.retrieval.agent_selection import AGENT_PLAYBOOK_SELECTOR
 from reflexio.server.services.retrieval.session_dedup import session_seen_cache
 from reflexio.server.services.retrieval.user_selection import USER_PLAYBOOK_SELECTOR
@@ -126,7 +127,7 @@ def native(monkeypatch):
         seen.update(kwargs)
         return profiles, agents, users
 
-    monkeypatch.setattr(service, "_EMBEDDING_CACHE_TTL_SECONDS", 0)
+    monkeypatch.setattr(query_embedding, "_EMBEDDING_CACHE_TTL_SECONDS", 0)
     monkeypatch.setattr(service, "_run_phase_b", retrieve)
     reformulator = MagicMock()
     reformulator.rewrite.return_value = ReformulationResult(standalone_query="q")
