@@ -1800,6 +1800,8 @@ def _embed_query_within_budget(storage: BaseStorage, query: str) -> list[float]:
     scope = search_runtime.current()
     if scope is None or scope.deadline is None:
         return embed()
+    # Spend no worker on an already-expired Phase A budget.
+    remaining_call_time(search_runtime.remaining(inf))
     future = _submit_with_current_context(
         partial(
             _SEARCH_FANOUT_EXECUTOR.submit_leaving_reserve,

@@ -256,15 +256,25 @@ def test_hanging_reformulator_leaves_time_for_fts(monkeypatch) -> None:
 
     monkeypatch.setattr(_litellm_embedding.litellm, "embedding", embedding)
     monkeypatch.setattr(LiteLLMClient, "_run_completion", hanging_completion)
+    submitted: list[object] = []
+    pool = uss._SEARCH_FANOUT_EXECUTOR
+    submit = pool.submit_leaving_reserve
+
+    def recording_submit(fn: Any, *, reserve: int) -> Any:
+        submitted.append(fn)
+        return submit(fn, reserve=reserve)
+
+    monkeypatch.setattr(pool, "submit_leaving_reserve", recording_submit)
 
     response, phase_b, elapsed = _search(monkeypatch, enable_reformulation=True)
 
     _assert_degraded_fts_within_deadline(response, phase_b, elapsed)
     # The reformulator was dispatched and hung through Phase A's whole budget,
-    # so the (healthy) embedder was never called and search fell back to FTS
-    # with the original query.
+    # so the (healthy) embedder was never called -- nor given a search worker
+    # -- and search fell back to FTS with the original query.
     assert len(completions) == 1
     assert embeddings == []
+    assert submitted == []
     assert phase_b["query"] == "what did we decide"
 
 
