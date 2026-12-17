@@ -31,6 +31,6 @@
 		"@types/react": "19.3.4",
 		"@types/react-dom": "^19",
 		"tailwindcss": "^4.2.3",
-		"typescript": "^5"
+		"typescript": "^7.0.2"
 	}
 }
