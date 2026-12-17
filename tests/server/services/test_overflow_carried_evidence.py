@@ -1,5 +1,6 @@
 """Final extraction may reuse rendered proof, never global unshown source text."""
 
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -8,6 +9,7 @@ import pytest
 from reflexio.server.llm._litellm_types import (
     ModelProvenance,
     ProviderRequestGuardError,
+    StructuredOutputParseError,
 )
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 from reflexio.server.llm.tools import ToolLoopTrace
@@ -29,6 +31,9 @@ from reflexio.server.services.extraction.overflow_pipeline import (
 from reflexio.server.services.extraction.overflow_presentation import (
     current_overflow_presentation,
     protected_quote_view,
+)
+from reflexio.server.services.extraction.profile_write_batches import (
+    PROFILE_WRITE_MAX_TOKENS,
 )
 from reflexio.server.services.extraction.protected_record import (
     ProtectedEvidence,
@@ -360,6 +365,7 @@ def test_cached_reconciliation_and_parent_output_cannot_introduce_unshown_proof(
         client.generate_chat_response_with_provenance.return_value = SimpleNamespace(
             value=profiles("seen quotation"),
             provenance=ModelProvenance(),
+            finish_reason="stop",
         )
         extract_overflow_window(
             coordinator=coordinator,
@@ -399,3 +405,179 @@ def test_cached_reconciliation_and_parent_output_cannot_introduce_unshown_proof(
             final_validator=None,
         )
     coordinator.storage.update_agent_run_status.assert_not_called()
+
+
+# Profiles the stub reconciler can write before its reply hits the output limit.
+_REPLY_CAPACITY = 3
+
+
+def _many_profiles(count):
+    return StructuredProfilesOutput.model_validate(
+        {
+            "profiles": [
+                {
+                    "content": f"Supported preference {index}",
+                    "explicit_storage_deadline": None,
+                    "source_span": "seen quotation",
+                }
+                for index in range(count)
+            ]
+        }
+    )
+
+
+def _capped_reconciler(expected):
+    """A reconciler whose reply holds only ``_REPLY_CAPACITY`` profiles.
+
+    It returns the next candidates not listed as already written, at most the
+    number asked for, and reports ``finish_reason="length"`` with the complete
+    profiles the client salvaged when the answer did not fit.
+    """
+    calls = []
+
+    def respond(*, messages, **kwargs):
+        calls.append({"messages": messages, **kwargs})
+        instruction = messages[-1]["content"]
+        asked = re.search(r"Return at most (\d+) profiles", instruction)
+        size = int(asked.group(1)) if asked else len(expected)
+        remaining = [
+            profile
+            for profile in expected
+            if not (asked and f'"{profile["content"]}"' in instruction)
+        ]
+        wanted = min(size, len(remaining))
+        reply = remaining[: min(wanted, _REPLY_CAPACITY)]
+        return SimpleNamespace(
+            value=StructuredProfilesOutput.model_validate({"profiles": reply}),
+            provenance=ModelProvenance(model_name="reconciler"),
+            finish_reason="length" if wanted > _REPLY_CAPACITY else "stop",
+        )
+
+    client = MagicMock()
+    client.generate_chat_response_with_provenance.side_effect = respond
+    return client, calls
+
+
+def _many_candidate_children(coordinator, execute, count):
+    def execute_many(call):
+        presentation = current_overflow_presentation.get()
+        assert presentation is not None
+        result = execute(call)
+        if presentation.chunk.index != 0:
+            return result
+        output = _many_profiles(count)
+        checkpoint = coordinator.checkpoint
+        checkpoint["completed_steps"]["child-0"]["output"]["output"] = (
+            output.model_dump(mode="json")
+        )
+        coordinator.save_checkpoint(checkpoint)
+        return AgentRunResult(
+            "window:window",
+            output,
+            [],
+            [],
+            ToolLoopTrace(finished=True),
+            "structured_output",
+        )
+
+    return execute_many
+
+
+def test_reconciliation_pages_more_profiles_than_one_reply_holds(
+    coordinator_fixture,
+):
+    """Regression for #1271: a reconciled set larger than one reply is kept whole."""
+    coordinator, build, execute = coordinator_fixture
+    expected = _many_profiles(10).model_dump(mode="json")["profiles"]
+    client, calls = _capped_reconciler(expected)
+
+    result = extract_overflow_window(
+        coordinator=coordinator,
+        client=client,
+        build_call=build,
+        execute_call=_many_candidate_children(coordinator, execute, 10),
+        final_validator=None,
+    )
+
+    assert result.output is not None
+    assert result.output.model_dump(mode="json")["profiles"] == expected
+    assert len(calls) > 1
+    assert {call.get("provider_default_max_tokens") for call in calls} == {
+        PROFILE_WRITE_MAX_TOKENS
+    }
+    assert "reconcile_batches" not in coordinator.checkpoint
+
+
+def test_interrupted_reconciliation_resumes_its_saved_pages(coordinator_fixture):
+    """A retried window never re-requests a reconciled page it already holds."""
+    coordinator, build, execute = coordinator_fixture
+    expected = _many_profiles(10).model_dump(mode="json")["profiles"]
+    client, calls = _capped_reconciler(expected)
+    respond = client.generate_chat_response_with_provenance.side_effect
+
+    def fail_second_page(**kwargs):
+        if len(calls) == 1:
+            calls.append(kwargs)
+            raise ProviderRequestGuardError("provider unavailable")
+        return respond(**kwargs)
+
+    client.generate_chat_response_with_provenance.side_effect = fail_second_page
+    children = _many_candidate_children(coordinator, execute, 10)
+    with pytest.raises(ProviderRequestGuardError, match="provider unavailable"):
+        extract_overflow_window(
+            coordinator=coordinator,
+            client=client,
+            build_call=build,
+            execute_call=children,
+            final_validator=None,
+        )
+    saved = coordinator.checkpoint["reconcile_batches"]["state"]
+    assert [profile["content"] for profile in saved["profiles"]] == [
+        profile["content"] for profile in expected[:_REPLY_CAPACITY]
+    ]
+
+    client.generate_chat_response_with_provenance.side_effect = respond
+    result = extract_overflow_window(
+        coordinator=coordinator,
+        client=client,
+        build_call=build,
+        execute_call=children,
+        final_validator=None,
+    )
+
+    assert result.output is not None
+    assert result.output.model_dump(mode="json")["profiles"] == expected
+    resumed = calls[2]["messages"][-1]["content"]
+    assert all(
+        f'"{profile["content"]}"' in resumed for profile in expected[:_REPLY_CAPACITY]
+    )
+
+
+def test_reconciliation_page_cut_off_with_nothing_salvaged_asks_for_fewer(
+    coordinator_fixture,
+):
+    """An unparseable cut-off page halves the page size instead of failing."""
+    coordinator, build, execute = coordinator_fixture
+    expected = _many_profiles(10).model_dump(mode="json")["profiles"]
+    client, calls = _capped_reconciler(expected)
+    respond = client.generate_chat_response_with_provenance.side_effect
+
+    def cut_off_first_page(**kwargs):
+        if not calls:
+            calls.append(kwargs)
+            raise StructuredOutputParseError("cut off", finish_reason="length")
+        return respond(**kwargs)
+
+    client.generate_chat_response_with_provenance.side_effect = cut_off_first_page
+    result = extract_overflow_window(
+        coordinator=coordinator,
+        client=client,
+        build_call=build,
+        execute_call=_many_candidate_children(coordinator, execute, 10),
+        final_validator=None,
+    )
+
+    assert result.output is not None
+    assert result.output.model_dump(mode="json")["profiles"] == expected
+    assert "Return at most 8 profiles" in calls[0]["messages"][-1]["content"]
+    assert "Return at most 4 profiles" in calls[1]["messages"][-1]["content"]

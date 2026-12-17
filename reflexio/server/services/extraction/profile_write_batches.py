@@ -29,6 +29,11 @@ still completes once, with the union of its batches, and only the window commit
 publishes. Every accepted profile has already passed the child's evidence
 validator (each batch is a validated structured reply), and the union is
 validated again before the child completes.
+
+Multi-chunk profile reconciliation (``overflow_pipeline``) pages its reply with
+the same state and instruction appended to the reconciliation request. Its
+state is saved under the checkpoint's ``reconcile_batches`` entry, bound to the
+reconciliation step key, and the validated union completes that step once.
 """
 
 from __future__ import annotations
