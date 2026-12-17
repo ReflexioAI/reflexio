@@ -368,38 +368,71 @@ def inference_http_client() -> httpx.Client:
 
 
 def _ordered_embeddings_from_response(
-    data: Any, expected_count: int
+    data: Any, expected_count: int, *, dimensions: int | None = None
 ) -> list[list[float]]:
+    """Validate an OpenAI-shaped embedding ``data[]`` and return it in input order.
+
+    Every embedding provider path (the inference service and LiteLLM) goes
+    through this one check, so a provider that answers with fewer vectors, a
+    gap in ``index``, or an empty vector fails as a provider error instead of
+    leaving an input without a vector or shifting later vectors onto the wrong
+    input.
+
+    Args:
+        data: The response's ``data`` list. Items may be mappings or objects
+            exposing ``index`` and ``embedding`` attributes (LiteLLM types).
+        expected_count: Number of inputs sent; ``data`` must hold exactly one
+            vector per input with indices ``0..expected_count - 1``.
+        dimensions: When given, every vector must have exactly this length.
+
+    Returns:
+        One non-empty vector per input, ordered by ``index``.
+
+    Raises:
+        ValueError: If the response does not hold exactly one valid vector
+            per input.
+    """
     if not isinstance(data, list):
-        raise ValueError("embedding service response is missing data[]")
+        raise ValueError("embedding response is missing data[]")
     if len(data) != expected_count:
         raise ValueError(
-            "embedding service response cardinality mismatch: "
+            "embedding response cardinality mismatch: "
             f"expected {expected_count}, got {len(data)}"
         )
 
     seen: set[int] = set()
     indexed_embeddings: list[tuple[int, list[Any]]] = []
     for item in data:
-        if not isinstance(item, dict):
-            raise ValueError("embedding service response data[] has invalid item")
+        if isinstance(item, Mapping):
+            index = item.get("index")
+            embedding = item.get("embedding")
+        elif item is not None:
+            index = getattr(item, "index", None)
+            embedding = getattr(item, "embedding", None)
+        else:
+            raise ValueError("embedding response data[] has invalid item")
 
-        index = item.get("index")
         if type(index) is not int:
-            raise ValueError("embedding service response has invalid index")
+            raise ValueError("embedding response has invalid index")
         if index in seen:
-            raise ValueError(f"embedding service response has duplicate index {index}")
+            raise ValueError(f"embedding response has duplicate index {index}")
         seen.add(index)
 
-        embedding = item.get("embedding")
         if not isinstance(embedding, list):
-            raise ValueError("embedding service response has invalid embeddings")
+            raise ValueError("embedding response has invalid embeddings")
+        if not embedding:
+            raise ValueError(f"embedding response has an empty vector at index {index}")
+        if dimensions and len(embedding) != dimensions:
+            raise ValueError(
+                f"embedding response vector at index {index} has "
+                f"{len(embedding)} dimensions; expected {dimensions}"
+            )
         indexed_embeddings.append((index, embedding))
 
     expected_indices = set(range(expected_count))
     if seen != expected_indices:
         raise ValueError(
-            "embedding service response indices mismatch: "
+            "embedding response indices mismatch: "
             f"expected {sorted(expected_indices)}, got {sorted(seen)}"
         )
 
@@ -885,7 +918,9 @@ def _request_embedding_vectors(
             response.raise_for_status()
             record_compute_result()
             body = response.json()
-            vectors = _ordered_embeddings_from_response(body.get("data"), count)
+            vectors = _ordered_embeddings_from_response(
+                body.get("data"), count, dimensions=dimensions
+            )
             if purpose == "query" and query_embedding_service_url():
                 expected = (
                     dimensions

@@ -140,6 +140,7 @@ def main(argv: list[str] | None = None) -> None:
             reload_includes=args.reload_include or None,
             log_config=UVICORN_LOG_CONFIG,
             proxy_headers=args.app != "reflexio.server.api:app",
+            reset_contextvars=True,
         )
         return
 
@@ -158,6 +159,7 @@ def main(argv: list[str] | None = None) -> None:
         timeout_graceful_shutdown=args.graceful_shutdown_sec,
         log_config=UVICORN_LOG_CONFIG,
         proxy_headers=args.app != "reflexio.server.api:app",
+        reset_contextvars=True,
     )
 
 

@@ -94,6 +94,7 @@ def main() -> None:
         workers=1,
         log_config=UVICORN_LOG_CONFIG,
         proxy_headers=False,
+        reset_contextvars=True,
     )
     server = _EmbeddedServer(config)
     with contextlib.ExitStack() as stack:

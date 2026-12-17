@@ -721,8 +721,8 @@ proxy-only `mcp` package for every completion that passes `tools`, so tool calls
 fail on a base install
 ([upstream issue](https://github.com/BerriAI/litellm/issues/46045)); 1.108.4 is
 the first stable release carrying the fix. Explicit model overrides support OpenAI `gpt-6-astra`, `gpt-6.1-sol`,
-`gpt-6-luna`, and Anthropic `claude-fable-5-1`, `claude-opus-5-5`,
-`claude-sonnet-5-5`, plus the existing Haiku 4.5 model.
+`gpt-6-luna`, and Anthropic `claude-fable-5-1`, `claude-fable-5-2`,
+`claude-opus-5-5`, `claude-sonnet-5-5`, plus the existing Haiku 4.5 model.
 Direct `openai/` and `anthropic/` prefixes are supported; provider defaults
 remain unchanged.
 
@@ -1227,6 +1227,25 @@ durable writes, but never receives a new clock beyond the original HTTP budget.
 Admission and connection ownership remain
 held until actual workers and cleanup finish. These are cooperative deadlines,
 not forced Python-thread termination. Embedded calls retain no request scope.
+
+Unified search's query reformulation and query embedding share one provider
+sub-budget that ends `SEARCH_FALLBACK_RESERVE_SECONDS` (1 second, in
+`unified_search_service.py`) before the search deadline. Both fail open, and
+a failing or hanging provider still leaves that reserve for the fallback: the
+original query, and FTS when the embedding failed. The search then answers
+(degraded to FTS when the embedding failed) instead of returning a 504. With
+less than the reserve left when Phase A starts, it makes no provider call and
+goes straight to the fallback. Because HTTP clients bound connect and read
+separately, the query-embedding call runs on the search worker pool and the
+request stops waiting for it at the sub-budget; a provider still running then
+stays owned by the request, which keeps its admission until it exits. Such
+embeddings keep their workers, so query embeddings together may hold all but
+one Phase B fan-out of workers (three, one per entity arm); an embedding that
+finds that share full is refused and the search degrades to FTS. A pool of
+`REFLEXIO_SEARCH_FANOUT_WORKERS` at or below three therefore serves
+deadline-bound unified search with FTS only.
+Reformulation's completion is already killed at the deadline in its child
+process.
 
 `REFLEXIO_SEARCH_DEADLINE_ENABLED` is retired and rejected, including blank
 assignments and assignments alongside the new setting. Preserve former `true`

@@ -52,6 +52,7 @@ from reflexio.server.llm.compute_admission import (
 from reflexio.server.llm.model_defaults import ModelRole, resolve_model_name
 from reflexio.server.llm.providers.embedding_service_provider import (
     EmbeddingUnavailableError,
+    _ordered_embeddings_from_response,
     embedding_provider_mode,
     get_service_embeddings,
     resolve_service_configured_model,
@@ -414,9 +415,12 @@ class EmbeddingMixin:
                     ),
                 )
                 record_compute_result()
-            # Response data may not be in order, sort by index to ensure correct ordering
-            sorted_data = sorted(response.data, key=lambda x: x["index"])
-            vectors = [item["embedding"] for item in sorted_data]
+            # One non-empty vector per input, ordered by ``index``. A short or
+            # gapped response raises here (wrapped as a provider error below)
+            # rather than leaving an input vectorless or misaligned.
+            vectors = _ordered_embeddings_from_response(
+                response.data, len(texts), dimensions=dimensions
+            )
             remaining_call_time()
             search_runtime.checkpoint()
             return vectors

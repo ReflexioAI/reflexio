@@ -22,6 +22,7 @@ async def call(
     messages=None,
     path="/api/search",
     method="POST",
+    state=None,
 ):
     messages = [] if messages is None else messages
     delivered = False
@@ -51,6 +52,7 @@ async def call(
             "server": ("test", 80),
             "client": ("test", 1),
             "http_version": "1.1",
+            "state": {} if state is None else state,
         },
         receive_input or receive,
         send,
@@ -1702,3 +1704,146 @@ async def test_child_descendant_drain_retains_admission_and_response_timings(
         last_release.set()
         await asyncio.gather(*middleware.tasks, return_exceptions=True)
         executor.shutdown()
+
+
+def _scope_probe(seen):
+    async def app(scope, receive, send):
+        await receive()
+        state = runtime.current()
+        seen.append(state)
+        runtime.checkpoint()
+        runtime.on_response_accepted("probe", lambda: seen.append("accepted"))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    return app
+
+
+def _inherited(**fields):
+    return runtime.SearchScope(deadline=time.monotonic() + 30, **fields)
+
+
+def _expired(**fields):
+    return runtime.SearchScope(deadline=time.monotonic() - 1, **fields)
+
+
+def _cancelled(**fields):
+    state = _inherited(**fields)
+    state.cancel("timeout")
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: _inherited(http_owned=True),
+        lambda: _expired(http_owned=True),
+        _expired,
+        _cancelled,
+    ],
+    ids=["http_owned", "http_owned_expired", "expired", "cancelled"],
+)
+async def test_search_replaces_a_scope_left_by_an_earlier_request(make):
+    """A leaked scope must not stand in for this request's own (#140947)."""
+    seen = []
+    leaked = make()
+    token = runtime._scope.set(leaked)
+    try:
+        messages = await call(runtime.SearchRuntimeMiddleware(_scope_probe(seen)))
+        assert runtime.current() is leaked
+    finally:
+        runtime._scope.reset(token)
+    assert messages[0]["status"] == 200
+    state = seen[0]
+    assert state is not leaked and state.http_owned
+    # The fresh scope owns this request's accepted-response work.
+    assert seen[1:] == ["accepted"]
+    assert not leaked.success_callbacks
+
+
+@pytest.mark.asyncio
+async def test_search_still_runs_under_a_live_in_process_parent_scope():
+    seen = []
+    parent = _inherited()
+    token = runtime._scope.set(parent)
+    try:
+        messages = await call(runtime.SearchRuntimeMiddleware(_scope_probe(seen)))
+    finally:
+        runtime._scope.reset(token)
+    assert messages[0]["status"] == 200
+    assert seen[0] is parent
+    assert len(parent.success_callbacks) == 1
+
+
+@pytest.mark.asyncio
+async def test_other_routes_drop_a_scope_left_by_an_earlier_search():
+    seen = []
+    leaked = _expired(http_owned=True)
+    token = runtime._scope.set(leaked)
+    try:
+        messages = await call(
+            runtime.SearchRuntimeMiddleware(_scope_probe(seen)),
+            path="/api/publish_interaction",
+        )
+    finally:
+        runtime._scope.reset(token)
+    assert messages[0]["status"] == 200
+    # No scope: the deadline check passes and the callback runs at once.
+    assert seen == [None, "accepted"]
+
+
+@pytest.mark.asyncio
+async def test_inner_layer_keeps_the_scope_its_own_request_owns():
+    """A second middleware layer on one request joins the outer scope."""
+    seen = []
+    outer = _inherited(http_owned=True)
+    token = runtime._scope.set(outer)
+    try:
+        await call(
+            runtime.SearchRuntimeMiddleware(_scope_probe(seen)),
+            state={"search_scope": outer},
+        )
+    finally:
+        runtime._scope.reset(token)
+    assert seen[0] is outer
+
+
+@pytest.mark.asyncio
+async def test_correlation_id_is_not_taken_from_an_earlier_request():
+    from reflexio.server.middleware import CorrelationIdMiddleware
+
+    seen = []
+    app = CorrelationIdMiddleware(runtime.SearchRuntimeMiddleware(_scope_probe(seen)))
+    leaked = _inherited(http_owned=True)
+    token = runtime._scope.set(leaked)
+    try:
+        messages = await call(app)
+        owned = await call(app, state={"search_scope": leaked})
+    finally:
+        runtime._scope.reset(token)
+
+    def correlation_id(sent):
+        return dict(sent[0]["headers"])[b"x-correlation-id"].decode()
+
+    assert correlation_id(messages) not in {"", leaked.timing_id}
+    assert seen[0].timing_id == correlation_id(messages)
+    # The request that owns the scope keeps its identifier.
+    assert correlation_id(owned) == leaked.timing_id
+
+
+@pytest.mark.asyncio
+async def test_stacked_middleware_layers_share_one_request_scope(monkeypatch):
+    emitted = []
+    monkeypatch.setattr(runtime, "_emit", lambda state, *_: emitted.append(state))
+    seen = []
+    app = runtime.SearchRuntimeMiddleware(
+        runtime.SearchRuntimeMiddleware(_scope_probe(seen))
+    )
+    asgi_state = {}
+    messages = await call(app, state=asgi_state)
+    assert messages[0]["status"] == 200
+    # The owner marker is released with the request.
+    assert "search_scope" not in asgi_state
+    assert emitted == [seen[0]]
+    assert seen[1:] == ["accepted"]

@@ -15,9 +15,10 @@ import os
 import threading
 import time
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -50,10 +51,16 @@ from reflexio.models.config_schema import (
     SearchOptions,
 )
 from reflexio.server import search_runtime
+from reflexio.server.llm.call_deadline import (
+    CallDeadlineExceededError,
+    model_deadline,
+    remaining_call_time,
+)
 from reflexio.server.llm.embedding_policy import is_multilingual_e5_model
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.llm.rerank.common import reranker_enabled
 from reflexio.server.operation_limiter import available_memory_for_optional_work
+from reflexio.server.ops_log import get_ops_logger
 from reflexio.server.prompt.prompt_manager import PromptManager
 from reflexio.server.services.embedding_text import resolve_retrieval_threshold
 from reflexio.server.services.offline_tuner.profile.records import (
@@ -101,7 +108,23 @@ if TYPE_CHECKING:
     from reflexio.server.api_endpoints.request_context import RequestContext
 
 logger = logging.getLogger(__name__)
+_ops_logger = get_ops_logger("search")
 _DEFAULT_ENTITY_TYPES = frozenset({"profiles", "agent_playbooks", "user_playbooks"})
+# Phase A's provider calls (query reformulation, query embedding) must stop this
+# many seconds before the request's search deadline, so a hanging provider still
+# leaves Phase B time to serve its fail-open answer (the original query, or FTS
+# when the embedding failed) instead of a 504. FTS answers in ~150 ms in
+# production; the rest is headroom for the remaining Phase B work. When less than
+# this is left on arrival, Phase A makes no provider call and search goes straight
+# to the fallback. This is the only Phase A sub-budget; see ``_phase_a_model_budget``.
+SEARCH_FALLBACK_RESERVE_SECONDS = 1.0
+# The same guarantee in worker capacity: a query embedding the request stopped
+# waiting for keeps its search worker until the provider returns, so query
+# embeddings together may hold all but this many workers, one Phase B fan-out
+# (one per entity arm). A hanging provider therefore cannot starve the FTS
+# fallback; an embedding that finds its share full is refused and the search
+# degrades to FTS. See ``_embed_query_within_budget``.
+_SEARCH_FALLBACK_RESERVE_WORKERS = len(_DEFAULT_ENTITY_TYPES)
 _SOURCE_USER_PLAYBOOK_IDS_KEY = "_source_user_playbook_ids"
 # Statuses returned for agent_playbooks when the caller does not pass an
 # explicit ``agent_playbook_status_filter``. Excludes REJECTED so that a
@@ -114,6 +137,10 @@ _DEFAULT_AGENT_PLAYBOOK_STATUSES: tuple[PlaybookStatus, ...] = (
 )
 
 
+class QueryEmbeddingCapacityError(RuntimeError):
+    """Query embeddings already hold every search worker they may use."""
+
+
 class _SearchWorkerPool:
     """Keep speculative work out of the queue behind accepted work."""
 
@@ -123,6 +150,7 @@ class _SearchWorkerPool:
         )
         self._capacity = max_workers
         self._outstanding = 0
+        self._reserved_outstanding = 0
         self._work_lock = threading.Lock()
 
     def submit[T](self, fn: Callable[[], T]) -> Future[T]:
@@ -141,9 +169,39 @@ class _SearchWorkerPool:
         future.add_done_callback(self._release_work)
         return future
 
+    def submit_leaving_reserve[T](
+        self, fn: Callable[[], T], *, reserve: int
+    ) -> Future[T] | None:
+        """Admit work that may outlive its caller's wait, keeping ``reserve`` free.
+
+        Work admitted here (and still running, waited on or not) never holds
+        more than ``capacity - reserve`` workers, so that many always remain
+        for retrieval. Returns None, submitting nothing, when the share is full.
+
+        Args:
+            fn (Callable[[], T]): The work to run.
+            reserve (int): Workers this class of work must leave to others.
+
+        Returns:
+            Future[T] | None: The submitted work, or None when refused.
+        """
+        with self._work_lock:
+            if self._reserved_outstanding >= self._capacity - reserve:
+                return None
+            future = self._executor.submit(fn)
+            self._outstanding += 1
+            self._reserved_outstanding += 1
+        future.add_done_callback(self._release_reserved_work)
+        return future
+
     def _release_work(self, _future: Future[Any]) -> None:
         with self._work_lock:
             self._outstanding -= 1
+
+    def _release_reserved_work(self, _future: Future[Any]) -> None:
+        with self._work_lock:
+            self._outstanding -= 1
+            self._reserved_outstanding -= 1
 
 
 _SEARCH_FANOUT_MAX_WORKERS = max(
@@ -827,6 +885,10 @@ def _run_phase_a(
 ) -> tuple[ReformulationResult, list[float] | None, bool]:
     """Run query reformulation and embedding generation sequentially.
 
+    Their provider calls share one sub-budget that ends
+    ``SEARCH_FALLBACK_RESERVE_SECONDS`` before the request's search deadline,
+    so a failing or hanging provider leaves Phase B time to answer.
+
     Args:
         query (str): The original search query
         storage (BaseStorage): Storage instance
@@ -851,6 +913,54 @@ def _run_phase_a(
             callers can distinguish a real failure from a mode that never
             needed an embedding.
     """
+    with _phase_a_model_budget():
+        return _run_phase_a_calls(
+            query,
+            storage,
+            llm_client,
+            prompt_manager,
+            supports_embedding=supports_embedding,
+            conversation_history=conversation_history,
+            enable_reformulation=enable_reformulation,
+            pre_retrieval_model_name=pre_retrieval_model_name,
+            search_mode=search_mode,
+        )
+
+
+@contextmanager
+def _phase_a_model_budget() -> Iterator[None]:
+    """Bound Phase A's model calls to the search deadline minus the fallback reserve.
+
+    Reuses the shared model-call deadline (``call_deadline.model_deadline``) that
+    LLM ladder walks, provider admission, cloud embedding and the inference
+    service already honor, so every provider call in Phase A gives up by
+    ``deadline - SEARCH_FALLBACK_RESERVE_SECONDS``. Without a request deadline
+    (embedded library calls) the calls keep their own timeouts.
+
+    Yields:
+        None
+    """
+    scope = search_runtime.current()
+    if scope is None or scope.deadline is None:
+        yield
+        return
+    with model_deadline(scope.deadline - SEARCH_FALLBACK_RESERVE_SECONDS):
+        yield
+
+
+def _run_phase_a_calls(
+    query: str,
+    storage: BaseStorage,
+    llm_client: LiteLLMClient,
+    prompt_manager: PromptManager,
+    *,
+    supports_embedding: bool,
+    conversation_history: list[ConversationTurn] | None,
+    enable_reformulation: bool,
+    pre_retrieval_model_name: str | None,
+    search_mode: SearchMode,
+) -> tuple[ReformulationResult, list[float] | None, bool]:
+    """Run Phase A's reformulation and embedding; see ``_run_phase_a``."""
     # Query reformulation (rewrite() handles all exceptions internally)
     with profile_step(
         "search.reformulate",
@@ -892,16 +1002,21 @@ def _run_phase_a(
                 span.set_data("embedding_generated", embedding is not None)
             except (
                 search_runtime.SearchDeadlineError,
+                CallDeadlineExceededError,
+                QueryEmbeddingCapacityError,
                 ReadinessUnavailableError,
             ) as e:
-                # Expected, handled outcomes: the request's own deadline ran
-                # out, or the tenant's vector index is not qualified yet. Search
-                # degrades to FTS (or to the deadline answer), so these are not
-                # application faults. Keep a stable event name so the rate
-                # stays countable; anything else below remains an ERROR.
+                # Expected, handled outcomes: the request's own deadline (or
+                # Phase A's share of it, in time or in search workers) ran
+                # out, or the tenant's vector index is not qualified yet. Search degrades to FTS (or to the
+                # deadline answer), so these are not application faults. The WARNING for this request is the
+                # single ``search_degraded_to_fts`` line in Phase B (it feeds
+                # the search-degraded alarm), so this cause line goes to the
+                # ops channel at INFO -- still emitted in production, with a
+                # stable event name. Anything else below remains an ERROR.
                 span.set_data("embedding_generated", False)
                 embedding_failed = True
-                logger.warning(
+                _ops_logger.info(
                     "event=search_query_embedding_unavailable error_type=%s",
                     type(e).__name__,
                 )
@@ -1654,6 +1769,66 @@ def _schedule_query_cache_pressure_check() -> None:
         )
 
 
+def _embed_query_within_budget(storage: BaseStorage, query: str) -> list[float]:
+    """Embed a search query, waiting no longer than Phase A's budget allows.
+
+    The provider's own timeouts are per transport phase (an HTTP client bounds
+    connect and read separately), so a slow connect followed by a stalled read
+    can outlast the budget they were each given. Under a search deadline the
+    call therefore runs on the search worker pool and the request waits for it
+    only until the model-call deadline (``_phase_a_model_budget``). A worker
+    that has not answered by then is left running but stays tracked by the
+    request scope, which keeps admission until it exits; the search proceeds to
+    the FTS fallback. Such a worker is held until the provider returns, so the
+    pool admits query embeddings only within its share after
+    ``_SEARCH_FALLBACK_RESERVE_WORKERS``, keeping workers for retrieval. Query reformulation needs no such wrapper: its completion
+    already runs in a child process killed at the same deadline.
+
+    Args:
+        query (str): The (possibly reformulated) query text to embed.
+        storage (BaseStorage): Storage whose embedder produces the vector.
+
+    Returns:
+        list[float]: The query embedding.
+
+    Raises:
+        CallDeadlineExceededError: The embedding did not answer within the budget.
+        QueryEmbeddingCapacityError: Query embeddings already hold their share
+            of the search workers (``_SEARCH_FALLBACK_RESERVE_WORKERS``).
+    """
+    embed = partial(storage._get_embedding, query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
+    scope = search_runtime.current()
+    if scope is None or scope.deadline is None:
+        return embed()
+    # Spend no worker on an already-expired Phase A budget.
+    remaining_call_time(search_runtime.remaining(inf))
+    future = _submit_with_current_context(
+        partial(
+            _SEARCH_FANOUT_EXECUTOR.submit_leaving_reserve,
+            reserve=_SEARCH_FALLBACK_RESERVE_WORKERS,
+        ),
+        embed,
+    )
+    if future is None:
+        raise QueryEmbeddingCapacityError(
+            "Query embeddings hold their share of the search workers"
+        )
+    try:
+        return cast(
+            "list[float]",
+            future.result(timeout=remaining_call_time(search_runtime.remaining(inf))),
+        )
+    except FuturesTimeoutError as error:
+        # ``concurrent.futures.TimeoutError`` is the builtin ``TimeoutError``:
+        # re-raise a timeout the embedder itself raised unchanged. The wait's
+        # own timeout stays a budget expiry even if the work finished since.
+        if future.done() and not future.cancelled() and future.exception() is error:
+            raise
+        raise CallDeadlineExceededError(
+            "Query embedding did not answer within the Phase A budget"
+        ) from None
+
+
 def _get_cached_query_embedding(
     storage: BaseStorage,
     query: str,
@@ -1662,7 +1837,7 @@ def _get_cached_query_embedding(
     global _embedding_cache_next_pressure_check
 
     if _EMBEDDING_CACHE_TTL_SECONDS == 0:
-        return storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
+        return _embed_query_within_budget(storage, query)
 
     input_digest = hashlib.sha256(
         query.encode("utf-8", errors="surrogatepass")
@@ -1685,7 +1860,7 @@ def _get_cached_query_embedding(
             _schedule_query_cache_pressure_check()
         return list(memoryview(cached.payload).cast("d"))
 
-    embedding = storage._get_embedding(query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
+    embedding = _embed_query_within_budget(storage, query)
     if not embedding:
         _schedule_query_cache_pressure_check()
         return embedding

@@ -11,7 +11,9 @@
     "typecheck": "tsc --noEmit"
   },
   "openclaw": {
-    "extensions": ["./dist/index.js"],
+    "extensions": [
+      "./dist/index.js"
+    ],
     "compat": {
       "pluginApi": ">=2026.9.33"
     }
@@ -26,8 +28,9 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "openclaw": "2026.11.5",
-    "typescript": "^5.9.0",
-    "vitest": "^4.1.11"
+    "openclaw": "2026.12.13",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   }
 }
