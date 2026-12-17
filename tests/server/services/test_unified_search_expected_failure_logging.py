@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from reflexio.server import search_runtime
+from reflexio.server.llm.call_deadline import CallDeadlineExceededError
 from reflexio.server.ops_log import OPS_LOGGER_NAME
 from reflexio.server.services import unified_search_service as service
 from reflexio.server.services.storage.error import (
@@ -50,9 +51,10 @@ def _run_phase_a(storage: MagicMock) -> tuple[object, list[float] | None, bool]:
     "error",
     [
         search_runtime.SearchDeadlineError(),
+        CallDeadlineExceededError("Model operation deadline exceeded"),
         ReadinessUnavailableError("embedding_readiness_unavailable"),
     ],
-    ids=["search-deadline", "vector-readiness"],
+    ids=["search-deadline", "phase-a-budget", "vector-readiness"],
 )
 def test_expected_embedding_unavailability_is_info(
     error: BaseException, caplog: pytest.LogCaptureFixture
