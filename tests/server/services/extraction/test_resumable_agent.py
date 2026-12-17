@@ -477,6 +477,12 @@ def _guard_error_cases():
         pytest.param(
             admission(LeaseLostError(tenant)), False, id="admission_lease_lost"
         ),
+        # check_learning_compute wraps, then admit_external_compute wraps again.
+        pytest.param(
+            admission(admission(LeaseLostError(tenant))),
+            False,
+            id="nested_admission_lease_lost",
+        ),
     ]
 
 

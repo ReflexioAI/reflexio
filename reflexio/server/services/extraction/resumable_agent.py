@@ -158,11 +158,11 @@ def _fail_escaped_explicit_run(
     and no reaper, so RUNNING would strand it. Two outcomes are not ours to end:
 
     - a held learning transition: a seal is never a method failure;
-    - a lost claim: another owner holds the run.
+    - a lost claim, however wrapped: another owner holds the run.
 
     The caller re-raises ``error`` unchanged; a failed write never masks it.
     """
-    from reflexio.server.llm.compute_admission import ComputeAdmissionError
+    from reflexio.server.llm.failure import exception_chain
     from reflexio.server.services.durable_learning.learning_admission import (
         learning_transition_is_held,
     )
@@ -171,8 +171,12 @@ def _fail_escaped_explicit_run(
     )
     from reflexio.server.services.storage.storage_base import LeaseLostError
 
-    reason = error.reason if isinstance(error, ComputeAdmissionError) else error
-    if isinstance(reason, LeaseLostError) or learning_transition_is_held(error):
+    # Explicit causes only: admission wrappers nest (ComputeAdmissionError
+    # raised from another), and incidental handling context is not a cause.
+    if learning_transition_is_held(error) or any(
+        isinstance(link, LeaseLostError)
+        for link in exception_chain(error, include_context=False)
+    ):
         return
     error_type = type(error).__name__
     location = _raised_at(error)
