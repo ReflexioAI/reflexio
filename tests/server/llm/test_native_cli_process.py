@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -69,6 +70,14 @@ def _running(pid: int) -> bool:
     except ProcessLookupError:
         return False
     return True
+
+
+def _is_helper(pid: int, marker: str) -> bool:
+    """Whether ``pid`` is still the helper launched with ``marker`` in its argv."""
+    try:
+        return marker.encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
 
 
 def _wait_gone(pid: int, seconds: float = 5.0) -> bool:
@@ -159,10 +168,11 @@ def test_owner_deadline_caps_the_request_deadline(tmp_path):
 
 def test_helper_left_running_by_the_cli_is_retired_with_it(tmp_path):
     """The CLI's exit does not prove a helper that redirected its output is gone."""
+    marker = f"reflexio-test-helper-{uuid.uuid4().hex}"
     spawn = (
         "import subprocess, sys;"
-        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
-        " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)',"
+        f" {marker!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
         " stderr=subprocess.DEVNULL);"
         "print(p.pid)"
     )
@@ -172,12 +182,13 @@ def test_helper_left_running_by_the_cli_is_retired_with_it(tmp_path):
 
     _, status, result = _receipt(tmp_path, 1)
     helper = int(result.stdout)
-    try:
-        assert status == "ok"
-        assert _wait_gone(helper), "helper outlived the CLI's retirement"
-    finally:
+    retired = _wait_gone(helper)
+    if not retired and _is_helper(helper, marker):
+        # Only a confirmed-live helper is signalled: a reaped PID may be reused.
         with contextlib.suppress(ProcessLookupError):
             os.kill(helper, signal.SIGKILL)
+    assert status == "ok"
+    assert retired, "helper outlived the CLI's retirement"
 
 
 @pytest.mark.parametrize(
