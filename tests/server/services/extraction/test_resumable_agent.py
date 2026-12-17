@@ -429,6 +429,154 @@ def test_resumable_agent_marks_run_failed_on_loop_error(monkeypatch, storage, ca
     )
 
 
+def _guard_error_cases():
+    from reflexio.server.llm._litellm_types import (
+        ExtractionInputIntegrityError,
+        InputBudgetConfigurationError,
+    )
+    from reflexio.server.llm._native_model_ref import NativeCLISelectionError
+    from reflexio.server.llm._provider_errors import ProviderRequestGuardError
+    from reflexio.server.llm.compute_admission import ComputeAdmissionError
+    from reflexio.server.llm.input_budget import (
+        InputBudgetExceededError,
+        OutputTruncatedRequestError,
+        ProviderInputOverflowError,
+    )
+    from reflexio.server.services.storage.error import ExecutionInputBusyError
+    from reflexio.server.services.storage.storage_base import LeaseLostError
+    from reflexio.server.services.storage.storage_base.learning_transition import (
+        LearningTransitionBlockedError,
+    )
+
+    def admission(reason: Exception) -> ComputeAdmissionError:
+        # admit_external_compute raises it ``from`` its reason.
+        error = ComputeAdmissionError(reason)
+        error.__cause__ = reason
+        return error
+
+    tenant = "tenant content"
+    return [
+        pytest.param(InputBudgetConfigurationError(tenant), True, id="config"),
+        pytest.param(ExtractionInputIntegrityError(tenant), True, id="integrity"),
+        pytest.param(InputBudgetExceededError(tenant), True, id="budget"),
+        pytest.param(OutputTruncatedRequestError(tenant), True, id="truncated"),
+        pytest.param(ProviderInputOverflowError(None), True, id="overflow"),
+        pytest.param(NativeCLISelectionError(tenant), True, id="native_cli"),
+        pytest.param(ProviderRequestGuardError(tenant), True, id="bare_guard"),
+        pytest.param(admission(RuntimeError(tenant)), True, id="admission"),
+        # An explicit run has no deferral owner: input contention ends it too.
+        pytest.param(
+            admission(ExecutionInputBusyError(tenant)), True, id="admission_busy"
+        ),
+        # A seal is never a method failure, and a lost claim is another owner's.
+        pytest.param(
+            admission(LearningTransitionBlockedError(tenant)),
+            False,
+            id="admission_held",
+        ),
+        pytest.param(
+            admission(LeaseLostError(tenant)), False, id="admission_lease_lost"
+        ),
+        # check_learning_compute wraps, then admit_external_compute wraps again.
+        pytest.param(
+            admission(admission(LeaseLostError(tenant))),
+            False,
+            id="nested_admission_lease_lost",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(("error", "ends_failed"), _guard_error_cases())
+def test_explicit_run_that_raises_ends_failed_unless_held(
+    monkeypatch, storage, error, ends_failed
+):
+    """An ``ar_*`` run has no continuation owner, so an escaping error must end
+    it FAILED (kind and location only) while still propagating unchanged."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("CLAUDE_SMART_USE_LOCAL_CLI", raising=False)
+    client = LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6"))
+    monkeypatch.setattr(
+        client,
+        "generate_chat_response_with_provenance",
+        MagicMock(side_effect=error),
+    )
+    agent = ResumableExtractionAgent(client=client, storage=storage)
+    run = _agent_run("ar_guard")
+
+    with pytest.raises(type(error)) as raised:
+        agent.start(
+            source_inputs=_source_inputs(agent.storage, run),
+            run=run,
+            messages=[{"role": "user", "content": "extract profiles"}],
+            history_inputs=HistoricalInputs(),
+            output_schema=StructuredProfilesOutput,
+        )
+
+    assert raised.value is error
+    stored = storage.get_agent_run("ar_guard")
+    assert stored is not None
+    if ends_failed:
+        assert stored.status == AgentRunStatus.FAILED
+        assert stored.last_error is not None
+        assert stored.last_error.startswith(
+            f"Extraction agent raised {type(error).__name__} at "
+        )
+        assert "tenant" not in stored.last_error
+    else:
+        assert stored.status == AgentRunStatus.RUNNING
+        assert stored.last_error is None
+
+
+def test_explicit_run_ends_failed_for_any_escaping_error(monkeypatch, storage):
+    """Not only guard errors: anything raised out of ``_run`` (here an inline
+    workflow) would strand an explicit run the same way."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    agent = ResumableExtractionAgent(
+        client=LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6")),
+        storage=storage,
+    )
+    run = _agent_run("ar_workflow")
+    error = KeyError("tenant content")
+
+    def workflow(_run):
+        raise error
+
+    with pytest.raises(KeyError) as raised:
+        agent.start(
+            source_inputs=_source_inputs(agent.storage, run),
+            run=run,
+            messages=[{"role": "user", "content": "extract profiles"}],
+            history_inputs=HistoricalInputs(),
+            output_schema=StructuredProfilesOutput,
+            workflow=workflow,
+        )
+
+    assert raised.value is error
+    stored = storage.get_agent_run("ar_workflow")
+    assert stored is not None
+    assert stored.status == AgentRunStatus.FAILED
+    assert stored.last_error is not None
+    assert stored.last_error.startswith("Extraction agent raised KeyError at ")
+    assert "in workflow" in stored.last_error
+    assert "tenant" not in stored.last_error
+
+
+def test_window_run_that_raises_is_left_to_its_window_owner(monkeypatch, storage):
+    """The window owner re-adopts or fails its own run; this path must not."""
+    from reflexio.server.llm._litellm_types import InputBudgetConfigurationError
+
+    error = InputBudgetConfigurationError("Custom endpoint requires a context")
+    client, _call = _window_playbook_client(monkeypatch, error)
+    agent = ResumableExtractionAgent(client=client, storage=storage)
+
+    with pytest.raises(InputBudgetConfigurationError):
+        _start_window(agent, "window:w_guard")
+
+    stored = storage.get_agent_run("window:w_guard")
+    assert stored is not None
+    assert stored.status == AgentRunStatus.RUNNING
+
+
 @pytest.mark.parametrize(
     ("error", "expected_label"),
     [

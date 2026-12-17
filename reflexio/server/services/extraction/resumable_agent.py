@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import traceback
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
@@ -10,6 +11,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
@@ -131,6 +133,96 @@ def _record_agent_usage_event(
         error_kind=error_kind,
         count_value=count_value,
         metadata={"run_id": run.id, **(metadata or {})},
+    )
+
+
+def _raised_at(error: BaseException) -> str:
+    """Name the innermost raising frame: code location only, no message text."""
+    frames = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return "unknown"
+    frame = frames[-1]
+    return f"{PurePath(frame.filename).name}:{frame.lineno} in {frame.name}"
+
+
+def _fail_escaped_explicit_run(
+    storage: BaseStorage, run: AgentRunRecord, error: Exception
+) -> None:
+    """End an explicit run whose execution raised instead of returning.
+
+    ``_run`` writes FAILED only for a loop that RETURNS an error result. An
+    exception (a ``ProviderRequestGuardError`` the tool loop re-raises, or any
+    other escape) leaves the run RUNNING. A ``window:`` run is re-adopted by its
+    window owner and a resumed run by the resume worker, but an explicit
+    (``ar_*``) run from a rerun or manual generation has no continuation owner
+    and no reaper, so RUNNING would strand it. Two outcomes are not ours to end:
+
+    - a held learning transition: a seal is never a method failure;
+    - a lost claim, however wrapped: another owner holds the run.
+
+    The caller re-raises ``error`` unchanged; a failed write never masks it.
+    """
+    from reflexio.server.llm.failure import exception_chain
+    from reflexio.server.services.durable_learning.learning_admission import (
+        learning_transition_is_held,
+    )
+    from reflexio.server.services.durable_learning.user_lease import (
+        owned_agent_run_write,
+    )
+    from reflexio.server.services.storage.storage_base import LeaseLostError
+
+    # Explicit causes only: admission wrappers nest (ComputeAdmissionError
+    # raised from another), and incidental handling context is not a cause.
+    if learning_transition_is_held(error) or any(
+        isinstance(link, LeaseLostError)
+        for link in exception_chain(error, include_context=False)
+    ):
+        return
+    error_type = type(error).__name__
+    location = _raised_at(error)
+    stored_run: AgentRunRecord | None = None
+    try:
+        with owned_agent_run_write(storage, run):
+            stored_run = storage.update_agent_run_status(
+                run.id,
+                AgentRunStatus.FAILED,
+                last_error=f"Extraction agent raised {error_type} at {location}",
+                expected_statuses=(AgentRunStatus.RUNNING,),
+                expected_claimed_by=run.claimed_by,
+                expected_claimed_at=run.claimed_at,
+            )
+    except LeaseLostError:
+        stored_run = None
+    except Exception as write_error:  # noqa: BLE001 -- the original error propagates.
+        logger.warning(
+            "event=extraction_agent_failure_write_failed run_id=%s error_type=%s "
+            "write_error_type=%s",
+            run.id,
+            error_type,
+            type(write_error).__name__,
+        )
+        return
+    logger.warning(
+        "event=extraction_agent_failed release_blocking=%s org_id=%s user_id=%s "
+        "extractor_kind=%s run_id=%s request_id=%s finished_reason=raised "
+        "error_type=%s location=%s",
+        "true"
+        if stored_run is not None and stored_run.status == AgentRunStatus.FAILED
+        else "false",
+        run.binding.org_id,
+        run.binding.user_id,
+        run.binding.extractor_kind,
+        run.id,
+        run.binding.request_id,
+        error_type,
+        location,
+    )
+    _record_agent_usage_event(
+        run=run,
+        event_name="extraction_agent_failed",
+        outcome="failed",
+        error_kind="raised",
+        metadata={"error_type": error_type},
     )
 
 
@@ -682,21 +774,26 @@ class ResumableExtractionAgent:
                 run.binding.request_id,
             )
             _record_agent_usage_event(run=run, event_name="extraction_agent_started")
-            return self._run(
-                run=run,
-                publication_origin=publication_origin,
-                bookmark_position=bookmark_position,
-                source_inputs=source_inputs,
-                messages=messages,
-                history_inputs=history_inputs,
-                output_schema=output_schema,
-                dependency_inputs={},
-                extra_tools=extra_tools,
-                extra_tool_context=extra_tool_context,
-                log_label=log_label,
-                structured_output_validator=structured_output_validator,
-                workflow=workflow,
-            )
+            try:
+                return self._run(
+                    run=run,
+                    publication_origin=publication_origin,
+                    bookmark_position=bookmark_position,
+                    source_inputs=source_inputs,
+                    messages=messages,
+                    history_inputs=history_inputs,
+                    output_schema=output_schema,
+                    dependency_inputs={},
+                    extra_tools=extra_tools,
+                    extra_tool_context=extra_tool_context,
+                    log_label=log_label,
+                    structured_output_validator=structured_output_validator,
+                    workflow=workflow,
+                )
+            except Exception as error:
+                if not run.id.startswith("window:"):
+                    _fail_escaped_explicit_run(self.storage, run, error)
+                raise
 
     def _start_overflow_step(
         self,
