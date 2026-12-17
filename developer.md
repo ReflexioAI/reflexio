@@ -930,7 +930,10 @@ for operation status, timeout and JSON output behavior.
 ### Query-vector cache ownership
 
 Unified search reuses a query vector only within one storage instance's lifetime,
-for the exact raw input, model, dimensions and query purpose. A private identity
+for the exact raw input, model, dimensions and query purpose. The cache, its key
+and eviction, and the deadline-bounded call to the storage embedder live behind
+`embed_query` in `reflexio/server/services/retrieval/query_embedding.py`; callers
+choose how the call is admitted to their worker pool and handle its failures. A private identity
 token avoids conflating separate provider/client configurations with the same
 model name, without retaining their storage connections in the global LRU.
 A digest represents the exact input without retaining the raw query in cache keys.
