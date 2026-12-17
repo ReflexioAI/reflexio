@@ -118,6 +118,13 @@ _DEFAULT_ENTITY_TYPES = frozenset({"profiles", "agent_playbooks", "user_playbook
 # this is left on arrival, Phase A makes no provider call and search goes straight
 # to the fallback. This is the only Phase A sub-budget; see ``_phase_a_model_budget``.
 SEARCH_FALLBACK_RESERVE_SECONDS = 1.0
+# The same guarantee in worker capacity: a query embedding the request stopped
+# waiting for keeps its search worker until the provider returns, so query
+# embeddings together may hold all but this many workers, one Phase B fan-out
+# (one per entity arm). A hanging provider therefore cannot starve the FTS
+# fallback; an embedding that finds its share full is refused and the search
+# degrades to FTS. See ``_embed_query_within_budget``.
+_SEARCH_FALLBACK_RESERVE_WORKERS = len(_DEFAULT_ENTITY_TYPES)
 _SOURCE_USER_PLAYBOOK_IDS_KEY = "_source_user_playbook_ids"
 # Statuses returned for agent_playbooks when the caller does not pass an
 # explicit ``agent_playbook_status_filter``. Excludes REJECTED so that a
@@ -130,6 +137,10 @@ _DEFAULT_AGENT_PLAYBOOK_STATUSES: tuple[PlaybookStatus, ...] = (
 )
 
 
+class QueryEmbeddingCapacityError(RuntimeError):
+    """Query embeddings already hold every search worker they may use."""
+
+
 class _SearchWorkerPool:
     """Keep speculative work out of the queue behind accepted work."""
 
@@ -139,6 +150,7 @@ class _SearchWorkerPool:
         )
         self._capacity = max_workers
         self._outstanding = 0
+        self._reserved_outstanding = 0
         self._work_lock = threading.Lock()
 
     def submit[T](self, fn: Callable[[], T]) -> Future[T]:
@@ -157,9 +169,39 @@ class _SearchWorkerPool:
         future.add_done_callback(self._release_work)
         return future
 
+    def submit_leaving_reserve[T](
+        self, fn: Callable[[], T], *, reserve: int
+    ) -> Future[T] | None:
+        """Admit work that may outlive its caller's wait, keeping ``reserve`` free.
+
+        Work admitted here (and still running, waited on or not) never holds
+        more than ``capacity - reserve`` workers, so that many always remain
+        for retrieval. Returns None, submitting nothing, when the share is full.
+
+        Args:
+            fn (Callable[[], T]): The work to run.
+            reserve (int): Workers this class of work must leave to others.
+
+        Returns:
+            Future[T] | None: The submitted work, or None when refused.
+        """
+        with self._work_lock:
+            if self._reserved_outstanding >= self._capacity - reserve:
+                return None
+            future = self._executor.submit(fn)
+            self._outstanding += 1
+            self._reserved_outstanding += 1
+        future.add_done_callback(self._release_reserved_work)
+        return future
+
     def _release_work(self, _future: Future[Any]) -> None:
         with self._work_lock:
             self._outstanding -= 1
+
+    def _release_reserved_work(self, _future: Future[Any]) -> None:
+        with self._work_lock:
+            self._outstanding -= 1
+            self._reserved_outstanding -= 1
 
 
 _SEARCH_FANOUT_MAX_WORKERS = max(
@@ -961,11 +1003,12 @@ def _run_phase_a_calls(
             except (
                 search_runtime.SearchDeadlineError,
                 CallDeadlineExceededError,
+                QueryEmbeddingCapacityError,
                 ReadinessUnavailableError,
             ) as e:
                 # Expected, handled outcomes: the request's own deadline (or
-                # Phase A's share of it) ran out, or the tenant's vector index
-                # is not qualified yet. Search degrades to FTS (or to the
+                # Phase A's share of it, in time or in search workers) ran
+                # out, or the tenant's vector index is not qualified yet. Search degrades to FTS (or to the
                 # deadline answer), so these are not application faults. The WARNING for this request is the
                 # single ``search_degraded_to_fts`` line in Phase B (it feeds
                 # the search-degraded alarm), so this cause line goes to the
@@ -1736,7 +1779,9 @@ def _embed_query_within_budget(storage: BaseStorage, query: str) -> list[float]:
     only until the model-call deadline (``_phase_a_model_budget``). A worker
     that has not answered by then is left running but stays tracked by the
     request scope, which keeps admission until it exits; the search proceeds to
-    the FTS fallback. Query reformulation needs no such wrapper: its completion
+    the FTS fallback. Such a worker is held until the provider returns, so the
+    pool admits query embeddings only within its share after
+    ``_SEARCH_FALLBACK_RESERVE_WORKERS``, keeping workers for retrieval. Query reformulation needs no such wrapper: its completion
     already runs in a child process killed at the same deadline.
 
     Args:
@@ -1748,16 +1793,28 @@ def _embed_query_within_budget(storage: BaseStorage, query: str) -> list[float]:
 
     Raises:
         CallDeadlineExceededError: The embedding did not answer within the budget.
+        QueryEmbeddingCapacityError: Query embeddings already hold their share
+            of the search workers (``_SEARCH_FALLBACK_RESERVE_WORKERS``).
     """
     embed = partial(storage._get_embedding, query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
     scope = search_runtime.current()
     if scope is None or scope.deadline is None:
         return embed()
-    future = _submit_with_current_context(_SEARCH_FANOUT_EXECUTOR.submit, embed)
+    future = _submit_with_current_context(
+        partial(
+            _SEARCH_FANOUT_EXECUTOR.submit_leaving_reserve,
+            reserve=_SEARCH_FALLBACK_RESERVE_WORKERS,
+        ),
+        embed,
+    )
+    if future is None:
+        raise QueryEmbeddingCapacityError(
+            "Query embeddings hold their share of the search workers"
+        )
     try:
         return cast(
             "list[float]",
-            future.result(timeout=remaining_call_time(search_runtime.remaining())),
+            future.result(timeout=remaining_call_time(search_runtime.remaining(inf))),
         )
     except FuturesTimeoutError:
         # ``concurrent.futures.TimeoutError`` is the builtin ``TimeoutError``:

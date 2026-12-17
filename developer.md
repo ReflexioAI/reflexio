@@ -1238,7 +1238,12 @@ less than the reserve left when Phase A starts, it makes no provider call and
 goes straight to the fallback. Because HTTP clients bound connect and read
 separately, the query-embedding call runs on the search worker pool and the
 request stops waiting for it at the sub-budget; a provider still running then
-stays owned by the request, which keeps its admission until it exits.
+stays owned by the request, which keeps its admission until it exits. Such
+embeddings keep their workers, so query embeddings together may hold all but
+one Phase B fan-out of workers (three, one per entity arm); an embedding that
+finds that share full is refused and the search degrades to FTS. A pool of
+`REFLEXIO_SEARCH_FANOUT_WORKERS` at or below three therefore serves
+deadline-bound unified search with FTS only.
 Reformulation's completion is already killed at the deadline in its child
 process.
 

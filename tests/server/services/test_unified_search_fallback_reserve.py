@@ -87,22 +87,33 @@ def _search(
     *,
     enable_reformulation: bool,
     budget: float = _SEARCH_BUDGET_SECONDS,
+    real_fanout: bool = False,
 ) -> tuple[UnifiedSearchResponse, dict[str, Any], float]:
-    """Run unified search under a request deadline; Phase B is a fast FTS read."""
+    """Run unified search under a request deadline; retrieval is a fast FTS read.
+
+    By default Phase B is replaced inline. ``real_fanout`` keeps the real Phase
+    B, which runs each arm on the search worker pool, and fakes only the read.
+    """
     phase_b: dict[str, Any] = {}
 
-    def fast_phase_b(**kwargs: Any) -> tuple[list, list, list]:
+    def fast_agent_playbook_read(
+        _storage: object, query: str, *_args: Any, **_kwargs: Any
+    ) -> list[AgentPlaybook]:
         # A real storage read checks the request deadline before it runs.
         phase_b["remaining"] = search_runtime.remaining()
-        phase_b["search_mode"] = kwargs["search_mode"]
-        phase_b["query"] = kwargs["query"]
-        return (
-            [],
-            [AgentPlaybook(agent_version="v1", content="fts hit")],
-            [],
-        )
+        phase_b["query"] = query
+        return [AgentPlaybook(agent_version="v1", content="fts hit")]
 
-    monkeypatch.setattr(uss, "_run_phase_b", fast_phase_b)
+    def fast_phase_b(**kwargs: Any) -> tuple[list, list, list]:
+        phase_b["search_mode"] = kwargs["search_mode"]
+        return ([], fast_agent_playbook_read(None, kwargs["query"]), [])
+
+    if real_fanout:
+        monkeypatch.setattr(
+            uss, "_search_agent_playbooks_via_storage", fast_agent_playbook_read
+        )
+    else:
+        monkeypatch.setattr(uss, "_run_phase_b", fast_phase_b)
     monkeypatch.setattr(LiteLLMClient, "_embed_texts", _REAL_EMBED_TEXTS)
     monkeypatch.setattr(uss, "_EMBEDDING_CACHE_TTL_SECONDS", 0)
     client = LiteLLMClient(LiteLLMConfig(model="gpt-4o"))
@@ -138,7 +149,7 @@ def _assert_degraded_fts_within_deadline(
     assert response.success is True
     assert response.search_mode_effective == SearchMode.FTS.value
     assert [p.content for p in response.agent_playbooks] == ["fts hit"]
-    assert phase_b["search_mode"] == SearchMode.FTS
+    assert phase_b.get("search_mode", SearchMode.FTS) == SearchMode.FTS
     # The fallback got its whole reserve, and the request finished in budget.
     assert phase_b["remaining"] >= uss.SEARCH_FALLBACK_RESERVE_SECONDS * 0.9
     assert elapsed < budget
@@ -191,6 +202,42 @@ def test_embedder_overrunning_its_per_phase_timeouts_leaves_time_for_fts(
     assert len(timeouts) == 1
     assert timeouts[0] > uss.SEARCH_FALLBACK_RESERVE_SECONDS
     _assert_degraded_fts_within_deadline(response, phase_b, elapsed, budget)
+
+
+def test_hanging_embeddings_cannot_starve_the_fts_workers(monkeypatch) -> None:
+    """Abandoned embeddings keep their workers; retrieval must still get one.
+
+    Each search below stops waiting for a hung embedding and leaves it running
+    on the search worker pool. Without a worker reserve, a few such searches
+    fill the pool and the next one's FTS arm queues behind them until the
+    deadline. The real Phase B fan-out runs on the same pool here.
+    """
+    workers = 4
+    pool = uss._SearchWorkerPool(workers, thread_name_prefix="test-search")
+    monkeypatch.setattr(uss, "_SEARCH_FANOUT_EXECUTOR", pool)
+    budget = 1.5
+    released = threading.Event()
+    dispatched: list[float] = []
+
+    def hung_embedding(**kwargs: Any) -> Any:
+        dispatched.append(float(kwargs["timeout"]))
+        released.wait(30)
+        raise ProviderTimeout(
+            message="synthetic hang", model=kwargs["model"], llm_provider="openai"
+        )
+
+    monkeypatch.setattr(_litellm_embedding.litellm, "embedding", hung_embedding)
+    try:
+        for _ in range(workers + 1):
+            response, phase_b, elapsed = _search(
+                monkeypatch, enable_reformulation=False, budget=budget, real_fanout=True
+            )
+            _assert_degraded_fts_within_deadline(response, phase_b, elapsed, budget)
+    finally:
+        released.set()
+        pool._executor.shutdown(wait=True)
+    # Only the share left after the reserve ever reached the provider.
+    assert len(dispatched) == workers - uss._SEARCH_FALLBACK_RESERVE_WORKERS
 
 
 def test_hanging_reformulator_leaves_time_for_fts(monkeypatch) -> None:
