@@ -793,6 +793,77 @@ class TestResumableAgentPath:
         assert run.binding.extractor_kind == "profile"
         assert run.binding.source_interaction_ids == [1, 2]
 
+    def test_explicit_run_refused_by_a_request_guard_ends_failed(
+        self,
+        monkeypatch,
+        request_context,
+        sqlite_storage,
+        extractor_config,
+        service_config,
+        sample_request_interaction_models,
+    ):
+        """A rerun/manual (``ar_*``) run that a provider request guard refuses
+        must end FAILED, not stay RUNNING with no continuation owner.
+
+        Regression: ``_log_tool_loop_error`` re-raises a
+        ``ProviderRequestGuardError``, which left ``_run`` before its FAILED
+        transition. No reaper exists, so the run was stranded forever.
+        """
+        from reflexio.server.llm._litellm_types import InputBudgetConfigurationError
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        monkeypatch.setenv("MOCK_LLM_RESPONSE", "false")
+        monkeypatch.delenv("CLAUDE_SMART_USE_LOCAL_CLI", raising=False)
+        request_context.storage = sqlite_storage
+        request_context.configurator.get_config = MagicMock(
+            return_value=Config(
+                storage_config=StorageConfigSQLite(),
+                pending_tool_call_config=PendingToolCallConfig(
+                    pending_ttl_seconds=86_400
+                ),
+            )
+        )
+        request_context.prompt_manager = MagicMock()
+        request_context.prompt_manager.render_prompt.side_effect = (
+            lambda prompt_id, variables: f"{prompt_id}: {variables}"
+        )
+        extractor = ProfileExtractor(
+            request_context=request_context,
+            llm_client=LiteLLMClient(LiteLLMConfig(model="claude-sonnet-4-6")),
+            extractor_config=extractor_config,
+            service_config=service_config,
+            agent_context="Test agent",
+        )
+
+        with patch.object(
+            LiteLLMClient,
+            "generate_chat_response_with_provenance",
+            side_effect=InputBudgetConfigurationError(
+                "Custom endpoint requires a context declaration"
+            ),
+        ):
+            persist_source_models(sqlite_storage, sample_request_interaction_models)
+            # The exception still propagates to the generation service.
+            with pytest.raises(InputBudgetConfigurationError):
+                extractor._generate_raw_updates_from_sessions(
+                    request_interaction_data_models=sample_request_interaction_models,
+                    existing_profiles=[],
+                )
+
+        rows = sqlite_storage.conn.execute("SELECT id FROM _agent_runs").fetchall()
+        assert len(rows) == 1
+        run = sqlite_storage.get_agent_run(rows[0]["id"])
+        assert run is not None
+        assert run.id.startswith("ar_")
+        assert run.status == AgentRunStatus.FAILED
+        assert run.committed_output is None
+        # Kind and location only: never the guard's message text.
+        assert run.last_error is not None
+        assert run.last_error.startswith(
+            "Extraction agent raised InputBudgetConfigurationError at "
+        )
+        assert "context declaration" not in run.last_error
+
     def test_loop_still_runs_when_pending_tools_disabled(
         self,
         monkeypatch,
