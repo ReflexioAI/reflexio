@@ -1818,10 +1818,11 @@ def _embed_query_within_budget(storage: BaseStorage, query: str) -> list[float]:
             "list[float]",
             future.result(timeout=remaining_call_time(search_runtime.remaining(inf))),
         )
-    except FuturesTimeoutError:
+    except FuturesTimeoutError as error:
         # ``concurrent.futures.TimeoutError`` is the builtin ``TimeoutError``:
-        # re-raise a timeout the embedder itself raised unchanged.
-        if future.done():
+        # re-raise a timeout the embedder itself raised unchanged. The wait's
+        # own timeout stays a budget expiry even if the work finished since.
+        if future.done() and not future.cancelled() and future.exception() is error:
             raise
         raise CallDeadlineExceededError(
             "Query embedding did not answer within the Phase A budget"
