@@ -59,6 +59,12 @@ def test_live_name_holders_reads_exact_current_names_in_scope(tmp_path) -> None:
                 )
             )
         ),
+        # A malformed stored bundle is unreadable, not a holder or a failure.
+        _row(
+            codec.PREFIX
+            + '{"name":"docs-guide","pages":[{"path":"SKILL.md","chars":3}]} -->\n'
+            + '\nno marker "deploy-service"'
+        ),
         _row(_bundle("deploy-service"), status=Status.ARCHIVED),
         _row(_bundle("deploy-service"), user_id="u2"),
         _row(_bundle("deploy-service"), agent_version="v2"),

@@ -13,6 +13,7 @@ from reflexio.server.services.storage.storage_base import BaseStorage
 
 from . import codec
 from .compilation import LiveHolders
+from .models import ContractError
 
 # Keyset cursor above every real ID, so every page has the same order.
 _FIRST_CURSOR = 2**63 - 1
@@ -57,13 +58,21 @@ def live_name_holders(
             found += [
                 row.user_playbook_id
                 for row in rows
-                if row.user_playbook_id is not None
-                and (document := codec.read_existing(row.content)) is not None
-                and codec.identity(document) == name
+                if row.user_playbook_id is not None and _identity(row.content) == name
             ]
             cursor = min(i for i in ids if i is not None) - 1
         holders[name] = found
     return holders
+
+
+def _identity(content: str) -> str | None:
+    # A stored row that cannot be read is not the model's error: an unrelated
+    # malformed bundle that mentions the slug must not fail a valid create.
+    try:
+        document = codec.read_existing(content)
+    except ContractError:
+        return None
+    return codec.identity(document) if document is not None else None
 
 
 def cached_holders(
@@ -76,6 +85,11 @@ def cached_holders(
     A saved stage is validated again when it is replayed. Retaining the first
     answer keeps that replay deterministic instead of re-reading a library
     that may have changed since.
+
+    Prevention is therefore as of the first answer: a same-named row another
+    writer saves after it can still yield a duplicate. That is not rechecked
+    at publication, where the only reaction would be to fail an already
+    reviewed window, while ``compile_changes`` tolerates existing duplicates.
     """
 
     def lookup(names: list[str]) -> dict[str, list[int]]:
