@@ -45,6 +45,7 @@ from reflexio.server.services.write_plan_codec import (
 from . import workflow
 from .catalog import catalog
 from .compilation import witnesses
+from .library import cached_holders, live_name_holders
 from .models import ContractError, Input, Maintenance, Observation, Review, Source
 
 KEY = "procedural_playbook_v1"
@@ -629,8 +630,29 @@ def compute_window(
     if checkpoint[KEY].get("output") is None:
         data, visible = _input(coordinator, service, config)
         journal = JournalClient(coordinator, delegate, data, visible)
-        receipt = workflow.run_pipeline(data, visible, journal)
         current = service.service_config
+
+        def write_holders(value: dict[str, list[int]]) -> None:
+            checkpoint = coordinator.checkpoint
+            checkpoint[KEY]["live_holders"] = value
+            coordinator.save_checkpoint(checkpoint)
+
+        receipt = workflow.run_pipeline(
+            data,
+            visible,
+            journal,
+            cached_holders(
+                lambda: coordinator.checkpoint[KEY].get("live_holders", {}),
+                write_holders,
+                lambda names: live_name_holders(
+                    coordinator.storage,
+                    user_id=current.user_id,
+                    agent_version=current.agent_version,
+                    names=names,
+                    retrieved_count=len(data.existing),
+                ),
+            ),
+        )
         plan = receipt_to_plan(
             receipt,
             user_id=current.user_id,

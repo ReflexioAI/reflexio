@@ -1,10 +1,14 @@
 """Bind flat declarations to complete source-backed, related-change groups."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from . import codec
 from .models import ContractError, Maintenance, Quotation
+
+# Names -> IDs of every live playbook in the owner's library holding that name.
+type LiveHolders = Callable[[list[str]], dict[str, list[int]]]
 
 
 @dataclass(frozen=True)
@@ -125,16 +129,66 @@ def proposals(
     return Maintenance.model_validate({"changes": changes})
 
 
+def _check_identities(
+    proposed: list[str],
+    introduced: list[str],
+    current: list[dict[str, Any]],
+    incumbents: dict[str, dict[str, Any]],
+    live_holders: LiveHolders | None,
+) -> None:
+    """Reject only the duplicate procedure identities this batch would add.
+
+    A revision keeping its own name adds no duplicate, and an untouched pair of
+    same-named incumbents is the library's existing state, not this batch's.
+    """
+    if len(proposed) != len(set(proposed)):
+        raise ContractError("Proposed procedures would duplicate procedure identities")
+    kept = {
+        codec.identity(d)
+        for row in current
+        if (d := codec.read_existing(row["content"])) is not None
+    }
+    for name in introduced:
+        if name in kept:
+            raise ContractError(
+                f"Final library cannot contain duplicate procedure identities: "
+                f"{name!r} is already used by a kept existing procedure; revise "
+                f"it or choose a distinct name"
+            )
+    if not introduced or live_holders is None:
+        return
+    retrieved = {row["user_playbook_id"] for row in incumbents.values()}
+    holders = live_holders(introduced)
+    for name in introduced:
+        if set(holders.get(name, [])) - retrieved:
+            raise ContractError(
+                f"Final library cannot contain duplicate procedure identities: "
+                f"{name!r} is already used by another live procedure in this "
+                f"library; choose a distinct name"
+            )
+
+
 def compile_changes(
     produced: Maintenance,
     incumbents: dict[str, dict[str, Any]],
     quotes: dict[str, Quotation],
     visible: dict[int, list[str]],
+    live_holders: LiveHolders | None = None,
 ) -> Compilation:
+    """Compile one maintenance batch against the retrieved incumbents.
+
+    ``live_holders`` maps procedure names to the IDs of every live playbook in
+    the owner's library holding that name. The incumbents are only a retrieval
+    top-k, so without it a create could reuse the name of an unretrieved
+    playbook. Duplicates that already exist among untouched or same-named
+    revised incumbents pass; only a name the batch introduces must be unique.
+    """
     pack = codec.encode
     unpack = codec.read_existing
     document_identity = codec.identity
     consumed, rendered, retired, changes = set(), {}, [], []
+    proposed: list[str] = []
+    introduced: list[str] = []
     for number, change in enumerate(produced.changes):
         if (
             len(change.consume) != len(set(change.consume))
@@ -177,6 +231,9 @@ def compile_changes(
             and document_identity(change.document) not in maintained_paths
         ):
             raise ContractError("Revision must retain an existing procedure identity")
+        proposed.append(document_identity(change.document))
+        if not maintained_paths:
+            introduced.append(document_identity(change.document))
         if len(old) == 1 and (content, change.trigger) == (
             old[0]["content"],
             old[0].get("trigger"),
@@ -215,20 +272,7 @@ def compile_changes(
         }
         changes.append(change.model_dump(mode="json"))
     current = [row for key, row in incumbents.items() if key not in consumed]
-    paths = [
-        document_identity(d)
-        for row in current
-        if (d := unpack(row["content"])) is not None
-    ]
-    paths += [
-        document_identity(c.document)
-        for c in produced.changes
-        if c.operation == "upsert" and c.document is not None
-    ]
-    if len(paths) != len(set(paths)):
-        raise ContractError(
-            "Final library cannot contain duplicate procedure identities"
-        )
+    _check_identities(proposed, introduced, current, incumbents, live_holders)
     # New scripts must be copied from cited native-visible source. Whether the
     # observed execution succeeded remains the independent semantic review's job.
     for change in produced.changes:

@@ -504,3 +504,67 @@ def test_existing_body_edit_noop_hashes_and_keeps_actual_bytes_not_read_view() -
         {"path": "assets/check.txt", "content": "Retain this resource."},
     ]
     assert data.existing[0]["content"] == raw
+
+
+def _existing(identity: int, name: str) -> dict[str, Any]:
+    from reflexio.server.services.playbook.procedural import codec
+    from reflexio.server.services.playbook.procedural.models import Document, Page
+
+    return {
+        "user_playbook_id": identity,
+        "user_id": "owner",
+        "content": codec.encode(
+            Document(name=name, pages=[Page(path="SKILL.md", content="Deploy.")])
+        ),
+        "trigger": "Deploying a service",
+        "source_interaction_ids": [1],
+        "source_span": "Deploy.",
+    }
+
+
+def test_retrieved_duplicate_pair_left_untouched_does_not_fail_the_batch() -> None:
+    # Org 48 window 0fd0db00...: retrieval returned both rows of a same-named
+    # pair, so every output that left them alone failed and the window parked.
+    client, _ = _client(
+        [_source(), _response(_create("release-notes")), _response(_verdict("U0"))]
+    )
+    data = _input().model_copy(
+        update={
+            "existing": [
+                _existing(31, "deploy-service"),
+                _existing(32, "deploy-service"),
+            ]
+        }
+    )
+    receipt = run_pipeline(
+        data,
+        {2: ["Use staging before production."]},
+        client,
+        lambda names: {name: [] for name in names},
+    )
+    assert receipt["outcome"] == "accept" and receipt["accepted"] == ["W0"]
+    assert receipt["plan"]["keep_existing"] == [31, 32]
+
+
+def test_unretrieved_name_collision_is_repaired_before_review() -> None:
+    client, native = _client(
+        [
+            _source(),
+            _response(_create("deploy-service")),
+            _response(_create("release-notes")),
+            _response(_verdict("U0")),
+        ]
+    )
+    receipt = run_pipeline(
+        _input(),
+        {2: ["Use staging before production."]},
+        client,
+        lambda names: {
+            name: [77] if name == "deploy-service" else [] for name in names
+        },
+    )
+    assert receipt["accepted_changes"]["changes"][0]["document"]["name"] == (
+        "release-notes"
+    )
+    repair = native.generate_chat_response_with_provenance.call_args_list[2]
+    assert "another live procedure" in json.dumps(repair.kwargs["messages"])

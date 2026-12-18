@@ -102,6 +102,11 @@ class ContinuingClient(StageClient):
         )
         self.persisted = deepcopy(self.checkpoint)
 
+    def retain(self, name: str, value: Any) -> None:
+        """Save one execution-scoped lookup answer beside the stage journal."""
+        self.checkpoint[name] = deepcopy(value)
+        self._save()
+
     def _record_exhausted(self, key: str) -> None:
         """Save the thinking-off marker before its resend can dispatch."""
         exhausted = self.checkpoint.setdefault("reasoning_exhausted", [])
