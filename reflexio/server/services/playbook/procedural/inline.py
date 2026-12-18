@@ -320,7 +320,7 @@ def run_inline(extractor: Any, groups: list[Any]) -> AgentRunResult:
                         user_id=current.user_id,
                         agent_version=current.agent_version,
                         names=names,
-                        retrieved_count=len(data.existing),
+                        retrieved={row["user_playbook_id"] for row in data.existing},
                     ),
                 ),
             )
