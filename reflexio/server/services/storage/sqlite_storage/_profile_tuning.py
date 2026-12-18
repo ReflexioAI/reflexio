@@ -1153,7 +1153,14 @@ class SQLiteProfileTuningMixin:
         status: ProfileTuningStatus,
         served_model: str | None,
     ) -> bool:
-        return (
+        """Settle a ``reserved`` packet; True only when this call settled it.
+
+        Deleting a packet's evidence invalidates a live reservation in the
+        deleting commit (the ``profile_tuning_evidence_deleted`` trigger). When
+        that commit won the race, the status stays ``invalidated`` but the
+        model that answered is still recorded.
+        """
+        settled = (
             self.conn.execute(
                 "UPDATE profile_tuning_attempts SET status = ?, served_model = ? "
                 "WHERE packet_id = ? AND user_id = ? AND status = 'reserved'",
@@ -1161,6 +1168,14 @@ class SQLiteProfileTuningMixin:
             ).rowcount
             == 1
         )
+        if not settled and served_model is not None:
+            self.conn.execute(
+                "UPDATE profile_tuning_attempts SET served_model = ? "
+                "WHERE packet_id = ? AND user_id = ? "
+                "AND status = 'invalidated' AND served_model IS NULL",
+                (served_model, packet_id, user),
+            )
+        return settled
 
     def _embedding_text(self, embedding: Sequence[float] | None) -> str:
         if (
