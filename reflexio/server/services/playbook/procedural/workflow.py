@@ -15,7 +15,13 @@ from pydantic import BaseModel, Field, JsonValue, create_model
 
 from . import codec, review
 from .catalog import catalog
-from .compilation import Compilation, compile_changes, proposals, witnesses
+from .compilation import (
+    Compilation,
+    LiveHolders,
+    compile_changes,
+    proposals,
+    witnesses,
+)
 from .models import (
     Citation,
     ContractError,
@@ -75,9 +81,16 @@ def _prompt(name: str) -> str:
 
 
 def run_pipeline(
-    data: Input, visible_segments: dict[int, list[str]], client: StageClientProtocol
+    data: Input,
+    visible_segments: dict[int, list[str]],
+    client: StageClientProtocol,
+    live_holders: LiveHolders | None = None,
 ) -> dict[str, Any]:
-    """Compile only unanimously accepted related changes; keep all others intact."""
+    """Compile only unanimously accepted related changes; keep all others intact.
+
+    ``live_holders`` is the caller's bounded library lookup for proposed names
+    (see ``compile_changes``); this module still owns no storage access.
+    """
     body, quotes, _ = catalog(data, visible_segments)
     incumbents = {f"P{i}": deepcopy(row) for i, row in enumerate(data.existing, 1)}
     identities = [row.get("user_playbook_id") for row in incumbents.values()]
@@ -139,7 +152,9 @@ def run_pipeline(
     ]
 
     def compile_(value: Maintenance) -> Compilation:
-        return compile_changes(value, incumbents, quotes, visible_segments)
+        return compile_changes(
+            value, incumbents, quotes, visible_segments, live_holders
+        )
 
     declarations: dict[str, type[BaseModel]] = {
         "create_procedure": Create,

@@ -224,6 +224,9 @@ def test_procedural_native_window_publishes_exact_plan_and_replays_without_model
             retired[0]["status"] is not None or retired[0]["superseded_by"] is not None
         )
     else:
+        # The created name was checked against the live library and the answer
+        # retained in the checkpoint for any replay of the saved stage.
+        assert checkpoint[native.KEY]["live_holders"] == {"deployment-approval": []}
         assert len(rows) == 1
         assert "Require explicit approval" in rows[0].content
         assert rows[0].source_interaction_ids

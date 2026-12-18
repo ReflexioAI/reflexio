@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -55,6 +56,7 @@ from reflexio.server.services.write_plan_codec import (
 
 from .continuation import ContinuingClient
 from .input_scope import native_display_fields
+from .library import cached_holders, live_name_holders
 from .models import Input, Source
 from .native import ProceduralOutput, receipt_to_plan
 from .workflow import VERSION, digest, run_pipeline
@@ -306,7 +308,22 @@ def run_inline(extractor: Any, groups: list[Any]) -> AgentRunResult:
                     "request_contracts": stage_client.request_contracts,
                 },
             )
-            receipt = run_pipeline(data, visible, stage_client)
+            receipt = run_pipeline(
+                data,
+                visible,
+                stage_client,
+                cached_holders(
+                    lambda: deepcopy(stage_client.checkpoint.get("live_holders", {})),
+                    lambda value: stage_client.retain("live_holders", value),
+                    lambda names: live_name_holders(
+                        storage,
+                        user_id=current.user_id,
+                        agent_version=current.agent_version,
+                        names=names,
+                        retrieved={row["user_playbook_id"] for row in data.existing},
+                    ),
+                ),
+            )
             plan = receipt_to_plan(
                 receipt,
                 user_id=current.user_id,

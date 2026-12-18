@@ -658,3 +658,99 @@ def test_raw_whitespace_evidence_does_not_relax_semantic_instruction_contracts()
             entry=" \t\n",
             evidence="EXCERPT_1_1_1",
         )
+
+
+def _named(identity: int, name: str) -> dict:
+    return _incumbent(
+        identity,
+        content=codec.encode(
+            Document(name=name, pages=[Page(path="SKILL.md", content=f"{name}.")])
+        ),
+    )
+
+
+def _holders(found: dict[str, list[int]]):
+    asked: list[list[str]] = []
+
+    def lookup(names: list[str]) -> dict[str, list[int]]:
+        asked.append(list(names))
+        return {name: found.get(name, []) for name in names}
+
+    return lookup, asked
+
+
+def test_untouched_existing_duplicate_identities_do_not_block_other_changes() -> None:
+    # Retrieval can return both rows of a pair that an earlier create already
+    # duplicated; leaving both untouched must not fail every model output.
+    incumbents = {
+        "P1": _named(31, "deploy-service"),
+        "P2": _named(32, "deploy-service"),
+    }
+    lookup, _ = _holders({"release-notes": []})
+    create = proposals(
+        [("create_procedure", _create(name="release-notes"))], incumbents, _quotes()
+    )
+    result = compile_changes(create, incumbents, _quotes(), {}, lookup)
+    assert result.keep_existing == [31, 32] and list(result.records) == ["W0"]
+    noop = compile_changes(Maintenance(changes=[]), incumbents, _quotes(), {}, lookup)
+    assert noop.keep_existing == [31, 32]
+    # Revising one row of the pair keeps its own name: no duplicate is added.
+    revision = Revise(**_create().model_dump(), target="P1")
+    revised = compile_changes(
+        proposals([("revise_procedure", revision)], incumbents, _quotes()),
+        incumbents,
+        _quotes(),
+        {},
+        lookup,
+    )
+    assert revised.keep_existing == [32] and revised.records["W0"]["replaces"] == [31]
+
+
+def test_introduced_name_colliding_with_kept_or_unretrieved_playbook_is_rejected() -> (
+    None
+):
+    incumbents = {"P1": _named(31, "deploy-service")}
+    with pytest.raises(ContractError, match="kept existing procedure"):
+        compile_changes(
+            proposals([("create_procedure", _create())], incumbents, _quotes()),
+            incumbents,
+            _quotes(),
+            {},
+        )
+    # 77 holds the name but was not retrieved, so the model never saw it.
+    lookup, asked = _holders({"release-notes": [77]})
+    create = proposals(
+        [("create_procedure", _create(name="release-notes"))], incumbents, _quotes()
+    )
+    with pytest.raises(ContractError, match="another live procedure"):
+        compile_changes(create, incumbents, _quotes(), {}, lookup)
+    assert asked == [["release-notes"]]
+    # A retrieved holder that this batch retires frees its name.
+    retire = Retire(group="B", target="P1", evidence="EXCERPT_1_1_1")
+    lookup, _ = _holders({"deploy-service": [31]})
+    replaced = compile_changes(
+        proposals(
+            [("retire_procedure", retire), ("create_procedure", _create())],
+            incumbents,
+            _quotes(),
+        ),
+        incumbents,
+        _quotes(),
+        {},
+        lookup,
+    )
+    assert replaced.retired_ids == [31] and replaced.keep_existing == []
+
+
+def test_revision_keeping_its_name_is_not_checked_against_unretrieved_rows() -> None:
+    incumbents = {"P1": _named(31, "deploy-service")}
+    lookup, asked = _holders({"deploy-service": [31, 77]})
+    revision = Revise(**_create().model_dump(), target="P1")
+    compile_changes(
+        proposals([("revise_procedure", revision)], incumbents, _quotes()),
+        incumbents,
+        _quotes(),
+        {},
+        lookup,
+    )
+    assert asked == []
