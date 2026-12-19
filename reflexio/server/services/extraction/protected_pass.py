@@ -9,6 +9,7 @@ from typing import Any
 import tiktoken
 from pydantic import BaseModel, ValidationError
 
+from reflexio.server.llm._litellm_types import CategorizedValidationMessage
 from reflexio.server.llm.input_budget import (
     InputBudgetExceededError,
     extraction_provider_guard,
@@ -104,6 +105,14 @@ def _selection_spans(spans: tuple[SourceSpan, ...]) -> tuple[SourceSpan, ...]:
     )
 
 
+class _SelectionRefsError(ValueError):
+    """Selections naming evidence the model was not shown, one message each."""
+
+    def __init__(self, messages: list[str]) -> None:
+        super().__init__("\n".join(messages))
+        self.messages = messages
+
+
 def _selection_update(
     selection: ProtectedRecordSelection,
     visible_spans: tuple[SourceSpan, ...],
@@ -136,8 +145,11 @@ def _selection_update(
                         by_ref[ref] = resolve_evidence_span(ref, visible_spans)
             except ValueError:
                 errors.append(
-                    f"{field}[{index}]: select visible snippet IDs or ranges "
-                    "wholly contained in one visible snippet."
+                    CategorizedValidationMessage(
+                        f"{field}[{index}]: select visible snippet IDs or ranges "
+                        "wholly contained in one visible snippet.",
+                        "evidence_ref_not_visible",
+                    )
                 )
                 continue
             for ref in item.evidence_refs:
@@ -162,7 +174,7 @@ def _selection_update(
                     }
                 )
     if errors:
-        raise ValueError("\n".join(errors[:8]))
+        raise _SelectionRefsError(errors[:8])
     return ProtectedRecordUpdate.model_validate(result)
 
 
@@ -176,13 +188,23 @@ def _selection_validator(
             selection = ProtectedRecordSelection.model_validate(output.model_dump())
         except ValueError:
             return [
-                "Select exact evidence_refs from the visible original snippets; "
-                "do not return quote strings."
+                CategorizedValidationMessage(
+                    "Select exact evidence_refs from the visible original snippets; "
+                    "do not return quote strings.",
+                    "selection_not_evidence_refs",
+                )
             ]
         try:
             update = _selection_update(selection, visible_spans, existing)
         except ValidationError:
-            return ["Select at most 128 individual snippets per evidence field."]
+            return [
+                CategorizedValidationMessage(
+                    "Select at most 128 individual snippets per evidence field.",
+                    "selection_over_snippet_limit",
+                )
+            ]
+        except _SelectionRefsError as error:
+            return list(error.messages)
         except ValueError as error:
             return str(error).splitlines()
         return validate_update(update)
@@ -234,10 +256,13 @@ def evidence_selection_repair_scope(
                 raise
             capacity_error = error
             return [
-                "The NEW selections exceed the 2048-token evidence carrier "
-                "limit. Preserve existing evidence and select fewer NEW "
-                "snippets within the displayed remaining capacity. Routine tool "
-                "results remain in the fully covered original chunks."
+                CategorizedValidationMessage(
+                    "The NEW selections exceed the 2048-token evidence carrier "
+                    "limit. Preserve existing evidence and select fewer NEW "
+                    "snippets within the displayed remaining capacity. Routine "
+                    "tool results remain in the fully covered original chunks.",
+                    "evidence_over_capacity",
+                )
             ]
 
     token = extraction_provider_guard.set(guard)
@@ -268,7 +293,11 @@ def _protected_validator(
                         candidates or {}
                     ):
                         errors.append(
-                            f"{field}[{index}].candidate_ref: use a provided claim ID."
+                            CategorizedValidationMessage(
+                                f"{field}[{index}].candidate_ref: use a provided "
+                                "claim ID.",
+                                "candidate_ref_unknown",
+                            )
                         )
                     else:
                         try:
@@ -281,9 +310,13 @@ def _protected_validator(
                             )
                         except ValueError:
                             errors.append(
-                                f"{field}[{index}]: quote an exact contiguous substring "
-                                "of its visible evidence_refs; preserve spelling, "
-                                "whitespace and literal inner-JSON escaping."
+                                CategorizedValidationMessage(
+                                    f"{field}[{index}]: quote an exact contiguous "
+                                    "substring of its visible evidence_refs; "
+                                    "preserve spelling, whitespace and literal "
+                                    "inner-JSON escaping.",
+                                    "quote_not_exact_substring",
+                                )
                             )
                     if len(errors) >= 8:
                         break
@@ -303,13 +336,21 @@ def _protected_validator(
             ) from exc
         except ProtectedQuoteAmbiguityError:
             return [
-                "Quote enough exact original surrounding text to identify one physical "
-                "occurrence, or supply an exact contained evidence_ref for that occurrence. "
-                "Never paraphrase, evict prior evidence, or attach every matching occurrence."
+                CategorizedValidationMessage(
+                    "Quote enough exact original surrounding text to identify one "
+                    "physical occurrence, or supply an exact contained evidence_ref "
+                    "for that occurrence. Never paraphrase, evict prior evidence, "
+                    "or attach every matching occurrence.",
+                    "quote_ambiguous",
+                )
             ]
         except ValueError:
             return [
-                "Quote exact contiguous visible source evidence with valid references."
+                CategorizedValidationMessage(
+                    "Quote exact contiguous visible source evidence with valid "
+                    "references.",
+                    "quote_invalid",
+                )
             ]
         return []
 

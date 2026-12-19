@@ -66,6 +66,7 @@ from reflexio.server.llm._litellm_types import (
     StructuredOutputRepairError,
     ToolCallingChatResponse,
     completion_metadata,
+    log_safe_validation_error_category,
 )
 from reflexio.server.llm._minimax_quota import (
     backup_credentials,
@@ -629,6 +630,34 @@ def _log_safe_validation_errors(exc: StructuredOutputParseError, schema: Any) ->
     if total > len(rendered):
         rendered.append(f"...({total - len(rendered)} more)")
     return ",".join(rendered)
+
+
+def _semantic_error_diagnostics(errors: Sequence[str]) -> str:
+    """Content-free log fields for a semantic validator's errors.
+
+    The messages themselves can quote model or customer content and never
+    reach a log line; each contributes only its fixed category
+    (``log_safe_validation_error_category``), bounded like the parse errors.
+
+    Args:
+        errors (Sequence[str]): The validator's messages for one reply
+
+    Returns:
+        str: `` semantic_error_count=N semantic_error_categories=a,b`` with a
+            leading space, or an empty string when there are no errors
+    """
+    if not errors:
+        return ""
+    categories = [
+        log_safe_validation_error_category(error)
+        for error in errors[:MAX_LOGGED_VALIDATION_ERRORS]
+    ]
+    if len(errors) > len(categories):
+        categories.append(f"...({len(errors) - len(categories)} more)")
+    return (
+        f" semantic_error_count={len(errors)}"
+        f" semantic_error_categories={','.join(categories)}"
+    )
 
 
 def _admit_any_response(provenance: ModelProvenance) -> None:
@@ -2641,7 +2670,8 @@ class TextGenerationMixin:
             started answer), and echoing it back at the same cap does not
             change that. Returns None when the route cannot disable thinking
             (``reasoning_exhausted_retry_extra_body``), so the caller keeps its
-            existing retry. Otherwise this IS the rung's one extra turn: a valid
+            existing retry. When the thinking-on request was sent in this rung
+            (``exc`` given), the resend IS the rung's one extra turn: a valid
             answer returns, and any failure raises the rung's error with no
             further call -- ``_repair_error`` when ``validated``, the resend's
             own parse error on the plain path.
@@ -2650,7 +2680,12 @@ class TextGenerationMixin:
             scoped extraction's journal, durably, so a turn that ends before
             this resend is dispatched resumes with it. ``exc=None`` means the
             journal already holds that record and the thinking-on request is
-            not sent again.
+            not sent again. The resend is then the rung's FIRST call, so a
+            validated rung keeps its normal repair turn: a written answer
+            (non-blank, ``finish_reason=stop``) that fails to parse or validate
+            is echoed back with its errors once, still thinking-off. Either way
+            a rung dispatches at most two requests, each through the same
+            deadline and dispatch guards as any other turn.
             """
             retry_body = reasoning_exhausted_retry_extra_body(params)
             if retry_body is None:
@@ -2690,17 +2725,10 @@ class TextGenerationMixin:
                         retry_exc.log_fields(),
                     )
                     raise
-                attempt = _StructuredAttempt(
-                    value="",
-                    raw_content=retry_exc.raw_content,
-                    parsed_output=None,
-                    finish_reason=retry_exc.finish_reason,
-                    model=model,
-                    provenance=getattr(retry_exc, "provenance", None),
+                attempt, errors, failure_kind, retry_diagnostics = (
+                    _thinking_off_parse_failure(retry_exc, model)
                 )
-                errors = retry_exc.validation_errors or (str(retry_exc),)
-                failure_kind = retry_exc.failure_kind
-                diagnostics += f" retry {retry_exc.log_fields()}"
+                diagnostics += f" retry {retry_diagnostics}"
             except StructuredOutputRepairError as retry_exc:
                 self.logger.warning(
                     "event=llm_reasoning_exhausted_retry model=%s schema=%s "
@@ -2737,16 +2765,37 @@ class TextGenerationMixin:
                         diagnostics,
                     )
                     return _finish(attempt, thinking_disabled=True)
+                if failure_kind == "semantic":
+                    diagnostics += " retry" + _semantic_error_diagnostics(errors)
+            first_parsed_provenance = (
+                attempt.provenance if attempt.parsed_output is not None else None
+            )
+            if (
+                exc is None
+                and failure_kind in ("parse", "semantic")
+                and attempt.finish_reason == "stop"
+                and attempt.raw_content is not None
+                and attempt.raw_content.strip()
+            ):
+                return _repair_thinking_off(
+                    rung_messages=rung_messages,
+                    rung_kwargs=rung_kwargs,
+                    retry_body=retry_body,
+                    retry_params=retry_params,
+                    attempt=attempt,
+                    errors=errors,
+                    failure_kind=failure_kind,
+                    schema_name=schema_name,
+                    diagnostics=diagnostics,
+                    first_parsed_provenance=first_parsed_provenance,
+                )
             self.logger.warning(
                 "event=llm_reasoning_exhausted_retry model=%s schema=%s "
-                "thinking=disabled outcome=%s%s%s",
+                "thinking=disabled outcome=%s%s",
                 model,
                 schema_name,
                 failure_kind,
                 diagnostics,
-                f" semantic_error_count={len(errors)}"
-                if failure_kind == "semantic" and errors
-                else "",
             )
             raise _repair_error(
                 failure_kind=failure_kind,
@@ -2756,9 +2805,180 @@ class TextGenerationMixin:
                 ),
                 errors=errors,
                 model=model,
-                first_parsed_provenance=(
-                    attempt.provenance if attempt.parsed_output is not None else None
-                ),
+                first_parsed_provenance=first_parsed_provenance,
+            )
+
+        def _thinking_off_parse_failure(
+            parse_exc: StructuredOutputParseError, model: str
+        ) -> tuple[_StructuredAttempt, tuple[str, ...], str, str]:
+            """The attempt, repair errors, kind and log fields of an unparsed reply.
+
+            The log fields are content-free: the response diagnostics plus the
+            pydantic error locations and tags (``_log_safe_validation_errors``).
+            """
+            attempt = _StructuredAttempt(
+                value="",
+                raw_content=parse_exc.raw_content,
+                parsed_output=None,
+                finish_reason=parse_exc.finish_reason,
+                model=model,
+                provenance=getattr(parse_exc, "provenance", None),
+            )
+            log_fields = parse_exc.log_fields()
+            if parse_exc.validation_errors:
+                log_fields += " errors=" + _log_safe_validation_errors(
+                    parse_exc, original_kwargs.get("response_format")
+                )
+            return (
+                attempt,
+                parse_exc.validation_errors or (str(parse_exc),),
+                parse_exc.failure_kind,
+                log_fields,
+            )
+
+        def _repair_thinking_off(
+            *,
+            rung_messages: list[dict[str, Any]],
+            rung_kwargs: dict[str, Any],
+            retry_body: dict[str, Any],
+            retry_params: dict[str, Any],
+            attempt: _StructuredAttempt,
+            errors: tuple[str, ...],
+            failure_kind: str,
+            schema_name: str,
+            diagnostics: str,
+            first_parsed_provenance: ModelProvenance | None,
+        ) -> CompletionResult[str | BaseModel | ToolCallingChatResponse]:
+            """The validated rung's one repair turn after a thinking-off first call.
+
+            The same repair ``_run_rung_validated`` sends after a failed first
+            call: the rung's original prompt, the reply echoed back and the
+            validator's errors. Thinking stays disabled (the journal recorded
+            that this request exhausts its reasoning budget), and the request
+            is re-keyed once more: the thinking-off call already used the
+            corrective key, so reusing it would let a provider replay the reply
+            being repaired. Returns the repaired answer; any failure raises the
+            rung's ``_repair_error`` with no further call.
+            """
+            model = attempt.model
+            try:
+                repair_params, repair_rf, repair_parse, repair_timeout = _prepare_turn(
+                    _repair_messages(
+                        rung_messages,
+                        raw_content=attempt.raw_content,
+                        finish_reason=attempt.finish_reason,
+                        turn_params=retry_params,
+                        schema_name=schema_name,
+                        errors=errors,
+                    ),
+                    {
+                        **_corrective_kwargs(_corrective_kwargs(rung_kwargs)),
+                        "extra_body": retry_body,
+                    },
+                )
+            except LadderBudgetExhaustedError as budget_exc:
+                budget_exc.first_parsed_provenance = first_parsed_provenance
+                raise
+            # INFO, like the regular path's repair: most repairs recover.
+            self.logger.info(
+                "event=llm_structured_repair_attempted model=%s repair_target_model=%s "
+                "schema=%s failure_kind=%s thinking=disabled%s",
+                model,
+                repair_params.get("model"),
+                schema_name,
+                failure_kind,
+                diagnostics,
+            )
+            latest_parsed_output = attempt.parsed_output
+            latest_parsed_finish_reason = (
+                attempt.finish_reason if latest_parsed_output is not None else None
+            )
+            try:
+                repair_attempt = _call_and_parse(
+                    repair_params,
+                    repair_rf,
+                    repair_parse,
+                    repair_timeout,
+                    detect_refusal=True,
+                )
+            except StructuredOutputParseError as repair_exc:
+                repair_attempt, errors, failure_kind, repair_fields = (
+                    _thinking_off_parse_failure(
+                        repair_exc, str(repair_params.get("model"))
+                    )
+                )
+                repair_diagnostics = f" {repair_fields}"
+            except StructuredOutputRepairError as repair_exc:
+                # A refusal is a LiteLLMClientError too: keep the first parsed
+                # reply's attribution, as the regular repair path does.
+                repair_exc.first_parsed_provenance = first_parsed_provenance
+                self.logger.warning(
+                    "event=llm_reasoning_exhausted_retry model=%s schema=%s "
+                    "thinking=disabled outcome=%s repair=refused%s",
+                    model,
+                    schema_name,
+                    repair_exc.failure_kind,
+                    diagnostics,
+                )
+                raise
+            except (LiteLLMClientError, ProviderCapSaturatedError) as repair_exc:
+                repair_exc.first_parsed_provenance = first_parsed_provenance
+                self.logger.warning(
+                    "event=llm_reasoning_exhausted_retry model=%s schema=%s "
+                    "thinking=disabled outcome=transport_error repair=failed "
+                    "error_type=%s%s",
+                    model,
+                    schema_name,
+                    type(repair_exc).__name__,
+                    diagnostics,
+                )
+                raise
+            else:
+                valid, errors, failure_kind = _validate_attempt(repair_attempt)
+                if valid:
+                    self.logger.info(
+                        "event=llm_structured_repair_succeeded model=%s "
+                        "repair_target_model=%s schema=%s thinking=disabled",
+                        model,
+                        repair_params.get("model"),
+                        schema_name,
+                    )
+                    return _finish(repair_attempt, thinking_disabled=True)
+                repair_diagnostics = (
+                    _semantic_error_diagnostics(errors)
+                    if failure_kind == "semantic"
+                    else ""
+                )
+                if (
+                    repair_attempt.parsed_output is not None
+                    and first_parsed_provenance is None
+                ):
+                    first_parsed_provenance = repair_attempt.provenance
+            # Within-rung roll-forward, as on the regular repair path.
+            parsed_output_finish_reason = (
+                repair_attempt.finish_reason
+                if repair_attempt.parsed_output is not None
+                else latest_parsed_finish_reason
+            )
+            repair_attempt.parsed_output = (
+                repair_attempt.parsed_output or latest_parsed_output
+            )
+            self.logger.warning(
+                "event=llm_reasoning_exhausted_retry model=%s schema=%s "
+                "thinking=disabled outcome=%s repair=failed%s%s",
+                model,
+                schema_name,
+                failure_kind,
+                diagnostics,
+                f" repair{repair_diagnostics}" if repair_diagnostics else "",
+            )
+            raise _repair_error(
+                failure_kind=failure_kind,
+                attempt=repair_attempt,
+                parsed_output_finish_reason=parsed_output_finish_reason,
+                errors=errors,
+                model=repair_attempt.model,
+                first_parsed_provenance=first_parsed_provenance,
             )
 
         def _run_rung_validated(
@@ -2942,8 +3162,8 @@ class TextGenerationMixin:
             # Caller validators may include unquoted model or customer content.
             # Keep their full errors for repair/programmatic handling, never logs.
             semantic_diagnostics = (
-                f" semantic_error_count={len(errors)}"
-                if failure_kind == "semantic" and errors
+                _semantic_error_diagnostics(errors)
+                if failure_kind == "semantic"
                 else ""
             )
             self.logger.warning(

@@ -590,11 +590,16 @@ def prepare_profile_package(
         if not isinstance(actual_messages, list) or (
             actual_messages != expected["messages"]
             and not (
-                not thinking_disabled_retry
-                and stage != "gate"
+                stage != "gate"
                 and (
-                    is_structured_output_correction_turn(
-                        expected["messages"], actual_messages
+                    # The plain rung's corrective retry is never sent
+                    # thinking-off; the validated rung's repair is, after a
+                    # recorded reasoning exhaustion made its first call one.
+                    (
+                        not thinking_disabled_retry
+                        and is_structured_output_correction_turn(
+                            expected["messages"], actual_messages
+                        )
                     )
                     or _is_structured_output_validation_repair_turn(
                         expected["messages"],

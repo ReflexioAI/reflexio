@@ -873,3 +873,45 @@ def test_capacity_correction_cannot_swallow_deadline_or_lease_guard():
         assert extraction_provider_guard.get() is reservation
     finally:
         extraction_provider_guard.reset(original)
+
+
+def test_selection_feedback_names_a_fixed_category_per_rule():
+    """Log lines report which rule a reply failed through these categories only."""
+    from reflexio.server.llm._litellm_types import log_safe_validation_error_category
+
+    source = SourceSpan(1, "r", "User", "content", 20, 38, "Do not deploy yet.")
+    validator = _selection_validator(
+        (source,),
+        _protected_validator(ProtectedRecord(), (source,), {"C1": {}}, {}),
+    )
+
+    def categories(output: Any) -> list[str]:
+        return [log_safe_validation_error_category(e) for e in validator(output)]
+
+    unshown = ProtectedRecordSelection(
+        evidence=[
+            EvidenceSelection(kind="instruction", evidence_refs=("i1:content:20:39",))
+        ]
+    )
+    assert categories(unshown) == ["evidence_ref_not_visible"]
+    oversized = ProtectedRecordSelection(
+        evidence=[
+            EvidenceSelection(
+                kind="instruction", evidence_refs=(source.evidence_ref,) * 8
+            )
+        ]
+        * 17
+    )
+    assert categories(oversized) == ["selection_over_snippet_limit"]
+    assert categories(update(source, quote="Invented")) == [
+        "selection_not_evidence_refs"
+    ]
+    protected = _protected_validator(ProtectedRecord(), (source,), {"C1": {}}, {})
+    assert [
+        log_safe_validation_error_category(e)
+        for e in protected(update(source, quote="Invented"))
+    ] == ["quote_not_exact_substring"]
+    assert [
+        log_safe_validation_error_category(e)
+        for e in protected(candidate_update(source, "C2"))
+    ] == ["candidate_ref_unknown"]

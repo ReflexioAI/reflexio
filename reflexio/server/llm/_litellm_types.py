@@ -11,6 +11,7 @@ so the ~102 importers are unchanged.
 """
 
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -273,6 +274,50 @@ class StructuredOutputRepairError(LiteLLMClientError):
         self.finish_reason = finish_reason
         self.parsed_output_finish_reason = parsed_output_finish_reason
         self.validation_errors = validation_errors
+
+
+_VALIDATION_ERROR_CATEGORY = re.compile(r"[a-z][a-z0-9_]{0,47}")
+
+
+def log_safe_validation_error_category(message: str) -> str:
+    """The fixed category a semantic validator message names, or ``uncategorized``.
+
+    A message's text can quote model or customer content, so log sinks never
+    read it. They read only this category: a fixed identifier the validator's
+    author attached (``CategorizedValidationMessage``), re-checked here so a
+    mutated attribute cannot carry text into a log line.
+    """
+    category = getattr(message, "category", None)
+    if (
+        isinstance(message, CategorizedValidationMessage)
+        and isinstance(category, str)
+        and _VALIDATION_ERROR_CATEGORY.fullmatch(category)
+    ):
+        return category
+    return "uncategorized"
+
+
+class CategorizedValidationMessage(str):
+    """A semantic validator message tagged with the fixed rule it reports.
+
+    Behaves as the plain message everywhere a validator error goes (the repair
+    prompt, ``StructuredOutputRepairError.validation_errors``). The category is
+    a constant the validator's author chooses per rule, such as
+    ``quote_not_exact_substring``; it must never be derived from the output or
+    the input, because it is the only part of the message logs may carry.
+    """
+
+    category: str
+
+    def __new__(cls, message: str, category: str) -> "CategorizedValidationMessage":
+        if not _VALIDATION_ERROR_CATEGORY.fullmatch(category):
+            raise ValueError("Validation error category must be a fixed identifier")
+        instance = super().__new__(cls, message)
+        instance.category = category
+        return instance
+
+    def __reduce__(self) -> tuple[Any, tuple[str, str]]:
+        return (CategorizedValidationMessage, (str(self), self.category))
 
 
 class StructuredOutputParseError(Exception):

@@ -23,6 +23,7 @@ from reflexio.server.llm.input_budget import (
     InputBudgetConfigurationError,
     InputBudgetExceededError,
     extraction_provider_guard,
+    extraction_reasoning_exhaustion,
     measure_request_input_tokens,
 )
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
@@ -552,12 +553,72 @@ def test_reasoning_exhausted_resend_passes_the_frozen_checker(monkeypatch):
     assert seen[1]["extra_body"]["thinking"] == {"type": "disabled"}
 
 
+def test_recorded_exhaustion_repair_passes_the_frozen_checker(monkeypatch):
+    """After a recorded exhaustion the thinking-off call keeps its repair turn."""
+
+    class Recorded:
+        def record_reasoning_exhausted(self) -> None:
+            raise AssertionError("already recorded")
+
+        def reasoning_exhausted(self, params) -> bool:
+            del params
+            return True
+
+    prepared, client = preparation(
+        monkeypatch,
+        client=LiteLLMClient(
+            LiteLLMConfig(
+                model="minimax/MiniMax-M3", max_tokens=8192, fallback_models=[]
+            )
+        ),
+    )
+    messages = prepared.agent_messages("original source package")
+    reserve = Mock()
+    seen = []
+
+    def guard(params, _timeout, ladder, parse):
+        prepared.check_request("agent", messages, params, ladder, parse)
+        reserve()
+
+    def transport(params, _timeout):
+        seen.append(copy.deepcopy(params))
+        return litellm.ModelResponse(
+            choices=[
+                {
+                    "message": {"role": "assistant", "content": '{"profiles":[]}'},
+                    "finish_reason": "stop",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(client, "_completion_with_hard_timeout", transport)
+    validator = Mock(side_effect=[["profiles: name the evidence"], []])
+    token = extraction_provider_guard.set(guard)
+    journal = extraction_reasoning_exhaustion.set(Recorded())
+    try:
+        result = client.generate_chat_response(
+            messages,
+            model_role=ModelRole.EXTRACTION_AGENT,
+            response_format=StructuredProfilesOutput,
+            structured_output_validator=validator,
+            tools=None,
+            tool_choice=None,
+        )
+    finally:
+        extraction_reasoning_exhaustion.reset(journal)
+        extraction_provider_guard.reset(token)
+    assert isinstance(result, StructuredProfilesOutput)
+    assert reserve.call_count == len(seen) == 2
+    assert all(call["extra_body"]["thinking"] == {"type": "disabled"} for call in seen)
+    assert seen[1]["messages"][:-2] == seen[0]["messages"]
+
+
 @pytest.mark.parametrize("model", ["gpt-4o-mini", "minimax/MiniMax-M3"])
 @pytest.mark.parametrize("repair_messages", [False, True])
 def test_thinking_disabled_dispatch_is_refused_unless_it_is_the_resend(
     monkeypatch, model, repair_messages
 ):
-    """Only M3's resend of the admitted messages may disable thinking."""
+    """Only M3's resend, or that resend's validation repair, may disable thinking."""
     prepared, client = preparation(
         monkeypatch,
         client=LiteLLMClient(
@@ -580,8 +641,8 @@ def test_thinking_disabled_dispatch_is_refused_unless_it_is_the_resend(
         "thinking": {"type": "disabled"},
     }
     if repair_messages:
-        # A well-formed repair turn, admissible WITH thinking unchanged; the
-        # resend may disable thinking only for the admitted messages verbatim.
+        # A well-formed repair turn. Thinking-off, it is the repair of a
+        # thinking-off first call (a recorded reasoning exhaustion).
         params["messages"] = [
             *params["messages"],
             {"role": "assistant", "content": "(empty response)"},
@@ -592,7 +653,7 @@ def test_thinking_disabled_dispatch_is_refused_unless_it_is_the_resend(
                 ),
             },
         ]
-    if model == "minimax/MiniMax-M3" and not repair_messages:
+    if model == "minimax/MiniMax-M3":
         prepared.check_request("agent", messages, params, (model,), True)
         return
     with pytest.raises(InputBudgetConfigurationError):
