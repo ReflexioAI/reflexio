@@ -13,10 +13,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import BaseModel
 
+from reflexio.server.llm._litellm_types import (
+    CategorizedValidationMessage,
+    log_safe_validation_error_category,
+)
 from reflexio.server.llm._model_compat import (
     MINIMAX_PREVIEW_MODEL,
     reasoning_exhausted_retry_extra_body,
 )
+from reflexio.server.llm.input_budget import extraction_reasoning_exhaustion
 from reflexio.server.llm.litellm_client import (
     LiteLLMClient,
     LiteLLMClientError,
@@ -351,3 +356,171 @@ def test_repair_that_does_not_recover_still_warns(caplog):
     assert isinstance(error, StructuredOutputRepairError)
     assert _levels(caplog, "llm_structured_repair_attempted") == [logging.INFO]
     assert _levels(caplog, "llm_structured_repair_exhausted") == [logging.WARNING]
+
+
+class _RecordedExhaustion:
+    """A scoped extraction journal that already recorded this request."""
+
+    def record_reasoning_exhausted(self) -> None:
+        raise AssertionError("the recorded request must not be recorded again")
+
+    def reasoning_exhausted(self, params: Any) -> bool:
+        return True
+
+
+def _run_recorded(
+    responses: list[tuple[str, str] | tuple[str, str, int]],
+    caplog: pytest.LogCaptureFixture,
+    validator: Any = _validator,
+    **kwargs: Any,
+) -> tuple[list[dict[str, Any]], Any]:
+    """``_run`` after an earlier turn recorded the request's reasoning exhaustion."""
+    token = extraction_reasoning_exhaustion.set(_RecordedExhaustion())
+    try:
+        return _run(M3, responses, caplog, validator=validator, **kwargs)
+    finally:
+        extraction_reasoning_exhaustion.reset(token)
+
+
+BAD_REPLIES = [
+    pytest.param(("not json", "stop"), "parse", id="parse"),
+    pytest.param(('{"answer": "bad", "score": 1}', "stop"), "semantic", id="semantic"),
+]
+
+
+@pytest.mark.parametrize(("first", "kind"), BAD_REPLIES)
+def test_recorded_exhaustion_repairs_a_written_reply_once(caplog, first, kind):
+    """Production shape: every attempt after the journal entry was ONE sample.
+
+    With thinking skipped, a written reply that failed parse or validation
+    raised at once, so each retry of the window re-drew the same uncorrected
+    single sample. The thinking-off call is the rung's first call, so it keeps
+    the normal repair turn -- still thinking-off.
+    """
+    calls, result = _run_recorded(
+        [first, (VALID, "stop"), (VALID, "stop")],
+        caplog,
+        extra_headers={"Idempotency-Key": "attempt-key"},
+    )
+
+    assert len(calls) == 2
+    assert all(call["extra_body"] == DISABLED for call in calls)
+    # The repair echoes the reply and names the errors after the ORIGINAL prompt.
+    assert calls[1]["messages"][:-2] == calls[0]["messages"]
+    assert calls[1]["messages"][-2] == {"role": "assistant", "content": first[0]}
+    assert calls[1]["messages"][-1]["role"] == "user"
+    # Re-keyed again: the thinking-off call already used the corrective key.
+    keys = [call["extra_headers"]["Idempotency-Key"] for call in calls]
+    assert len({"attempt-key", *keys}) == 3
+    assert result.value == Answer(answer="ok", score=42)
+    assert result.thinking_disabled is True
+    (attempted,) = _events(caplog, "llm_structured_repair_attempted")
+    assert f"failure_kind={kind} thinking=disabled" in attempted
+    assert "first_attempt=skipped_recorded_exhaustion" in attempted
+    assert _levels(caplog, "llm_structured_repair_succeeded") == [logging.INFO]
+    assert not _events(caplog, "llm_reasoning_exhausted_retry")
+
+
+@pytest.mark.parametrize(("first", "kind"), BAD_REPLIES)
+@pytest.mark.parametrize(
+    ("repair", "repair_kind"),
+    [
+        (("still not json", "stop"), "parse"),
+        (('{"answer": "bad", "score": 2}', "stop"), "semantic"),
+        (EXHAUSTED, "reasoning_exhausted"),
+    ],
+    ids=["repair-parse", "repair-semantic", "repair-blank"],
+)
+def test_recorded_exhaustion_failed_repair_raises_after_two_calls(
+    caplog, first, kind, repair, repair_kind
+):
+    calls, error = _run_recorded([first, repair, (VALID, "stop")], caplog)
+
+    assert len(calls) == 2
+    assert isinstance(error, StructuredOutputRepairError)
+    assert error.failure_kind == ("semantic" if repair_kind == "semantic" else "parse")
+    assert error.raw_content == repair[0]
+    if kind == "semantic" or repair_kind == "semantic":
+        # Roll-forward keeps the latest reply that parsed.
+        assert error.parsed_output is not None
+    (line,) = _events(caplog, "llm_reasoning_exhausted_retry")
+    assert f"outcome={repair_kind} repair=failed" in line
+    assert _levels(caplog, "llm_reasoning_exhausted_retry") == [logging.WARNING]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [EXHAUSTED, CUT_AFTER_REASONING, ("", "stop"), ('{"answer": "o', "length", 0)],
+    ids=["blank", "cut", "empty", "cut-by-own-length"],
+)
+def test_recorded_exhaustion_unwritten_reply_is_not_repaired(caplog, first):
+    """Only a finished reply is corrected: the rung fails on one call otherwise."""
+    calls, error = _run_recorded([first, (VALID, "stop")], caplog)
+
+    assert len(calls) == 1
+    assert isinstance(error, StructuredOutputRepairError)
+    assert not _events(caplog, "llm_structured_repair_attempted")
+    assert _levels(caplog, "llm_reasoning_exhausted_retry") == [logging.WARNING]
+
+
+def test_recorded_exhaustion_plain_path_is_unchanged(caplog):
+    """The plain rung has no validator and keeps its one thinking-off call."""
+    calls, error = _run_recorded(
+        [("not json", "stop"), (VALID, "stop")], caplog, validator=None
+    )
+
+    assert len(calls) == 1
+    assert isinstance(error, LiteLLMClientError)
+
+
+def test_thinking_off_failure_logs_carry_no_content(caplog):
+    """The failure lines name which rule failed, never the reply or user text."""
+    reply_secret = "REPLY-SECRET-5c1e"
+    validator_secret = "VALIDATOR-SECRET-90ab"
+
+    def validator(output: BaseModel) -> list[str]:
+        return [
+            CategorizedValidationMessage(
+                f"quote {validator_secret!r} is not in the source", "quote_not_exact"
+            ),
+            f"unseen ref {validator_secret}\nWARNING event=FABRICATED",
+        ]
+
+    calls, error = _run_recorded(
+        [
+            (f'{{"answer": "{reply_secret}"}}', "stop"),
+            (f'{{"answer": "{reply_secret}", "score": 7}}', "stop"),
+        ],
+        caplog,
+        validator=validator,
+    )
+
+    assert len(calls) == 2
+    assert isinstance(error, StructuredOutputRepairError)
+    # The validator's full messages still reach the caller and the repair prompt.
+    assert validator_secret in error.validation_errors[0]
+    (attempted,) = _events(caplog, "llm_structured_repair_attempted")
+    # Parse failure: pydantic's location and tag, never the input.
+    assert "errors=score: missing" in attempted
+    (line,) = _events(caplog, "llm_reasoning_exhausted_retry")
+    assert (
+        "repair semantic_error_count=2 "
+        "semantic_error_categories=quote_not_exact,uncategorized"
+    ) in line
+    for secret in (reply_secret, validator_secret, "FABRICATED"):
+        assert secret not in caplog.text
+    assert all("\n" not in record.getMessage() for record in caplog.records)
+
+
+def test_categorized_message_is_a_fixed_identifier_that_survives_pickling():
+    import pickle
+
+    message = CategorizedValidationMessage("text", "quote_not_exact")
+    restored = pickle.loads(pickle.dumps(message))  # noqa: S301 - own bytes
+    assert restored == "text"
+    assert log_safe_validation_error_category(restored) == "quote_not_exact"
+    assert log_safe_validation_error_category("text") == "uncategorized"
+    with pytest.raises(ValueError):
+        CategorizedValidationMessage("text", "has spaces: customer text")
+    message.category = "customer text"
+    assert log_safe_validation_error_category(message) == "uncategorized"

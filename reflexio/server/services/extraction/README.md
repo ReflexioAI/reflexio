@@ -260,7 +260,11 @@ the turn budget suspended this one before the resend -- goes out thinking-off
 from the start, on routes that can disable thinking
 (`reasoning_exhausted_retry_extra_body`). A request already truncated to the cap
 before that record existed is treated the same way, so re-arming such a window
-sends its thinking-off form instead of holding it again. A turn suspended by its
+sends its thinking-off form instead of holding it again. That thinking-off call
+is then the rung's first call, so a validated rung keeps its one repair turn
+(still thinking-off) when the reply was written (`finish_reason=stop`) but fails
+to parse or validate; a rung still dispatches at most two requests, each
+reserved through the scoped guard. A turn suspended by its
 budget logs `event=extraction_turn_suspended` at INFO with the request
 fingerprint: suspension is routine continuation, and a window that never
 finishes still surfaces as the worker's `Extraction window failed` WARNING.
