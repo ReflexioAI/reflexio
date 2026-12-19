@@ -2909,6 +2909,9 @@ class TextGenerationMixin:
                 )
                 repair_diagnostics = f" {repair_fields}"
             except StructuredOutputRepairError as repair_exc:
+                # A refusal is a LiteLLMClientError too: keep the first parsed
+                # reply's attribution, as the regular repair path does.
+                repair_exc.first_parsed_provenance = first_parsed_provenance
                 self.logger.warning(
                     "event=llm_reasoning_exhausted_retry model=%s schema=%s "
                     "thinking=disabled outcome=%s repair=refused%s",

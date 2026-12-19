@@ -524,3 +524,18 @@ def test_categorized_message_is_a_fixed_identifier_that_survives_pickling():
         CategorizedValidationMessage("text", "has spaces: customer text")
     message.category = "customer text"
     assert log_safe_validation_error_category(message) == "uncategorized"
+
+
+def test_refused_thinking_off_repair_keeps_first_parsed_provenance(caplog):
+    """Salvage callers pair the first parsed reply with its model attribution."""
+    calls, error = _run_recorded(
+        [('{"answer": "bad", "score": 1}', "stop"), ("", "content_filter")],
+        caplog,
+    )
+
+    assert len(calls) == 2
+    assert isinstance(error, StructuredOutputRepairError)
+    assert error.failure_kind == "refusal"
+    assert error.first_parsed_provenance is not None
+    (line,) = _events(caplog, "llm_reasoning_exhausted_retry")
+    assert "outcome=refusal repair=refused" in line
