@@ -9,26 +9,17 @@ Executes in two phases:
 from __future__ import annotations
 
 import contextvars
-import hashlib
 import logging
 import os
 import threading
 import time
-from array import array
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from itertools import count
-from math import inf
-from struct import calcsize
-from sys import getsizeof
 from typing import TYPE_CHECKING, Any, cast
-
-from cachetools import TLRUCache
 
 from reflexio.models.api_schema.retriever_schema import (
     ConversationTurn,
@@ -54,12 +45,10 @@ from reflexio.server import search_runtime
 from reflexio.server.llm.call_deadline import (
     CallDeadlineExceededError,
     model_deadline,
-    remaining_call_time,
 )
 from reflexio.server.llm.embedding_policy import is_multilingual_e5_model
 from reflexio.server.llm.litellm_client import LiteLLMClient
 from reflexio.server.llm.rerank.common import reranker_enabled
-from reflexio.server.operation_limiter import available_memory_for_optional_work
 from reflexio.server.ops_log import get_ops_logger
 from reflexio.server.prompt.prompt_manager import PromptManager
 from reflexio.server.services.embedding_text import resolve_retrieval_threshold
@@ -76,6 +65,10 @@ from reflexio.server.services.retrieval.agent_selection import select_agent_play
 from reflexio.server.services.retrieval.judge_client import call_jev, judge_mode
 from reflexio.server.services.retrieval.native_selection import NativePlan, select
 from reflexio.server.services.retrieval.profile_selection import select_profiles
+from reflexio.server.services.retrieval.query_embedding import (
+    QueryEmbeddingCapacityError,
+    embed_query,
+)
 from reflexio.server.services.retrieval.recency import (
     RecencyConfig,
     ScoredItem,
@@ -123,7 +116,7 @@ SEARCH_FALLBACK_RESERVE_SECONDS = 1.0
 # embeddings together may hold all but this many workers, one Phase B fan-out
 # (one per entity arm). A hanging provider therefore cannot starve the FTS
 # fallback; an embedding that finds its share full is refused and the search
-# degrades to FTS. See ``_embed_query_within_budget``.
+# degrades to FTS. See ``_admit_query_embedding``.
 _SEARCH_FALLBACK_RESERVE_WORKERS = len(_DEFAULT_ENTITY_TYPES)
 _SOURCE_USER_PLAYBOOK_IDS_KEY = "_source_user_playbook_ids"
 # Statuses returned for agent_playbooks when the caller does not pass an
@@ -135,10 +128,6 @@ _DEFAULT_AGENT_PLAYBOOK_STATUSES: tuple[PlaybookStatus, ...] = (
     PlaybookStatus.APPROVED,
     PlaybookStatus.PENDING,
 )
-
-
-class QueryEmbeddingCapacityError(RuntimeError):
-    """Query embeddings already hold every search worker they may use."""
 
 
 class _SearchWorkerPool:
@@ -226,37 +215,6 @@ _ENTITY_ID_ATTRS = {
     "user_playbook": "user_playbook_id",
     "agent_playbook": "agent_playbook_id",
 }
-_EMBEDDING_CACHE_TTL_SECONDS = max(
-    0, int(os.getenv("REFLEXIO_QUERY_EMBEDDING_CACHE_TTL_SECONDS", "300") or "300")
-)
-
-
-_QueryVectorKey = tuple[object, str, int, bytes]
-
-
-@dataclass(frozen=True, slots=True)
-class _QueryVector:
-    payload: bytes
-    expires_at: float
-    retained_bytes: int
-
-
-_QUERY_VECTOR_OVERHEAD = getsizeof(_QueryVector(b"", 0, 0)) + getsizeof(b"")
-_VECTOR_VALUE_BYTES = calcsize("d")
-# Amortize pressure reads on traffic that does not admit a vector. Admissions
-# already take a fresh sample and do not rely on the periodic check.
-_QUERY_CACHE_PRESSURE_CHECK_SECONDS = 1.0
-_embedding_cache_next_pressure_check = 0.0
-_embedding_cache_check_running = False
-_embedding_cache_observations = count(1)
-_embedding_cache_applied_observation = 0
-_embedding_cache_lock = threading.Lock()
-_embedding_cache: TLRUCache[_QueryVectorKey, _QueryVector] = TLRUCache(
-    maxsize=inf,
-    ttu=lambda _key, entry, _now: entry.expires_at,
-    timer=lambda: time.monotonic(),
-    getsizeof=lambda entry: entry.retained_bytes,
-)
 
 
 def run_unified_search(
@@ -988,8 +946,10 @@ def _run_phase_a_calls(
             purpose="query",
         ) as span:
             try:
-                embedding = _get_cached_query_embedding(
-                    storage, reformulation.standalone_query
+                embedding = embed_query(
+                    storage,
+                    reformulation.standalone_query,
+                    admit=_admit_query_embedding,
                 )
                 # A falsy result (None or []) means the embedder produced no
                 # usable query vector — e.g. a storage backend that swallows
@@ -1708,182 +1668,6 @@ def _suppress_source_user_playbooks(
     return filtered
 
 
-def _observe_query_cache_budget() -> tuple[int, int]:
-    """Order the observation before reading host memory outside the cache lock."""
-    with _embedding_cache_lock:
-        observation = next(_embedding_cache_observations)
-    return observation, available_memory_for_optional_work() or 0
-
-
-def _apply_query_cache_budget(observation: int, remaining: int) -> bool:
-    """Trim to a new budget while holding the cache lock."""
-    global _embedding_cache_applied_observation
-
-    if observation <= _embedding_cache_applied_observation:
-        return False
-    _embedding_cache_applied_observation = observation
-    while _embedding_cache.currsize > remaining:
-        _embedding_cache.popitem()
-    return True
-
-
-def _check_query_cache_pressure() -> None:
-    global _embedding_cache_check_running
-
-    try:
-        observation, room = _observe_query_cache_budget()
-        with _embedding_cache_lock, _embedding_cache.timer:
-            _apply_query_cache_budget(observation, room)
-    finally:
-        with _embedding_cache_lock:
-            _embedding_cache_check_running = False
-
-
-def _schedule_query_cache_pressure_check() -> None:
-    """Schedule at most one optional pressure read without waiting on the request."""
-    global _embedding_cache_next_pressure_check, _embedding_cache_check_running
-
-    if time.monotonic() < _embedding_cache_next_pressure_check:
-        return
-    with _embedding_cache_lock, _embedding_cache.timer as now:
-        if (
-            _embedding_cache_check_running
-            or now < _embedding_cache_next_pressure_check
-            or not _embedding_cache
-        ):
-            return
-        _embedding_cache_check_running = True
-        _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
-
-    try:
-        threading.Thread(
-            target=_check_query_cache_pressure,
-            name="reflexio-query-cache-pressure",
-            daemon=True,
-        ).start()
-    except RuntimeError:
-        with _embedding_cache_lock:
-            _embedding_cache_check_running = False
-        logger.debug(
-            "Could not schedule optional query cache pressure check", exc_info=True
-        )
-
-
-def _embed_query_within_budget(storage: BaseStorage, query: str) -> list[float]:
-    """Embed a search query, waiting no longer than Phase A's budget allows.
-
-    The provider's own timeouts are per transport phase (an HTTP client bounds
-    connect and read separately), so a slow connect followed by a stalled read
-    can outlast the budget they were each given. Under a search deadline the
-    call therefore runs on the search worker pool and the request waits for it
-    only until the model-call deadline (``_phase_a_model_budget``). A worker
-    that has not answered by then is left running but stays tracked by the
-    request scope, which keeps admission until it exits; the search proceeds to
-    the FTS fallback. Such a worker is held until the provider returns, so the
-    pool admits query embeddings only within its share after
-    ``_SEARCH_FALLBACK_RESERVE_WORKERS``, keeping workers for retrieval. Query reformulation needs no such wrapper: its completion
-    already runs in a child process killed at the same deadline.
-
-    Args:
-        query (str): The (possibly reformulated) query text to embed.
-        storage (BaseStorage): Storage whose embedder produces the vector.
-
-    Returns:
-        list[float]: The query embedding.
-
-    Raises:
-        CallDeadlineExceededError: The embedding did not answer within the budget.
-        QueryEmbeddingCapacityError: Query embeddings already hold their share
-            of the search workers (``_SEARCH_FALLBACK_RESERVE_WORKERS``).
-    """
-    embed = partial(storage._get_embedding, query, purpose="query")  # type: ignore[reportAttributeAccessIssue]
-    scope = search_runtime.current()
-    if scope is None or scope.deadline is None:
-        return embed()
-    # Spend no worker on an already-expired Phase A budget.
-    remaining_call_time(search_runtime.remaining(inf))
-    future = _submit_with_current_context(
-        partial(
-            _SEARCH_FANOUT_EXECUTOR.submit_leaving_reserve,
-            reserve=_SEARCH_FALLBACK_RESERVE_WORKERS,
-        ),
-        embed,
-    )
-    if future is None:
-        raise QueryEmbeddingCapacityError(
-            "Query embeddings hold their share of the search workers"
-        )
-    try:
-        return cast(
-            "list[float]",
-            future.result(timeout=remaining_call_time(search_runtime.remaining(inf))),
-        )
-    except FuturesTimeoutError as error:
-        # ``concurrent.futures.TimeoutError`` is the builtin ``TimeoutError``:
-        # re-raise a timeout the embedder itself raised unchanged. The wait's
-        # own timeout stays a budget expiry even if the work finished since.
-        if future.done() and not future.cancelled() and future.exception() is error:
-            raise
-        raise CallDeadlineExceededError(
-            "Query embedding did not answer within the Phase A budget"
-        ) from None
-
-
-def _get_cached_query_embedding(
-    storage: BaseStorage,
-    query: str,
-) -> list[float]:
-    """Return a cached query embedding when available."""
-    global _embedding_cache_next_pressure_check
-
-    if _EMBEDDING_CACHE_TTL_SECONDS == 0:
-        return _embed_query_within_budget(storage, query)
-
-    input_digest = hashlib.sha256(
-        query.encode("utf-8", errors="surrogatepass")
-    ).digest()
-    # A model name is not a provider or tenant identity. Keep the exact query
-    # digest and the owner's token, which does not retain the store.
-    key = (
-        storage._query_embedding_cache_identity,
-        storage.embedding_model_name,
-        int(getattr(storage, "embedding_dimensions", 0) or 0),
-        input_digest,
-    )
-    expires_at = time.monotonic() + _EMBEDDING_CACHE_TTL_SECONDS
-    with _embedding_cache_lock, _embedding_cache.timer as now:
-        _embedding_cache.expire()
-        cached = _embedding_cache.get(key)
-        pressure_check_due = now >= _embedding_cache_next_pressure_check
-    if cached is not None:
-        if pressure_check_due:
-            _schedule_query_cache_pressure_check()
-        return list(memoryview(cached.payload).cast("d"))
-
-    embedding = _embed_query_within_budget(storage, query)
-    if not embedding:
-        _schedule_query_cache_pressure_check()
-        return embedding
-
-    observation, room = _observe_query_cache_budget()
-    cost = (
-        _QUERY_VECTOR_OVERHEAD
-        + getsizeof(key)
-        + getsizeof(input_digest)
-        + len(embedding) * _VECTOR_VALUE_BYTES
-    )
-    with _embedding_cache_lock, _embedding_cache.timer as now:
-        keep = cost <= room and now < expires_at and key not in _embedding_cache
-        if not _apply_query_cache_budget(observation, room - cost if keep else room):
-            return embedding
-        _embedding_cache_next_pressure_check = now + _QUERY_CACHE_PRESSURE_CHECK_SECONDS
-        if keep:
-            _embedding_cache[key] = _QueryVector(
-                array("d", embedding).tobytes(), expires_at, cost
-            )
-    return embedding
-
-
 def _search_agent_playbooks_via_storage(
     storage: BaseStorage,
     query: str,
@@ -2083,6 +1867,17 @@ def _submit_with_current_context[T: (Future[Any], Future[Any] | None)](
     # work without running a query, and admission remains bounded meanwhile.
     search_runtime.track(future, cancel_queued=False)
     return future
+
+
+def _admit_query_embedding(embed: Callable[[], object]) -> Future[Any] | None:
+    """Run a query embedding on the search pool, leaving one Phase B fan-out free."""
+    return _submit_with_current_context(
+        partial(
+            _SEARCH_FANOUT_EXECUTOR.submit_leaving_reserve,
+            reserve=_SEARCH_FALLBACK_RESERVE_WORKERS,
+        ),
+        embed,
+    )
 
 
 def try_submit_search_work(fn: Callable[[], object]) -> Future[Any] | None:

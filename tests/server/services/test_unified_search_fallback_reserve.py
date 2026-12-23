@@ -30,6 +30,7 @@ from reflexio.server.llm._litellm_types import LLMHardTimeoutError
 from reflexio.server.llm.litellm_client import LiteLLMClient, LiteLLMConfig
 from reflexio.server.prompt.prompt_manager import PromptManager
 from reflexio.server.services import unified_search_service as uss
+from reflexio.server.services.retrieval import query_embedding
 from reflexio.server.services.storage.storage_base import BaseStorage
 
 # Short enough to keep the suite fast, long enough that the fallback reserve
@@ -115,7 +116,7 @@ def _search(
     else:
         monkeypatch.setattr(uss, "_run_phase_b", fast_phase_b)
     monkeypatch.setattr(LiteLLMClient, "_embed_texts", _REAL_EMBED_TEXTS)
-    monkeypatch.setattr(uss, "_EMBEDDING_CACHE_TTL_SECONDS", 0)
+    monkeypatch.setattr(query_embedding, "_EMBEDDING_CACHE_TTL_SECONDS", 0)
     client = LiteLLMClient(LiteLLMConfig(model="gpt-4o"))
     storage = _CloudEmbeddingStorage(client)
     request = UnifiedSearchRequest(

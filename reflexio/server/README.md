@@ -874,7 +874,7 @@ Searches across all entity types (profiles, agent_playbooks, user_playbooks) in 
 - **Phase A**: Query rewriting + embedding generation (parallel via ThreadPoolExecutor)
 - **Phase B**: Entity searches across all types (parallel via ThreadPoolExecutor, 3 workers)
 
-Pre-computed embeddings passed to storage methods via `query_embedding` parameter to avoid redundant embedding calls.
+Pre-computed embeddings passed to storage methods via `query_embedding` parameter to avoid redundant embedding calls. Phase A gets the query vector from `services/retrieval/query_embedding.py` (`embed_query()`), which owns the query-vector cache and the budgeted embedder call.
 
 ### Storage
 
