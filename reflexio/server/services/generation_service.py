@@ -27,6 +27,9 @@ from reflexio.server.llm.failure import (
     exception_chain,
 )
 from reflexio.server.llm.litellm_client import LiteLLMClient
+from reflexio.server.services.agent_success_evaluation.components.retrieved_learning_evaluator import (
+    SESSION_BOUND_FAILURE_REASONS,
+)
 from reflexio.server.services.agent_success_evaluation.runner import (
     run_group_evaluation,
 )
@@ -1107,11 +1110,15 @@ class GenerationService:
                 # to downstream consumers forever. Re-arm the session on the
                 # scheduler, bounded, and only for the agent-success family's
                 # sibling: regen jobs and the on-demand grade route drive their
-                # own retries.
+                # own retries. A failure bound by the session's own size
+                # (``SESSION_BOUND_FAILURE_REASONS``) fails identically on every
+                # attempt, so it is left as recorded rather than re-armed.
                 if (
                     _run_retrieved_learning
                     and outcome.retrieved_learning_status
                     in _RETRIABLE_RETRIEVED_STATUSES
+                    and outcome.retrieved_learning_failure_reason
+                    not in SESSION_BOUND_FAILURE_REASONS
                     and _attempt < _MAX_GROUP_EVALUATION_RETRIES
                 ):
                     logger.info(

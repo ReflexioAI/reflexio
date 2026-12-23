@@ -55,6 +55,14 @@ RETRIEVED_LEARNING_IMPACT_PROMPT_ID = "retrieved_learning_impact"
 MAX_CANONICAL_CANDIDATES = 1_000
 CANDIDATES_PER_CHUNK = 25
 
+# Failure reasons decided by the size of the session itself, before any judge
+# runs. Re-judging the same session hits the same bound (attachments only grow
+# with traffic), so a scheduler must not re-arm these; the persisted ``failed``
+# state with this ``error_type`` is the record.
+SESSION_BOUND_FAILURE_REASONS: frozenset[str] = frozenset(
+    {"attachment_limit_exceeded", "candidate_limit_exceeded"}
+)
+
 
 class RetrievedLearningRelevanceVerdict(StrictStructuredOutput):
     """One relevance verdict, keyed by the echoed opaque ``learning_ref``."""

@@ -476,6 +476,7 @@ def _run_with_outcome(
     service: GenerationService,
     monkeypatch: pytest.MonkeyPatch,
     retrieved_status: str,
+    failure_reason: str | None = None,
 ) -> tuple[MagicMock, MagicMock]:
     scheduler = MagicMock()
     monkeypatch.setattr(
@@ -488,6 +489,7 @@ def _run_with_outcome(
             agent_success_status="complete",
             retrieved_learning_status=retrieved_status,
             retrieved_learning_fingerprint=None,
+            retrieved_learning_failure_reason=failure_reason,
         ),
     )
     monkeypatch.setattr(
@@ -521,6 +523,32 @@ def test_a_run_that_committed_nothing_is_retried(
         # A retry must not re-pay the session-success judge.
         assert call.kwargs["run_agent_success"] is False
         assert call.kwargs["run_retrieved_learning"] is True
+
+
+@pytest.mark.parametrize("reason", ["all_judges_failed", "unknown"])
+def test_a_judge_failure_is_retried(
+    service: GenerationService, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """A failure the judges produced may clear on a later attempt."""
+    _, runner = _run_with_outcome(service, monkeypatch, "failed", reason)
+
+    assert runner.call_count == 1 + 3
+
+
+@pytest.mark.parametrize(
+    "reason", ["candidate_limit_exceeded", "attachment_limit_exceeded"]
+)
+def test_a_session_bound_failure_is_not_retried(
+    service: GenerationService, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """A session over the evaluator's size bound fails before any judge runs,
+    and identically on every attempt: its attachments only grow. Re-arming it
+    produced a burst of four identical failures per publish in production
+    (session 01a2577a..., 2026-12-22). The persisted ``failed`` state is the
+    record; the sweep leaves it alone."""
+    _, runner = _run_with_outcome(service, monkeypatch, "failed", reason)
+
+    assert runner.call_count == 1
 
 
 def test_degraded_is_never_retried(

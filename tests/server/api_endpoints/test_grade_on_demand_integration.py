@@ -420,7 +420,7 @@ def test_grade_on_demand_caches_terminal_retrieved_status_and_revalidates(
         # Run the REAL retrieved phase (against the globally mocked LLM) so
         # the terminal state + fingerprint exist in storage for the cache
         # CAS/revalidation to check.
-        status, fingerprint = _run_retrieved_learning_evaluation(
+        status, fingerprint, _reason = _run_retrieved_learning_evaluation(
             user_id=kwargs["user_id"],
             session_id=kwargs["session_id"],
             agent_version="v1",

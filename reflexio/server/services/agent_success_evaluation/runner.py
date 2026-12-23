@@ -72,11 +72,17 @@ class GroupEvaluationOutcome:
     ``retrieved_learning_fingerprint`` carries the session fingerprint at
     which a terminal/applied retrieved outcome linearized; ``None`` for
     nonterminal or skipped-without-state outcomes.
+
+    ``retrieved_learning_failure_reason`` is the evaluator's ``error_type``
+    when the retrieved phase ended ``failed`` and ``None`` otherwise, so a
+    scheduler can tell a session-bound failure (see
+    ``SESSION_BOUND_FAILURE_REASONS``) from one worth re-arming.
     """
 
     agent_success_status: AgentSuccessInvocationStatus
     retrieved_learning_status: RetrievedLearningInvocationStatus
     retrieved_learning_fingerprint: str | None = None
+    retrieved_learning_failure_reason: str | None = None
 
 
 def _build_state_key(org_id: str, user_id: str, session_id: str) -> str:
@@ -492,13 +498,15 @@ def _finish_with_retrieved_evaluation(
     if not run_retrieved_learning:
         return GroupEvaluationOutcome(agent_success_status, "skipped")
     try:
-        retrieved_status, fingerprint = _run_retrieved_learning_evaluation(
-            user_id=user_id,
-            session_id=session_id,
-            agent_version=agent_version,
-            request_context=request_context,
-            llm_client=llm_client,
-            force_regenerate=force_regenerate,
+        retrieved_status, fingerprint, failure_reason = (
+            _run_retrieved_learning_evaluation(
+                user_id=user_id,
+                session_id=session_id,
+                agent_version=agent_version,
+                request_context=request_context,
+                llm_client=llm_client,
+                force_regenerate=force_regenerate,
+            )
         )
     except Exception:
         # Best-effort: never let the retrieved phase break the runner. The
@@ -511,7 +519,9 @@ def _finish_with_retrieved_evaluation(
         _eval_health.record_retrieved_outcome("failed")
         _eval_health.record_producer_failure()
         return GroupEvaluationOutcome(agent_success_status, "failed")
-    return GroupEvaluationOutcome(agent_success_status, retrieved_status, fingerprint)
+    return GroupEvaluationOutcome(
+        agent_success_status, retrieved_status, fingerprint, failure_reason
+    )
 
 
 def _run_retrieved_learning_evaluation(
@@ -522,7 +532,7 @@ def _run_retrieved_learning_evaluation(
     request_context: RequestContext,
     llm_client: LiteLLMClient,
     force_regenerate: bool,
-) -> tuple[RetrievedLearningInvocationStatus, str | None]:
+) -> tuple[RetrievedLearningInvocationStatus, str | None, str | None]:
     """Evaluate the session's retrieved learnings with fencing.
 
     Implements the generation + session-fingerprint protocol: allocate a
@@ -533,11 +543,12 @@ def _run_retrieved_learning_evaluation(
 
     Returns:
         tuple: (invocation status, session fingerprint for terminal/applied
-        outcomes else None).
+        outcomes else None, the evaluator's ``error_type`` for a ``failed``
+        outcome else None).
     """
     storage = request_context.storage
     if storage is None:
-        return "skipped", None
+        return "skipped", None, None
 
     snapshot = storage.load_bounded_retrieved_learning_snapshot(user_id, session_id)
     fingerprint = session_fingerprint(snapshot)
@@ -550,7 +561,7 @@ def _run_retrieved_learning_evaluation(
         if terminal:
             status = terminal.get("status")
             if status in ("complete", "not_applicable"):
-                return status, fingerprint
+                return status, fingerprint, None
 
     config = request_context.configurator.get_config()
     agent_success = config.agent_success_config if config else None
@@ -594,7 +605,7 @@ def _run_retrieved_learning_evaluation(
             )
             _eval_health.record_retrieved_outcome("failed", diagnostics=run.diagnostics)
             _eval_health.record_producer_failure()
-            return "failed", None
+            return "failed", None, run.diagnostics.get("error_type", "unknown")
         commit = storage.replace_retrieved_learning_evaluation_results(
             user_id,
             session_id,
@@ -628,14 +639,14 @@ def _run_retrieved_learning_evaluation(
             _eval_health.record_retrieved_outcome(
                 final_status, diagnostics=run.diagnostics
             )
-            return final_status, fingerprint
+            return final_status, fingerprint, None
         if commit.disposition == "superseded":
             logger.info(
                 "event=retrieved_learning_eval_superseded session_id=%s generation=%d",
                 session_id,
                 generation,
             )
-            return "superseded", None
+            return "superseded", None, None
         logger.info(
             "event=retrieved_learning_eval_stale session_id=%s generation=%d",
             session_id,
@@ -646,4 +657,4 @@ def _run_retrieved_learning_evaluation(
     storage.finish_retrieved_learning_evaluation_run(
         user_id, session_id, generation, "pending", {"error_type": "stale_snapshot"}
     )
-    return "pending", None
+    return "pending", None, None
