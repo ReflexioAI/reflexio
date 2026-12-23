@@ -307,3 +307,47 @@ def test_v2_refresh_capacity_failure_preserves_previous_sqlite_results(
         for row in storage.get_retrieved_learning_evaluation_results(session_id=SESSION)
     } == previous_ids
     assert storage.get_operation_state(key)["operation_state"]["status"] == "failed"
+
+
+def test_candidate_limit_failure_reports_its_reason(storage: SQLiteStorage) -> None:
+    """A session over the candidate bound ends ``failed`` with the evaluator's
+    reason on the outcome, so the scheduler's retry sweep can tell it apart
+    from a judge failure and leave it as recorded."""
+    from reflexio.server.services.agent_success_evaluation.components.retrieved_learning_evaluator import (
+        MAX_CANONICAL_CANDIDATES,
+        SESSION_BOUND_FAILURE_REASONS,
+    )
+    from reflexio.server.services.storage.storage_base.retrieved_learning_state import (
+        build_retrieved_learning_state_key,
+    )
+
+    _seed_session(
+        storage,
+        refs=[
+            RetrievedLearning(kind="user_playbook", learning_id=str(n))
+            for n in range(1, MAX_CANONICAL_CANDIDATES + 2)
+        ],
+    )
+
+    outcome = _run(storage)
+
+    assert outcome.retrieved_learning_status == "failed"
+    assert outcome.retrieved_learning_failure_reason == "candidate_limit_exceeded"
+    assert outcome.retrieved_learning_failure_reason in SESSION_BOUND_FAILURE_REASONS
+    state = storage.get_operation_state(
+        build_retrieved_learning_state_key(USER, SESSION)
+    )
+    assert state["operation_state"]["status"] == "failed"
+    assert state["operation_state"]["error_type"] == ("candidate_limit_exceeded")
+
+
+def test_completed_outcome_carries_no_failure_reason(storage: SQLiteStorage) -> None:
+    profile_id, _, _ = _seed_learnings(storage)
+    _seed_session(
+        storage, refs=[RetrievedLearning(kind="profile", learning_id=profile_id)]
+    )
+
+    outcome = _run(storage)
+
+    assert outcome.retrieved_learning_status == "complete"
+    assert outcome.retrieved_learning_failure_reason is None
