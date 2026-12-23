@@ -812,6 +812,36 @@ def test_deleting_an_evidence_interaction_invalidates_and_drops_content(
     assert _fts(storage) == ([], [])
 
 
+@pytest.mark.parametrize("decision", ["preserve", "correction"])
+def test_served_model_survives_an_evidence_deletion_that_won(
+    world: World, storage: SQLiteStorage, decision: str
+) -> None:
+    """A conversation deleted while the model ran still leaves its model on record."""
+    selected = world.load()
+    assert storage.reserve_profile_tuning(selected)
+    storage.conn.execute(
+        "DELETE FROM interactions WHERE interaction_id = ?", (world.fresh_user + 1,)
+    )
+    storage.conn.commit()
+    if decision == "preserve":
+        assert not storage.finish_profile_tuning(
+            selected, "preserve", served_model="m-1"
+        )
+    else:
+        assert not storage.finish_profile_tuning(
+            selected,
+            world.correction(selected),
+            embedding=world.embedding(),
+            served_model="m-1",
+        )
+    (attempt,) = world.rows("profile_tuning_attempts")
+    assert (attempt["status"], attempt["served_model"], attempt["content"]) == (
+        "invalidated",
+        "m-1",
+        None,
+    )
+
+
 def test_one_pending_correction_per_profile(
     world: World, storage: SQLiteStorage
 ) -> None:
